@@ -6,38 +6,49 @@
 
 mod change_tree;
 mod config;
+mod copy;
 mod diff;
 mod editor;
 mod file_icons;
+mod file_ops;
+mod file_search;
 mod file_tree;
 mod git;
 mod highlight;
+mod history;
 mod icons;
 mod logging;
 mod paste;
 mod paths;
+mod quit;
 mod refresh;
 #[cfg(test)]
 mod repo_cases_tests;
+mod safe_write;
 mod shared_files;
 mod terminal;
+mod text;
 mod text_input;
 mod theme;
 mod truncated;
 mod watch;
 mod workspace;
 
+use futures::StreamExt as _;
 use gpui::{
-    App, Bounds, KeyBinding, Menu, MenuItem, QuitMode, TitlebarOptions, WindowBounds,
-    WindowOptions, prelude::*, px, size,
+    App, Bounds, KeyBinding, Menu, MenuItem, OsAction, QuitMode, SystemMenuType, TitlebarOptions,
+    WindowBounds, WindowOptions, actions, prelude::*, px, size,
 };
+use gpui_component::input as edit;
 use gpui_platform::application;
 
 use workspace::{
-    ActivateTab, AddProject, CloseTab, NewTerminal, NewWorktree, NextTab, NextWorktree,
-    PreviousTab, PreviousWorktree, Quit, Refresh, ShowChanges, ShowFiles, ToggleLeftSidebar,
-    ToggleRightSidebar, Workspace,
+    ActivateTab, AddProject, CloseTab, GoToFile, Minimize, NewTerminal, NewWorktree, NextTab,
+    NextWorktree, PreviousTab, PreviousWorktree, Quit, Refresh, ShowChanges, ShowFiles,
+    ShowHistory, ToggleLeftSidebar, ToggleRightSidebar, Workspace, Zoom,
 };
+
+actions!(heatblast, [Hide, HideOthers, ShowAll]);
 
 /// Shortcuts use Cmd on macOS. Elsewhere they use Ctrl+Shift, because plain
 /// Ctrl+letter belongs to the programs running in the terminal.
@@ -56,6 +67,14 @@ fn key_bindings() -> Vec<KeyBinding> {
     };
     let mut bindings = vec![
         KeyBinding::new(keys("q"), Quit, None),
+        // A terminal program gets Ctrl-H and Ctrl-M elsewhere, so these are
+        // macOS's alone.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-h", Hide, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-alt-h", HideOthers, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new(keys("o"), AddProject, None),
         KeyBinding::new(keys("n"), NewWorktree, None),
         KeyBinding::new(keys("t"), NewTerminal, None),
@@ -68,14 +87,21 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(if mac { "cmd-{" } else { "ctrl-pageup" }, PreviousTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
-        KeyBinding::new(keys("alt-down"), NextWorktree, None),
-        KeyBinding::new(keys("alt-up"), PreviousWorktree, None),
+        // In an editor these add a cursor below or above, as there.
+        KeyBinding::new(keys("alt-down"), NextWorktree, Some("!Input")),
+        KeyBinding::new(keys("alt-up"), PreviousWorktree, Some("!Input")),
         KeyBinding::new(shift_keys("g"), ShowChanges, None),
         KeyBinding::new(shift_keys("e"), ShowFiles, None),
         KeyBinding::new(keys("r"), Refresh, None),
+        KeyBinding::new(keys("p"), GoToFile, None),
         KeyBinding::new(keys("b"), ToggleLeftSidebar, None),
         KeyBinding::new(keys("alt-b"), ToggleRightSidebar, None),
     ];
+    // Plain Ctrl-P too, as in VS Code, except in a terminal, where it's the
+    // shell's previous command.
+    if !mac {
+        bindings.push(KeyBinding::new("ctrl-p", GoToFile, Some("!Terminal")));
+    }
     // Cmd-1 to Cmd-8 show that tab; Cmd-9 the last.
     for n in 1..=9 {
         let ix = if n == 9 { usize::MAX } else { n - 1 };
@@ -85,6 +111,7 @@ fn key_bindings() -> Vec<KeyBinding> {
         .into_iter()
         .chain(text_input::key_bindings())
         .chain(file_tree::key_bindings())
+        .chain(file_search::key_bindings())
         .chain(editor::key_bindings())
         .collect()
 }
@@ -95,20 +122,43 @@ fn init(cx: &mut App) {
     cx.bind_keys(key_bindings());
 }
 
+/// The menus, as macOS apps have them. Edit's items are the standard ones,
+/// so the native panels (Add Project's folder picker) get Cut, Copy, Paste
+/// and Undo too; in Heatblast's own views they send the code editor's
+/// actions, which the terminal and text fields also take.
 fn menus() -> Vec<Menu> {
     vec![
-        Menu::new("Heatblast").items([MenuItem::action("Quit Heatblast", Quit)]),
+        Menu::new("Heatblast").items([
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Heatblast", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
+            MenuItem::separator(),
+            MenuItem::action("Quit Heatblast", Quit),
+        ]),
         Menu::new("File").items([
             MenuItem::action("Add Project…", AddProject),
             MenuItem::action("New Worktree…", NewWorktree),
             MenuItem::separator(),
+            MenuItem::action("Go to File…", GoToFile),
             MenuItem::action("New Terminal", NewTerminal),
             MenuItem::action("Save", editor::Save),
             MenuItem::action("Close Tab", CloseTab),
         ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", edit::Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", edit::Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", edit::Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", edit::Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", edit::Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", edit::SelectAll, OsAction::SelectAll),
+        ]),
         Menu::new("View").items([
             MenuItem::action("Files", ShowFiles),
             MenuItem::action("Changes", ShowChanges),
+            MenuItem::action("History", ShowHistory),
             MenuItem::separator(),
             MenuItem::action("Toggle Left Sidebar", ToggleLeftSidebar),
             MenuItem::action("Toggle Right Sidebar", ToggleRightSidebar),
@@ -120,7 +170,32 @@ fn menus() -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Refresh", Refresh),
         ]),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Zoom", Zoom),
+        ]),
     ]
+}
+
+/// Quits from wherever the request came: the workspace asks first if need
+/// be. With the window minimized, macOS sends menu actions to the app, not
+/// the window, so this finds the window itself.
+fn quit_from_anywhere(cx: &mut App) {
+    let workspace = cx
+        .windows()
+        .into_iter()
+        .find_map(|w| w.downcast::<Workspace>());
+    let asked = workspace.is_some_and(|workspace| {
+        workspace
+            .update(cx, |workspace, window, cx| {
+                workspace.request_quit(window, cx)
+            })
+            .is_ok()
+    });
+    if !asked {
+        quit::allow();
+        cx.quit();
+    }
 }
 
 fn main() {
@@ -145,7 +220,19 @@ fn main() {
             init(cx);
             cx.set_menus(menus());
             // With no window focused, menu items still need somewhere to go.
-            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &Quit, cx| quit_from_anywhere(cx));
+            cx.on_action(|_: &Hide, cx| cx.hide());
+            cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+            cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+            // Quitting from the Dock, or at logout, asks the same way.
+            let (ask, mut asked) = futures::channel::mpsc::unbounded();
+            quit::install(ask);
+            cx.spawn(async move |cx| {
+                while asked.next().await.is_some() {
+                    cx.update(quit_from_anywhere);
+                }
+            })
+            .detach();
 
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
             cx.open_window(

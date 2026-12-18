@@ -20,12 +20,17 @@ gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 jiff = "0.2.46"
 log = "0.4.29"
 notify = "9.0.0"
+# Fuzzy matching for Go to File: Helix's matcher, tuned for paths.
+nucleo-matcher = "0.3.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 shlex = "2.0.1"
 similar = { version = "3.3.0", features = ["unicode"] }
 # Saving a file: write a temporary file beside it, then rename it into place.
 tempfile = "3.27.0"
+# Delete in the file tree: moves to the Trash or Recycle Bin, so it can be
+# undone. 5.4.2 is its last release; it's small, and does one thing.
+trash = "5.4.2"
 tree-sitter = "0.27.3"
 tree-sitter-bash = "0.25.1"
 tree-sitter-css = "0.25.0"
@@ -44,6 +49,14 @@ unicode-width = "0.2.3"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+# The same Objective-C runtime GPUI uses, to ask before macOS quits the app
+# from the Dock or at logout (`quit.rs`).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui_platform_apple = { version = "=0.3.0", features = ["font-kit", "test-support"] }

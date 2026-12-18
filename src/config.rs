@@ -27,16 +27,23 @@ pub struct Config {
     pub layout: Layout,
 }
 
-/// The window's sidebars: projects on the left; changes or files on the
-/// right.
+/// The window's sidebars: projects on the left; files, changes or history
+/// on the right.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layout {
     pub left: Sidebar,
     pub right: Sidebar,
     /// What the right sidebar shows. A field added later, so files without
-    /// it get the default.
-    #[serde(default)]
+    /// it get the default, and so does a panel only a newer copy knows.
+    #[serde(default, deserialize_with = "known_panel")]
     pub panel: Panel,
+}
+
+/// A panel this copy doesn't know, saved by a newer one, opens as the
+/// default instead of making the whole file unreadable.
+fn known_panel<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Panel, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 impl Default for Layout {
@@ -63,6 +70,8 @@ pub enum Panel {
     Files,
     /// The files changed since the base branch; each opens the diff.
     Changes,
+    /// The worktree's commits, newest first, a page at a time.
+    History,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -163,14 +172,12 @@ impl Config {
         Ok(merged)
     }
 
-    /// Writes to a temporary file, then renames it into place, so a crash
-    /// mid-write can't leave a half-written config.
+    /// Writes it so a crash or power cut can't leave a half-written or
+    /// empty config, and through a link if the config is one.
     fn write(&self, path: &Path) -> Result<()> {
-        let temp = path.with_extension("json.tmp");
-        fs::write(&temp, serde_json::to_string_pretty(self)? + "\n")?;
-        fs::rename(&temp, path)
-            .with_context(|| format!("could not save {}", crate::paths::display(path)))?;
-        Ok(())
+        let text = serde_json::to_string_pretty(self)? + "\n";
+        crate::safe_write::write(path, text.as_bytes(), None)
+            .with_context(|| format!("could not save {}", crate::paths::display(path)))
     }
 
     pub fn project(&self, path: &Path) -> Option<&ProjectConfig> {
@@ -184,7 +191,7 @@ impl Config {
 
 /// A three-way merge: `ours` and `theirs` both started from `base`. Each
 /// project is merged whole, and ours wins where both changed it.
-fn merge(base: &Config, ours: &Config, theirs: &Config) -> Config {
+pub fn merge(base: &Config, ours: &Config, theirs: &Config) -> Config {
     let mut projects = theirs.projects.clone();
     let find = |list: &[ProjectConfig], path: &Path| list.iter().position(|p| p.path == path);
     for project in &base.projects {
@@ -197,9 +204,10 @@ fn merge(base: &Config, ours: &Config, theirs: &Config) -> Config {
         if before == Some(project) {
             continue;
         }
-        match find(&projects, &project.path) {
-            Some(ix) => projects[ix] = project.clone(),
-            None => projects.push(project.clone()),
+        match (before, find(&projects, &project.path)) {
+            (Some(before), Some(ix)) => merge_project(before, project, &mut projects[ix]),
+            (None, Some(ix)) => projects[ix] = project.clone(),
+            (_, None) => projects.push(project.clone()),
         }
     }
     Config {
@@ -210,6 +218,30 @@ fn merge(base: &Config, ours: &Config, theirs: &Config) -> Config {
         } else {
             theirs.layout
         },
+    }
+}
+
+fn merge_project(base: &ProjectConfig, ours: &ProjectConfig, theirs: &mut ProjectConfig) {
+    if ours.base_branch != base.base_branch {
+        theirs.base_branch.clone_from(&ours.base_branch);
+    }
+    theirs.shared_files.retain(|entry| {
+        !base.shared_files.iter().any(|file| file.path == entry.path)
+            || ours.shared_files.iter().any(|file| file.path == entry.path)
+    });
+    for file in &ours.shared_files {
+        if base.shared_files.contains(file) {
+            continue;
+        }
+        if let Some(entry) = theirs
+            .shared_files
+            .iter_mut()
+            .find(|entry| entry.path == file.path)
+        {
+            entry.clone_from(file);
+        } else {
+            theirs.shared_files.push(file.clone());
+        }
     }
 }
 
@@ -248,6 +280,17 @@ mod tests {
         assert_eq!(loaded.version, 0);
         assert!(!loaded.is_newer());
 
+        // A panel from a newer copy opens as the default; a known one stays.
+        let layout = |panel: &str| {
+            let left = r#"{"open":true,"width":264}"#;
+            let json =
+                format!(r#"{{"layout":{{"left":{left},"right":{left},"panel":"{panel}"}}}}"#);
+            fs::write(&path, json).unwrap();
+            Config::load(&path).unwrap().layout.panel
+        };
+        assert_eq!(layout("someday"), Panel::Files);
+        assert_eq!(layout("history"), Panel::History);
+
         fs::write(&path, "not json").unwrap();
         assert!(Config::load(&path).is_err());
         // A broken file is never saved over.
@@ -285,6 +328,33 @@ mod tests {
     }
 
     #[test]
+    fn two_copies_can_change_different_shared_paths_in_one_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut base = Config::default();
+        let mut project = ProjectConfig::new("/shared".into());
+        project.shared_files.push(SharedFile {
+            path: ".env.old".into(),
+            mode: ShareMode::Copy,
+        });
+        base.projects.push(project);
+        let base = base.save_merged(&Config::default(), &path).unwrap();
+
+        let mut first = base.clone();
+        first.projects[0].shared_files.clear();
+        first.save_merged(&base, &path).unwrap();
+
+        let mut second = base.clone();
+        let added = SharedFile {
+            path: ".env.new".into(),
+            mode: ShareMode::Link,
+        };
+        second.projects[0].shared_files.push(added.clone());
+        let merged = second.save_merged(&base, &path).unwrap();
+        assert_eq!(merged.projects[0].shared_files, [added]);
+    }
+
+    #[test]
     fn a_newer_file_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
@@ -295,5 +365,25 @@ mod tests {
         assert_eq!(config.projects.len(), 1);
         assert!(config.save_merged(&config, &path).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_config_stays_a_link() {
+        // Dotfiles kept in a repository and linked into place.
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles-config.json");
+        let path = dir.path().join("config.json");
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        let mut config = Config::default();
+        config.projects.push(ProjectConfig::new("/p".into()));
+        config.save_merged(&Config::default(), &path).unwrap();
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(Config::load(&real).unwrap().projects.len(), 1);
     }
 }

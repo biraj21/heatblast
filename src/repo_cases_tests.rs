@@ -12,7 +12,9 @@ use crate::git::tests::{git, repo};
 use crate::git::{self};
 
 fn collect(worktree: &Path) -> Vec<diff::FileDiff> {
-    diff::collect(worktree, Some("main"), &HashSet::new(), Limits::DEFAULT).unwrap()
+    diff::collect(worktree, Some("main"), &HashSet::new(), Limits::DEFAULT)
+        .unwrap()
+        .files
 }
 
 #[cfg(unix)]
@@ -70,7 +72,7 @@ fn file_names_with_spaces_newlines_and_odd_bytes() {
 
     // The diff names them as they are, and has their lines.
     let files = collect(&repo);
-    let paths: HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
+    let paths: HashSet<String> = files.iter().map(|f| f.label()).collect();
     for name in &expected {
         assert!(
             paths.contains(&*name.to_string_lossy()),
@@ -84,7 +86,7 @@ fn file_names_with_spaces_newlines_and_odd_bytes() {
             .flat_map(|h| &h.lines)
             .filter(|l| l.kind == LineKind::Added)
             .collect();
-        assert_eq!(added.len(), 1, "{}", file.path);
+        assert_eq!(added.len(), 1, "{}", file.label());
     }
 
     // Git can be asked about them, and the tree lists them.
@@ -123,10 +125,10 @@ fn renames_mode_changes_deletions_and_symlinks() {
     assert_eq!(changed[Path::new("gone.txt")], FileStatus::Deleted);
 
     let files = collect(&repo);
-    let file = |path: &str| files.iter().find(|f| f.path == path).unwrap();
+    let file = |path: &str| files.iter().find(|f| f.path == Path::new(path)).unwrap();
     let renamed = file("renamed.txt");
     assert_eq!(renamed.status, FileStatus::Renamed);
-    assert_eq!(renamed.old_path.as_deref(), Some("old.txt"));
+    assert_eq!(renamed.old_path.as_deref(), Some(Path::new("old.txt")));
     assert!(renamed.hunks.is_empty());
     let gone = file("gone.txt");
     assert_eq!((gone.status, gone.deletions), (FileStatus::Deleted, 1));

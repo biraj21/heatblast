@@ -9,66 +9,80 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, Hsla, Pixels, SharedString, Styled, Svg, px, svg};
 
-/// An icon Heatblast draws. Each is a Lucide icon of the same name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Icon {
-    ArrowUp,
-    ChevronDown,
-    ChevronRight,
-    EllipsisVertical,
-    Files,
-    GitBranch,
-    House,
-    Link,
-    PanelLeft,
-    PanelRight,
-    Plus,
-    RefreshCw,
-    Settings,
-    Trash,
-    X,
+/// Defines `Icon` from one list: each variant and the Lucide icon it is.
+/// `scripts/update-lucide-icons.py` reads the list from here.
+macro_rules! icons {
+    ($($variant:ident => $name:literal,)*) => {
+        /// An icon Heatblast draws.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Icon {
+            $($variant,)*
+        }
+
+        impl Icon {
+            #[cfg(test)]
+            pub const ALL: &[Icon] = &[$(Icon::$variant,)*];
+
+            pub fn path(self) -> &'static str {
+                match self {
+                    $(Icon::$variant => concat!("icons/", $name, ".svg"),)*
+                }
+            }
+        }
+    };
 }
 
+icons! {
+    ArrowUp => "arrow-up",
+    ChevronDown => "chevron-down",
+    ChevronRight => "chevron-right",
+    EllipsisVertical => "ellipsis-vertical",
+    FilePlus => "file-plus",
+    Files => "files",
+    FolderPlus => "folder-plus",
+    GitBranch => "git-branch",
+    // Lucide's `history`, renamed.
+    History => "rotate-ccw-clock",
+    House => "house",
+    Link => "link",
+    PanelLeft => "panel-left",
+    PanelRight => "panel-right",
+    Plus => "plus",
+    RefreshCw => "refresh-cw",
+    Search => "search",
+    Settings => "settings",
+    Trash => "trash",
+    X => "x",
+}
+
+/// The Lucide icons gpui-component draws in the parts Heatblast uses: the
+/// editor's search bar and gutter, the dropdown, lists and menus. The
+/// import copies these too, and a test checks them against the library's
+/// own names.
+#[cfg(test)]
+const LIBRARY_ICONS: &[&str] = &[
+    "asterisk",
+    "case-sensitive",
+    "check",
+    "chevron-down",
+    "chevron-left",
+    "chevron-right",
+    "copy",
+    "delete",
+    "external-link",
+    "eye",
+    "eye-off",
+    "file",
+    "inbox",
+    "minus",
+    "plus",
+    "replace",
+    "search",
+    "whole-word",
+    "x",
+];
+
 impl Icon {
-    #[cfg(test)]
-    pub const ALL: [Icon; 15] = [
-        Icon::ArrowUp,
-        Icon::ChevronDown,
-        Icon::ChevronRight,
-        Icon::EllipsisVertical,
-        Icon::Files,
-        Icon::GitBranch,
-        Icon::House,
-        Icon::Link,
-        Icon::PanelLeft,
-        Icon::PanelRight,
-        Icon::Plus,
-        Icon::RefreshCw,
-        Icon::Settings,
-        Icon::Trash,
-        Icon::X,
-    ];
-
-    pub fn path(self) -> &'static str {
-        match self {
-            Icon::ArrowUp => "icons/arrow-up.svg",
-            Icon::ChevronDown => "icons/chevron-down.svg",
-            Icon::ChevronRight => "icons/chevron-right.svg",
-            Icon::EllipsisVertical => "icons/ellipsis-vertical.svg",
-            Icon::Files => "icons/files.svg",
-            Icon::GitBranch => "icons/git-branch.svg",
-            Icon::House => "icons/house.svg",
-            Icon::Link => "icons/link.svg",
-            Icon::PanelLeft => "icons/panel-left.svg",
-            Icon::PanelRight => "icons/panel-right.svg",
-            Icon::Plus => "icons/plus.svg",
-            Icon::RefreshCw => "icons/refresh-cw.svg",
-            Icon::Settings => "icons/settings.svg",
-            Icon::Trash => "icons/trash.svg",
-            Icon::X => "icons/x.svg",
-        }
-    }
-
     /// The icon at `size`, tinted `color`. GPUI tints an SVG with its own
     /// text colour, not its parent's, so a caller that changes colour on
     /// hover must change the icon's too, with a group hover.
@@ -86,52 +100,8 @@ impl Icon {
     }
 }
 
-macro_rules! embedded {
-    ($($name:literal),* $(,)?) => {
-        /// Every embedded icon by served path, sorted for binary search.
-        static EMBEDDED: &[(&str, &[u8])] = &[
-            $((
-                concat!("icons/", $name, ".svg"),
-                include_bytes!(concat!("../assets/lucide/icons/", $name, ".svg")),
-            ),)*
-        ];
-    };
-}
-
-// Sorted by file name, as the lookup's binary search needs: `eye-off.svg`
-// comes before `eye.svg`.
-embedded!(
-    "arrow-up",
-    "asterisk",
-    "case-sensitive",
-    "check",
-    "chevron-down",
-    "chevron-left",
-    "chevron-right",
-    "copy",
-    "delete",
-    "ellipsis-vertical",
-    "external-link",
-    "eye-off",
-    "eye",
-    "file",
-    "files",
-    "git-branch",
-    "house",
-    "inbox",
-    "link",
-    "minus",
-    "panel-left",
-    "panel-right",
-    "plus",
-    "refresh-cw",
-    "replace",
-    "search",
-    "settings",
-    "trash",
-    "whole-word",
-    "x",
-);
+mod embedded;
+use embedded::EMBEDDED;
 
 /// gpui-component calls its close icon `close.svg`; Lucide calls it `x`.
 const ALIASES: &[(&str, &str)] = &[("icons/close.svg", "icons/x.svg")];
@@ -173,10 +143,18 @@ mod tests {
     use gpui_component::{IconName, IconNamed};
 
     #[test]
-    fn serves_every_icon_heatblast_draws() {
-        for icon in Icon::ALL {
-            assert!(lookup(icon.path()).is_some(), "{icon:?} isn't embedded");
-        }
+    fn embeds_exactly_the_icons_listed() {
+        let listed: std::collections::BTreeSet<String> = Icon::ALL
+            .iter()
+            .map(|icon| icon.path().to_string())
+            .chain(LIBRARY_ICONS.iter().map(|name| format!("icons/{name}.svg")))
+            .collect();
+        let embedded: std::collections::BTreeSet<String> =
+            EMBEDDED.iter().map(|(path, _)| path.to_string()).collect();
+        assert_eq!(
+            listed, embedded,
+            "run scripts/update-lucide-icons.py after changing the lists"
+        );
         assert!(
             EMBEDDED.windows(2).all(|w| w[0].0 < w[1].0),
             "icons must stay sorted for binary search"
@@ -211,6 +189,11 @@ mod tests {
         ];
         for icon in editor_icons {
             let path = icon.path();
+            let name = path.trim_start_matches("icons/").trim_end_matches(".svg");
+            assert!(
+                LIBRARY_ICONS.contains(&name) || name == "close",
+                "the editor's {path} isn't listed"
+            );
             assert!(lookup(&path).is_some(), "the editor's {path} isn't served");
         }
     }

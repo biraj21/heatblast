@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use gpui::{FontStyle, FontWeight, HighlightStyle};
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
+use crate::text;
 use crate::theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,8 +70,9 @@ const NAMES_BY_LANGUAGE: &[(&str, Language)] = &[
 
 impl Language {
     /// By file name, as editors do.
-    pub fn for_path(path: &str) -> Option<Self> {
-        let name = path.rsplit('/').next().unwrap_or(path);
+    pub fn for_path(path: impl AsRef<std::path::Path>) -> Option<Self> {
+        let name = path.as_ref().file_name()?.to_string_lossy();
+        let name = name.as_ref();
         match name {
             "Cargo.lock" | "Pipfile" | "poetry.lock" | "uv.lock" => return Some(Language::Toml),
             ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile" | ".envrc" => {
@@ -244,82 +246,131 @@ impl Language {
                 )
                 .map_err(|error| log::warn!("{self:?} highlighting is off: {error}"))
                 .ok()?;
-                config.configure(&NAMES);
+                config.configure(&CAPTURES.map(|capture| capture.name));
                 Some(config)
             })
             .as_ref()
     }
 }
 
-/// The capture names coloured, as the grammars' queries spell them. A
-/// longer name such as `function.method` takes the colour of `function`.
-const NAMES: [&str; 22] = [
-    "attribute",
-    "comment",
-    "constant",
-    "boolean",
-    "number",
-    "constructor",
-    "type",
-    "escape",
-    "string.special",
-    "string",
-    "function",
-    "keyword",
-    "operator",
-    "label",
-    "property",
-    "tag",
-    "variable.builtin",
-    "text.title",
-    "text.literal",
-    "text.uri",
-    "text.emphasis",
-    "text.strong",
+/// A kind of code that's coloured.
+pub struct Capture {
+    /// The name the grammars' queries give it. A longer name such as
+    /// `function.method` takes the colour of `function`.
+    pub name: &'static str,
+    /// The name gpui-component's editor knows it by. The editor matches
+    /// captures against its own fixed list, so one it doesn't know is
+    /// renamed in the query it's given.
+    pub editor: &'static str,
+    pub look: Look,
+}
+
+/// How a kind of code is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Comment,
+    Keyword,
+    String,
+    /// Escapes, symbols, regular expressions, operators, links.
+    Special,
+    Function,
+    Type,
+    Number,
+    /// Attributes, properties, tags, labels, built-in variables.
+    Name,
+    Title,
+    Emphasis,
+    Strong,
+}
+
+impl Look {
+    pub fn style(self) -> HighlightStyle {
+        let color = |c| HighlightStyle {
+            color: Some(c),
+            ..Default::default()
+        };
+        match self {
+            Look::Comment => HighlightStyle {
+                color: Some(theme::syntax_comment()),
+                font_style: Some(FontStyle::Italic),
+                ..Default::default()
+            },
+            Look::Keyword => color(theme::syntax_keyword()),
+            Look::String => color(theme::green()),
+            Look::Special => color(theme::syntax_cyan()),
+            Look::Function => color(theme::accent()),
+            Look::Type => color(theme::yellow()),
+            Look::Number => color(theme::syntax_number()),
+            Look::Name => color(theme::red()),
+            Look::Title => HighlightStyle {
+                color: Some(theme::accent()),
+                font_weight: Some(FontWeight::BOLD),
+                ..Default::default()
+            },
+            Look::Emphasis => HighlightStyle {
+                font_style: Some(FontStyle::Italic),
+                ..Default::default()
+            },
+            Look::Strong => HighlightStyle {
+                font_weight: Some(FontWeight::BOLD),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+const fn capture(name: &'static str, editor: &'static str, look: Look) -> Capture {
+    Capture { name, editor, look }
+}
+
+/// Every kind of code that's coloured, for the review and the editor alike,
+/// so code looks the same in both.
+pub const CAPTURES: [Capture; 26] = [
+    capture("attribute", "attribute", Look::Name),
+    capture("comment", "comment", Look::Comment),
+    capture("comment.doc", "comment.doc", Look::Comment),
+    capture("constant", "constant", Look::Number),
+    capture("boolean", "boolean", Look::Number),
+    capture("number", "number", Look::Number),
+    capture("constructor", "constructor", Look::Type),
+    capture("type", "type", Look::Type),
+    capture("escape", "string.escape", Look::Special),
+    capture("string.special", "string.special", Look::Special),
+    capture(
+        "string.special.symbol",
+        "string.special.symbol",
+        Look::Special,
+    ),
+    capture("string.regex", "string.regex", Look::Special),
+    capture("string", "string", Look::String),
+    capture("function", "function", Look::Function),
+    capture("keyword", "keyword", Look::Keyword),
+    capture("operator", "operator", Look::Special),
+    capture("label", "label", Look::Name),
+    capture("property", "property", Look::Name),
+    capture("tag", "tag", Look::Name),
+    capture("variable.builtin", "variable.special", Look::Name),
+    capture("text.title", "title", Look::Title),
+    capture("text.literal", "text.literal", Look::String),
+    capture("text.uri", "link_uri", Look::Special),
+    capture("text.reference", "link_text", Look::Function),
+    capture("text.emphasis", "emphasis", Look::Emphasis),
+    capture("text.strong", "emphasis.strong", Look::Strong),
 ];
 
 #[cfg(test)]
 pub fn name(ix: u8) -> &'static str {
-    NAMES[ix as usize]
+    CAPTURES[ix as usize].name
 }
 
-/// How a capture from [`NAMES`] is drawn.
+/// How a capture from [`CAPTURES`] is drawn.
 pub fn style(ix: u8) -> HighlightStyle {
-    let color = |c| HighlightStyle {
-        color: Some(c),
-        ..Default::default()
-    };
-    match NAMES.get(ix as usize).copied().unwrap_or("") {
-        "comment" => HighlightStyle {
-            color: Some(theme::syntax_comment()),
-            font_style: Some(FontStyle::Italic),
-            ..Default::default()
-        },
-        "keyword" => color(theme::syntax_keyword()),
-        "string" | "text.literal" => color(theme::green()),
-        "escape" | "string.special" | "operator" | "text.uri" => color(theme::syntax_cyan()),
-        "function" => color(theme::accent()),
-        "type" | "constructor" => color(theme::yellow()),
-        "constant" | "boolean" | "number" => color(theme::syntax_number()),
-        "attribute" | "property" | "tag" | "label" | "variable.builtin" => color(theme::red()),
-        "text.title" => HighlightStyle {
-            color: Some(theme::accent()),
-            font_weight: Some(FontWeight::BOLD),
-            ..Default::default()
-        },
-        "text.emphasis" => HighlightStyle {
-            font_style: Some(FontStyle::Italic),
-            ..Default::default()
-        },
-        "text.strong" => HighlightStyle {
-            font_weight: Some(FontWeight::BOLD),
-            ..Default::default()
-        },
-        _ => HighlightStyle::default(),
-    }
+    CAPTURES
+        .get(ix as usize)
+        .map_or_else(HighlightStyle::default, |capture| capture.look.style())
 }
 
-/// Coloured pieces of one line: byte ranges within it, and what they are.
+/// Coloured pieces of one line: byte ranges within it, and what they are./// Coloured pieces of one line: byte ranges within it, and what they are.
 pub type Spans = Vec<(Range<u32>, u8)>;
 
 /// A whole file's colours, line by line.
@@ -330,16 +381,17 @@ pub struct FileColors {
 
 impl FileColors {
     /// The colours of line `number` (from 1), if `text` is what that line
-    /// held when it was highlighted.
+    /// held when it was highlighted. A Windows line ending doesn't count:
+    /// Git shows a line without one when `core.autocrlf` converts it.
     pub fn line(&self, number: u32, text: &str) -> Option<&Spans> {
         let ix = number.checked_sub(1)? as usize;
         (self.hashes.get(ix) == Some(&hash(text))).then(|| &self.lines[ix])
     }
 }
 
-fn hash(text: &str) -> u64 {
+fn hash(line: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
+    text::without_cr(line).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -357,6 +409,18 @@ pub fn highlight(language: Language, text: &str) -> Option<FileColors> {
     let starts: Vec<usize> = std::iter::once(0)
         .chain(text.match_indices('\n').map(|(ix, _)| ix + 1))
         .collect();
+    // Where line `ix` ends: before its `\n`, and before a `\r` ahead of it.
+    let line_end = |ix: usize| -> usize {
+        let end = starts
+            .get(ix + 1)
+            .map(|next| next - 1)
+            .unwrap_or(text.len());
+        if text[starts[ix]..end].ends_with('\r') {
+            end - 1
+        } else {
+            end
+        }
+    };
     let mut lines: Vec<Spans> = vec![Vec::new(); starts.len()];
     let mut stack: Vec<u8> = Vec::new();
     for event in events {
@@ -374,16 +438,12 @@ pub fn highlight(language: Language, text: &str) -> Option<FileColors> {
                 let mut from = start;
                 while from < end {
                     let line_start = starts[line];
-                    let line_end = starts
-                        .get(line + 1)
-                        .map(|next| next - 1)
-                        .unwrap_or(text.len());
-                    let to = end.min(line_end);
+                    let to = end.min(line_end(line));
                     if to > from {
                         lines[line]
                             .push(((from - line_start) as u32..(to - line_start) as u32, style));
                     }
-                    from = line_end + 1;
+                    from = starts.get(line + 1).copied().unwrap_or(text.len());
                     line += 1;
                     if line >= starts.len() {
                         break;
@@ -395,13 +455,7 @@ pub fn highlight(language: Language, text: &str) -> Option<FileColors> {
     let hashes = starts
         .iter()
         .enumerate()
-        .map(|(ix, &start)| {
-            let end = starts
-                .get(ix + 1)
-                .map(|next| next - 1)
-                .unwrap_or(text.len());
-            hash(&text[start..end])
-        })
+        .map(|(ix, &start)| hash(&text[start..line_end(ix)]))
         .collect();
     Some(FileColors { lines, hashes })
 }
@@ -418,7 +472,7 @@ mod tests {
             .map(|(range, ix)| {
                 (
                     text[range.start as usize..range.end as usize].to_string(),
-                    NAMES[*ix as usize],
+                    CAPTURES[*ix as usize].name,
                 )
             })
             .collect()

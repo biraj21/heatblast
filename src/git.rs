@@ -6,9 +6,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::Write as _;
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 
@@ -38,8 +40,40 @@ impl WorktreeEntry {
     }
 }
 
+/// Variables that choose a repository, or part of one, for Git: the list
+/// `git rev-parse --local-env-vars` prints, which Git itself clears when it
+/// moves into another repository. Inherited from whatever started Heatblast
+/// (a shell inside a Git hook, say), they would send every command to that
+/// repository whatever `-C` says.
+const REPOSITORY_VARIABLES: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+/// The variables a program started for a worktree must not inherit, for
+/// the terminal's shells as well as Heatblast's own Git.
+pub fn repository_variables() -> &'static [&'static str] {
+    REPOSITORY_VARIABLES
+}
+
 pub fn command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
+    for name in REPOSITORY_VARIABLES {
+        cmd.env_remove(name);
+    }
     cmd.arg("-C")
         .arg(dir)
         // Never wait for a password on a terminal we don't have.
@@ -54,6 +88,246 @@ pub fn command(dir: &Path) -> Command {
     cmd
 }
 
+/// How long Heatblast's own Git may run before it's stopped. Reading a big
+/// repository from a cold disk takes seconds; minutes means it's stuck, on
+/// a network share that went away or a filesystem that stopped answering.
+/// The refresh queue only runs a few jobs at once, so a Git left waiting
+/// forever would stop every refresh behind it.
+pub const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Pushing talks to a server, and a big upload is slow, so it gets longer.
+/// Past this the connection is taken to be hung.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// The child and all its I/O share one deadline. A helper can keep a pipe
+/// open after Git exits, and Git can close its own pipes before exiting.
+struct Guarded {
+    child: Option<Child>,
+    #[cfg(windows)]
+    job: Option<WindowsJob>,
+    deadline: Instant,
+}
+
+impl Guarded {
+    fn spawn(cmd: &mut Command, timeout: Duration) -> Result<(Self, Pipes)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().context("could not run git. Is it installed?")?;
+        #[cfg(windows)]
+        let job = WindowsJob::assign(&child);
+        let pipes = Pipes {
+            stdin: child.stdin.take(),
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+        };
+        Ok((
+            Self {
+                child: Some(child),
+                #[cfg(windows)]
+                job,
+                deadline: Instant::now() + timeout,
+            },
+            pipes,
+        ))
+    }
+
+    fn receive<T>(&self, receiver: &mpsc::Receiver<T>) -> io::Result<T> {
+        receive(receiver, self.deadline)
+    }
+
+    fn wait(mut self) -> Result<ExitStatus> {
+        let child = self.child.as_mut().expect("the child is still owned");
+        loop {
+            if let Some(status) = child.try_wait()? {
+                self.child.take();
+                return Ok(status);
+            }
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(timed_out().into());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+    }
+}
+
+impl Drop for Guarded {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            // The child has not been reaped and is the leader of its own group.
+            unsafe {
+                libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+            }
+            #[cfg(windows)]
+            if let Some(job) = &self.job {
+                job.stop();
+            }
+            let _ = child.kill();
+            // Reap even if the OS is still unwinding the process's I/O.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WindowsJob {
+    handle: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(windows)]
+impl WindowsJob {
+    fn assign(child: &Child) -> Option<Self> {
+        use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::*;
+        // Own the job before assigning the child so the handle closes on failure.
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw.is_null() {
+            return None;
+        }
+        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if unsafe { AssignProcessToJobObject(raw, child.as_raw_handle()) } == 0 {
+            return None;
+        }
+        Some(Self { handle: job })
+    }
+
+    fn stop(&self) {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // The owned job handle remains valid throughout the call.
+        unsafe { TerminateJobObject(self.handle.as_raw_handle(), 1) };
+    }
+}
+
+struct Pipes {
+    stdin: Option<std::process::ChildStdin>,
+    stdout: Option<std::process::ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "git exceeded its deadline and was stopped",
+    )
+}
+
+fn receive<T>(receiver: &mpsc::Receiver<T>, deadline: Instant) -> io::Result<T> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(timed_out());
+    }
+    receiver
+        .recv_timeout(remaining)
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => timed_out(),
+            mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::UnexpectedEof.into(),
+        })
+}
+
+fn read_on_thread(mut pipe: impl io::Read + Send + 'static) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = send.send(result);
+    });
+    receive
+}
+
+fn write_on_thread(mut pipe: std::process::ChildStdin, input: Vec<u8>) -> mpsc::Receiver<()> {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = pipe.write_all(&input);
+        let _ = send.send(());
+    });
+    receive
+}
+
+struct TimedReader {
+    chunks: mpsc::Receiver<io::Result<Vec<u8>>>,
+    current: io::Cursor<Vec<u8>>,
+    deadline: Instant,
+    eof: bool,
+}
+
+impl TimedReader {
+    fn new(mut pipe: impl io::Read + Send + 'static, deadline: Instant) -> Self {
+        let (send, chunks) = mpsc::sync_channel(2);
+        std::thread::spawn(move || {
+            let mut buffer = vec![0; 1 << 16];
+            loop {
+                match pipe.read(&mut buffer) {
+                    Ok(0) => {
+                        let _ = send.send(Ok(Vec::new()));
+                        break;
+                    }
+                    Ok(n) if send.send(Ok(buffer[..n].to_vec())).is_ok() => {}
+                    Ok(_) => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        let _ = send.send(Err(error));
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            chunks,
+            current: io::Cursor::default(),
+            deadline,
+            eof: false,
+        }
+    }
+}
+
+impl io::Read for TimedReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.current.read(out)?;
+        if n != 0 || out.is_empty() || self.eof {
+            return Ok(n);
+        }
+        let chunk = receive(&self.chunks, self.deadline)??;
+        self.eof = chunk.is_empty();
+        self.current = io::Cursor::new(chunk);
+        self.current.read(out)
+    }
+}
+
+fn execute(cmd: &mut Command, input: Option<Vec<u8>>, timeout: Duration) -> Result<Output> {
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let (process, pipes) = Guarded::spawn(cmd, timeout)?;
+    let writer = pipes
+        .stdin
+        .zip(input)
+        .map(|(stdin, input)| write_on_thread(stdin, input));
+    let stdout = read_on_thread(pipes.stdout.context("no stdout for git")?);
+    let stderr = read_on_thread(pipes.stderr.context("no stderr for git")?);
+    let stdout = process.receive(&stdout)??;
+    let stderr = process.receive(&stderr)??;
+    if let Some(writer) = writer {
+        process.receive(&writer)?;
+    }
+    let status = process.wait()?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Runs git and returns its standard output, or its error message.
 pub fn run(dir: &Path, args: &[&str]) -> Result<String> {
     run_bytes(dir, args).map(|out| String::from_utf8_lossy(&out).into_owned())
@@ -62,44 +336,52 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<String> {
 /// Like [`run`], but keeps the output as bytes: file names don't have to be
 /// UTF-8, and `-z` output is split on NUL before decoding.
 pub fn run_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = command(dir)
-        .args(args)
-        .output()
-        .context("could not run git. Is it installed?")?;
+    let output = execute(command(dir).args(args), None, TIMEOUT)?;
     check(output, args)
 }
 
-/// Runs Git and hands each line of its output to `line` as it arrives, so a
-/// huge output is never held in memory at once. Lines keep no `\n`.
-pub fn stream_lines(dir: &Path, args: &[&str], mut line: impl FnMut(&[u8])) -> Result<()> {
-    let mut child = command(dir)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("could not run git. Is it installed?")?;
-    // Read on another thread, so Git can't stall on a full error pipe.
-    let mut stderr = child.stderr.take().context("no stderr for git")?;
-    let errors = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stderr, &mut text);
-        text
-    });
-    let stdout = child.stdout.take().context("no stdout for git")?;
-    let mut reader = std::io::BufReader::with_capacity(1 << 16, stdout);
+/// Runs a Git command and hands each line of its output to `line` as it
+/// arrives, so a huge output is never held in memory at once. Lines keep no
+/// `\n`, and one longer than `max_line` bytes is cut there (the rest is
+/// skipped), with `true` passed to say so. `args` are what an error names.
+pub fn stream_command(
+    cmd: &mut Command,
+    args: &[&str],
+    max_line: usize,
+    line: &mut dyn FnMut(&[u8], bool),
+) -> Result<()> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (process, pipes) = Guarded::spawn(cmd, TIMEOUT)?;
+    let errors = read_on_thread(pipes.stderr.context("no stderr for git")?);
+    let stdout = pipes.stdout.context("no stdout for git")?;
+    let mut reader =
+        io::BufReader::with_capacity(1 << 16, TimedReader::new(stdout, process.deadline));
     let mut buffer = Vec::new();
+    let mut cut = false;
     loop {
-        buffer.clear();
-        if std::io::BufRead::read_until(&mut reader, b'\n', &mut buffer)? == 0 {
+        let available = std::io::BufRead::fill_buf(&mut reader)?;
+        if available.is_empty() {
+            if !buffer.is_empty() || cut {
+                line(&buffer, cut);
+            }
             break;
         }
-        if buffer.last() == Some(&b'\n') {
-            buffer.pop();
+        let (piece, used, ends) = match available.iter().position(|&b| b == b'\n') {
+            Some(end) => (&available[..end], end + 1, true),
+            None => (available, available.len(), false),
+        };
+        let room = max_line.saturating_sub(buffer.len());
+        buffer.extend_from_slice(&piece[..piece.len().min(room)]);
+        cut |= piece.len() > room;
+        std::io::BufRead::consume(&mut reader, used);
+        if ends {
+            line(&buffer, cut);
+            buffer.clear();
+            cut = false;
         }
-        line(&buffer);
     }
-    let status = child.wait()?;
-    let stderr = errors.join().unwrap_or_default();
+    let stderr = process.receive(&errors)??;
+    let status = process.wait()?;
     check(
         Output {
             status,
@@ -159,12 +441,7 @@ fn nul_fields(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// Like [`run`], but a failure means "no" instead of an error.
 fn succeeds(dir: &Path, args: &[&str]) -> bool {
-    command(dir)
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    execute(command(dir).args(args), None, TIMEOUT).is_ok_and(|out| out.status.success())
 }
 
 pub fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>> {
@@ -206,7 +483,9 @@ pub fn parse_worktree_list(output: &[u8]) -> Vec<WorktreeEntry> {
         };
         let value = String::from_utf8_lossy(value);
         match key {
-            b"HEAD" => entry.head = Some(value.into_owned()),
+            b"HEAD" if !value.bytes().all(|byte| byte == b'0') => {
+                entry.head = Some(value.into_owned())
+            }
             b"branch" => {
                 entry.branch = Some(
                     value
@@ -242,7 +521,10 @@ pub fn main_worktree(path: &Path) -> Result<PathBuf> {
 }
 
 /// The branch new worktrees start from and diffs compare against:
-/// `origin`'s default branch if known, else a local main, master or trunk.
+/// `origin`'s default branch if known, else a local main, master or trunk,
+/// else one of those on `origin`. A remembered default that no longer
+/// exists (`origin/HEAD` still naming `master` after the remote renamed it
+/// and a fetch pruned it) is passed over, not used.
 pub fn detect_base(repo: &Path) -> Option<String> {
     if let Ok(remote_head) = run(
         repo,
@@ -254,40 +536,44 @@ pub fn detect_base(repo: &Path) -> Option<String> {
         ],
     ) {
         let remote_head = remote_head.trim();
-        if !remote_head.is_empty() {
+        if !remote_head.is_empty() && ref_exists(repo, remote_head) {
             return Some(remote_head.to_string());
         }
     }
-    ["main", "master", "trunk"]
+    let names = ["main", "master", "trunk"];
+    let local = names
         .into_iter()
-        .find(|name| {
-            succeeds(
-                repo,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/heads/{name}"),
-                ],
-            )
-        })
-        .map(String::from)
+        .find(|name| ref_exists(repo, &format!("refs/heads/{name}")))
+        .map(String::from);
+    local.or_else(|| {
+        names
+            .into_iter()
+            .find(|name| ref_exists(repo, &format!("refs/remotes/origin/{name}")))
+            .map(|name| format!("origin/{name}"))
+    })
 }
 
+/// Whether `name` names a commit.
 pub fn ref_exists(repo: &Path, name: &str) -> bool {
-    succeeds(
+    resolve(repo, name).is_some()
+}
+
+/// The commit `rev` names, if it names one: the one `rev-parse --verify`
+/// that every "does this exist" question here comes down to.
+pub fn resolve(repo: &Path, rev: &str) -> Option<String> {
+    run(
         repo,
         &[
             "rev-parse",
             "--verify",
             "--quiet",
-            &format!("{name}^{{commit}}"),
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
         ],
     )
-}
-
-pub fn has_head(dir: &Path) -> bool {
-    succeeds(dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
+    .ok()
+    .map(|out| out.trim().to_string())
+    .filter(|oid| !oid.is_empty())
 }
 
 pub fn check_branch_name(repo: &Path, branch: &str) -> Result<()> {
@@ -340,19 +626,35 @@ pub fn default_worktree_path(home: &Path, repo: &Path, branch: &str) -> PathBuf 
     path
 }
 
-/// Creates a worktree at `path`. An existing branch (local, or on a remote)
-/// is checked out; otherwise a new branch starts from `base`.
 /// A branch a new worktree can start from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Branch {
     /// As Git shortens it: `main`, or `origin/main` for a remote one.
     pub name: String,
-    pub remote: bool,
+    /// For a remote branch, the remote and the branch's name there:
+    /// `("origin", "main")`.
+    pub upstream: Option<(String, String)>,
+}
+
+impl Branch {
+    pub fn is_remote(&self) -> bool {
+        self.upstream.is_some()
+    }
+}
+
+/// The repository's remotes, by name.
+fn remotes(repo: &Path) -> Result<Vec<String>> {
+    Ok(run(repo, &["remote"])?
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(String::from)
+        .collect())
 }
 
 /// Local branches, then remote ones, each most recently committed first.
 /// Remotes' `HEAD` pointers are left out; they only name another branch.
-pub fn branches(repo: &Path) -> Result<Vec<Branch>> {
+pub fn branches(repo: &Path) -> Result<(Vec<Branch>, Vec<String>)> {
     let output = run(
         repo,
         &[
@@ -365,57 +667,205 @@ pub fn branches(repo: &Path) -> Result<Vec<Branch>> {
             "refs/remotes",
         ],
     )?;
+    let remotes = remotes(repo)?;
     let mut branches: Vec<Branch> = output
         .lines()
         .filter_map(|line| {
             let mut fields = line.split('\0');
             let (full, short, symref) = (fields.next()?, fields.next()?, fields.next()?);
-            symref.is_empty().then(|| Branch {
+            if !symref.is_empty() {
+                return None;
+            }
+            let upstream = match full.strip_prefix("refs/remotes/") {
+                // Remote names can hold a slash, so the longest that fits.
+                Some(rest) => {
+                    let remote = remotes
+                        .iter()
+                        .filter(|r| rest.starts_with(&format!("{r}/")))
+                        .max_by_key(|r| r.len())?;
+                    Some((remote.clone(), rest[remote.len() + 1..].to_string()))
+                }
+                None => None,
+            };
+            Some(Branch {
                 name: short.to_string(),
-                remote: full.starts_with("refs/remotes/"),
+                upstream,
             })
         })
         .collect();
-    branches.sort_by_key(|b| b.remote);
-    Ok(branches)
+    branches.sort_by_key(Branch::is_remote);
+    Ok((branches, remotes))
 }
 
-/// Adds a worktree for `branch`. An existing branch, local or on `origin`,
-/// is checked out as it is. A new one starts at `start`, or at `HEAD` when
-/// there's none; a `start` that doesn't exist is an error, never a silent
-/// fallback, so a typo can't put the work on the wrong commit.
-pub fn add_worktree(repo: &Path, path: &Path, branch: &str, start: Option<&str>) -> Result<()> {
+/// What making a worktree for a branch name does. Both the New Worktree
+/// dialog, to say what will happen, and [`add_worktree`], to do it, decide
+/// here, so they can't disagree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Checkout {
+    /// A local branch, checked out as it is.
+    Local(String),
+    /// A branch only on a remote: a local branch of the same name is made,
+    /// tracking it. `upstream` is the remote branch, as Git shortens it.
+    Track { branch: String, upstream: String },
+    /// No such branch: a new one, starting where asked.
+    New,
+    /// A new branch called `origin/x` would make `origin/x` mean the local
+    /// branch from then on, hiding the remote's, so it's refused.
+    HidesRemote(String),
+    /// The explicitly requested remote branch needs a different local name.
+    RemoteConflict { branch: String, upstream: String },
+}
+
+impl Checkout {
+    /// The local branch the worktree ends up on, for a branch typed as
+    /// `typed`: `develop` for `origin/develop`.
+    pub fn branch<'a>(&'a self, typed: &'a str) -> &'a str {
+        match self {
+            Checkout::Local(branch) | Checkout::Track { branch, .. } => branch,
+            Checkout::New | Checkout::HidesRemote(_) | Checkout::RemoteConflict { .. } => typed,
+        }
+    }
+
+    /// Whether the branch already exists, so there's nowhere to start it.
+    pub fn exists(&self) -> bool {
+        matches!(self, Checkout::Local(_) | Checkout::Track { .. })
+    }
+
+    pub fn problem(&self, typed: &str) -> Option<String> {
+        match self {
+            Checkout::HidesRemote(remote) => Some(format!(
+                "A branch called {typed} would hide {remote}'s branches. Choose a different name."
+            )),
+            Checkout::RemoteConflict { branch, upstream } => Some(format!(
+                "Local branch {branch} already exists. Enter {branch} to open it, or pick {upstream} under Start from with a new branch name."
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// What [`add_worktree`] does for `name`, given the repository's branches
+/// and remotes. Typing a remote branch as it's listed (`origin/develop`)
+/// checks out `develop` tracking it. A branch on several remotes tracks
+/// `origin`'s, or else the first listed.
+pub fn checkout(branches: &[Branch], remotes: &[String], name: &str) -> Checkout {
+    let local = |name: &str| branches.iter().any(|b| !b.is_remote() && b.name == name);
+    if let Some((remote, branch)) = branches.iter().find_map(|b| {
+        let (remote, branch) = b.upstream.as_ref()?;
+        (b.name == name || format!("{remote}/{branch}") == name).then_some((remote, branch))
+    }) {
+        let upstream = format!("{remote}/{branch}");
+        return if local(branch) {
+            Checkout::RemoteConflict {
+                branch: branch.clone(),
+                upstream,
+            }
+        } else {
+            Checkout::Track {
+                branch: branch.clone(),
+                upstream,
+            }
+        };
+    }
+    if local(name) {
+        return Checkout::Local(name.to_string());
+    }
+    let mut on_remotes = branches.iter().filter(|b| {
+        b.upstream
+            .as_ref()
+            .is_some_and(|(_, branch)| branch == name)
+    });
+    let first = on_remotes.next();
+    let chosen = branches
+        .iter()
+        .find(|b| {
+            b.upstream
+                .as_ref()
+                .is_some_and(|(r, branch)| r == "origin" && branch == name)
+        })
+        .or(first);
+    if let Some(remote) = chosen {
+        let (remote, branch) = remote.upstream.as_ref().expect("matched a remote branch");
+        return Checkout::Track {
+            branch: name.to_string(),
+            upstream: format!("{remote}/{branch}"),
+        };
+    }
+    if let Some(remote) = remotes.iter().find(|r| name.starts_with(&format!("{r}/"))) {
+        return Checkout::HidesRemote(remote.clone());
+    }
+    Checkout::New
+}
+
+/// Adds a worktree for `branch`, as [`checkout`] decides. A new branch starts
+/// at `start`, or at `HEAD` when there's none; a `start` that doesn't exist
+/// is an error, never a silent fallback, so a typo can't put the work on the
+/// wrong commit.
+fn worktree_checkout(repo: &Path, branch: &str) -> Result<Checkout> {
     check_branch_name(repo, branch)?;
+    let (branches, remotes) = branches(repo)?;
+    let decision = checkout(&branches, &remotes, branch);
+    if let Some(problem) = decision.problem(branch) {
+        bail!("{problem}");
+    }
+    Ok(decision)
+}
+
+pub fn create_worktree(
+    repo: &Path,
+    home: &Path,
+    branch: &str,
+    start: Option<&str>,
+) -> Result<PathBuf> {
+    let checkout = worktree_checkout(repo, branch)?;
+    let path = default_worktree_path(home, repo, checkout.branch(branch));
+    add_checkout(repo, &path, branch, start, checkout)?;
+    Ok(listed_path(repo, &path))
+}
+
+#[cfg(test)]
+pub fn add_worktree(repo: &Path, path: &Path, branch: &str, start: Option<&str>) -> Result<()> {
+    add_checkout(repo, path, branch, start, worktree_checkout(repo, branch)?)
+}
+
+fn add_checkout(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    start: Option<&str>,
+    checkout: Checkout,
+) -> Result<()> {
+    let mut cmd = command(repo);
+    cmd.args(["worktree", "add"]);
+    match checkout {
+        Checkout::Local(branch) => {
+            cmd.arg("--end-of-options").arg(path).arg(branch);
+        }
+        // The remote branch by its full name, so a local branch that happens
+        // to be called `origin/x` can't be taken for it.
+        Checkout::Track { branch, upstream } => {
+            cmd.args(["--track", "-b", &branch, "--end-of-options"])
+                .arg(path)
+                .arg(format!("refs/remotes/{upstream}"));
+        }
+        Checkout::New => {
+            let start = match start {
+                Some(start) => resolve(repo, start)
+                    .with_context(|| format!("there's no branch or commit called \"{start}\""))?,
+                None => "HEAD".into(),
+            };
+            // --no-track: a new branch shouldn't push to its starting branch.
+            cmd.args(["--no-track", "-b", branch, "--end-of-options"])
+                .arg(path)
+                .arg(start);
+        }
+        other => bail!("{}", other.problem(branch).unwrap_or_default()),
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", crate::paths::display(parent)))?;
     }
-    let path_arg = path.to_string_lossy();
-    let local = ref_exists(repo, &format!("refs/heads/{branch}"));
-    let remote = ref_exists(repo, &format!("refs/remotes/origin/{branch}"));
-    if local || remote {
-        // For a remote-only branch, git creates a local branch tracking it.
-        run(repo, &["worktree", "add", &path_arg, branch])?;
-    } else {
-        let start = match start {
-            Some(start) if ref_exists(repo, start) => start,
-            Some(start) => bail!("there's no branch or commit called \"{start}\""),
-            None => "HEAD",
-        };
-        // --no-track: a new branch shouldn't push to its starting branch.
-        run(
-            repo,
-            &[
-                "worktree",
-                "add",
-                "--no-track",
-                "-b",
-                branch,
-                &path_arg,
-                start,
-            ],
-        )?;
-    }
+    check(execute(&mut cmd, None, TIMEOUT)?, &["worktree", "add"])?;
     Ok(())
 }
 
@@ -436,22 +886,41 @@ pub fn listed_path(repo: &Path, path: &Path) -> PathBuf {
 }
 
 pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
-    let path_arg = path.to_string_lossy();
-    let mut args = vec!["worktree", "remove"];
+    let mut cmd = command(repo);
+    cmd.args(["worktree", "remove"]);
     if force {
-        args.push("--force");
+        cmd.arg("--force");
     }
-    args.push(&path_arg);
-    run(repo, &args)?;
+    // As the path it is, not a lossy copy of its name.
+    cmd.arg(path);
+    check(execute(&mut cmd, None, TIMEOUT)?, &["worktree", "remove"])?;
     Ok(())
+}
+
+/// Whether the worktree has what `git worktree remove` refuses to delete
+/// without `--force`: changes, staged or not, and files that are neither
+/// tracked nor ignored. It never takes `index.lock`.
+pub fn has_uncommitted(worktree: &Path) -> Result<bool> {
+    let output = run_bytes(
+        worktree,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "-z",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    Ok(!output.is_empty())
 }
 
 /// Pushes the worktree's branch to a same-named branch on `origin`.
 pub fn push(worktree: &Path) -> Result<String> {
-    let output = command(worktree)
-        .args(["push", "--set-upstream", "origin", "HEAD"])
-        .output()
-        .context("could not run git")?;
+    let output = execute(
+        command(worktree).args(["push", "--set-upstream", "origin", "HEAD"]),
+        None,
+        PUSH_TIMEOUT,
+    )?;
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if output.status.success() {
         Ok(stderr)
@@ -471,59 +940,273 @@ pub fn common_dir(repo: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(output.trim()))
 }
 
-/// What a worktree's changes are compared against: where its branch split
-/// from `base`, or HEAD if there is no base or no shared history.
-pub fn compare_point(worktree: &Path, base: Option<&str>) -> Option<String> {
+/// What one of Heatblast's temporary folders holds, which names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Staging {
+    /// A copy being built (Paste, shared files).
+    Copy,
+    /// A file being saved.
+    Save,
+    /// The old contents of a file written in place.
+    Recovery,
+}
+
+impl Staging {
+    pub const ALL: [Staging; 3] = [Staging::Copy, Staging::Save, Staging::Recovery];
+
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Staging::Copy => ".heatblast-copy-",
+            Staging::Save => ".heatblast-save-",
+            Staging::Recovery => ".heatblast-recovery-",
+        }
+    }
+}
+
+/// Staging that Git can't accidentally add. A copy or editor write can
+/// contain ignored material even though its temporary name isn't ignored.
+/// It goes in the Git folder when that's on the same volume; otherwise
+/// beside `dir`, once rules of Heatblast's in `info/exclude` make Git ignore
+/// it.
+pub fn private_staging(dir: &Path, kind: Staging) -> std::io::Result<tempfile::TempDir> {
+    let error = |error: anyhow::Error| std::io::Error::other(format!("{error:#}"));
+    let dir = dir.canonicalize()?;
+    let mut staging = tempfile::Builder::new();
+    staging.prefix(kind.prefix());
+    for root in dir.ancestors() {
+        match std::fs::symlink_metadata(root.join(".git")) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+        let output = run_bytes(root, &["rev-parse", "--absolute-git-dir"]).map_err(error)?;
+        let git_dir = output.strip_suffix(b"\n").unwrap_or(&output);
+        #[cfg(windows)]
+        let git_dir = git_dir.strip_suffix(b"\r").unwrap_or(git_dir);
+        let git_dir = path_from_bytes(git_dir).canonicalize()?;
+        let same_volume = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                std::fs::metadata(&git_dir)?.dev() == std::fs::metadata(&dir)?.dev()
+            }
+            #[cfg(not(unix))]
+            {
+                git_dir.components().next() == dir.components().next()
+            }
+        };
+        let protected = git_dir
+            .strip_prefix(root)
+            .ok()
+            .is_none_or(|relative| relative.starts_with(".git"));
+        if same_volume
+            && protected
+            && let Ok(private) = staging.tempdir_in(&git_dir)
+        {
+            return Ok(private);
+        }
+        // A worktree can be on a different volume from its Git directory.
+        // A same-volume staging directory is safe only if Git ignores it,
+        // which is checked before anything is written in it.
+        let private = staging.tempdir_in(&dir)?;
+        let relative = private
+            .path()
+            .strip_prefix(root)
+            .map_err(std::io::Error::other)?
+            .to_path_buf();
+        let hidden = || {
+            ignored(root, std::slice::from_ref(&relative))
+                .map(|ignored| ignored.contains(&relative))
+                .map_err(error)
+        };
+        if hidden()? {
+            return Ok(private);
+        }
+        crate::shared_files::ignore_staging(root).map_err(error)?;
+        if hidden()? {
+            return Ok(private);
+        }
+        return Err(std::io::Error::other(
+            "no private staging directory on this volume: a rule in the worktree makes Git \
+             see Heatblast's temporary folders",
+        ));
+    }
+    staging.tempdir_in(dir)
+}
+
+/// What a worktree's changes are compared against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Comparison {
+    /// The commit where the branch split from the base; HEAD when it can't
+    /// be found; the empty tree before the first commit, so everything shows
+    /// as new.
+    pub point: String,
+    /// Why `point` isn't where the branch split from the base, when the base
+    /// was asked for but couldn't be used: shown with the changes, so "no
+    /// changes" can't be mistaken for "nothing since the base".
+    pub problem: Option<String>,
+}
+
+/// Where `worktree`'s changes start: where its branch split from `base`.
+pub fn comparison(worktree: &Path, base: Option<&str>) -> Result<Comparison> {
     // Usually this is one command: `merge-base` only fails without a HEAD,
     // without the base, or without shared history.
     if let Some(base) = base
-        && let Ok(merge_base) = run(worktree, &["merge-base", "HEAD", base])
+        && let Ok(merge_base) = run(worktree, &["merge-base", "--end-of-options", "HEAD", base])
     {
         let merge_base = merge_base.trim();
         if !merge_base.is_empty() {
-            return Some(merge_base.to_string());
+            return Ok(Comparison {
+                point: merge_base.to_string(),
+                problem: None,
+            });
         }
     }
-    has_head(worktree).then(|| "HEAD".into())
+    let Some(head) = resolve(worktree, "HEAD") else {
+        return Ok(Comparison {
+            point: empty_tree(worktree)?,
+            problem: None,
+        });
+    };
+    let problem = base.map(|base| {
+        if ref_exists(worktree, base) {
+            format!(
+                "{base} shares no history with this branch, so changes are compared with \
+                 its last commit."
+            )
+        } else {
+            format!(
+                "There's no {base} in this repository, so changes are compared with the last \
+                 commit. Pick another base branch in Settings."
+            )
+        }
+    });
+    Ok(Comparison {
+        point: head,
+        problem,
+    })
 }
 
-/// The commit `rev` names, if it names one.
-pub fn resolve(repo: &Path, rev: &str) -> Option<String> {
-    run(
-        repo,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{rev}^{{commit}}"),
-        ],
-    )
-    .ok()
-    .map(|out| out.trim().to_string())
-    .filter(|oid| !oid.is_empty())
+/// The id of a tree with nothing in it, as this repository hashes objects:
+/// SHA-1 and SHA-256 repositories name it differently.
+fn empty_tree(repo: &Path) -> Result<String> {
+    let args = ["hash-object", "-t", "tree", "--stdin"];
+    let id = check(output_with_input(repo, &args, Vec::new())?, &args)?;
+    let id = String::from_utf8_lossy(&id).trim().to_string();
+    if id.is_empty() {
+        bail!("git hash-object gave no id for the empty tree");
+    }
+    Ok(id)
+}
+
+/// A private copy of a worktree's index for one `git diff` to use.
+///
+/// Comparing with the working tree, `git diff` refreshes the index's cached
+/// file times and writes the index back, holding `index.lock` while it does,
+/// whenever a file was touched without changing (a formatter, a checkout,
+/// an agent rewriting a file with the same contents). An agent's `git add`
+/// or `git commit` at that moment fails with "index.lock: File exists".
+/// `GIT_OPTIONAL_LOCKS=0` doesn't stop this one. On a copy, Git refreshes and
+/// writes the copy, and gives the same answer.
+pub struct PrivateIndex {
+    folder: tempfile::TempDir,
+}
+
+impl PrivateIndex {
+    pub fn of(worktree: &Path) -> Result<Self> {
+        let index = run(
+            worktree,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        )?;
+        let index = PathBuf::from(index.trim_end_matches(['\n', '\r']));
+        let folder = tempfile::Builder::new()
+            .prefix("heatblast-index")
+            .tempdir()?;
+        // A new name, so on APFS and Btrfs the copy is a clone. No index yet
+        // (nothing ever staged) means none to copy.
+        match std::fs::copy(&index, folder.path().join("index")) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not copy {}", crate::paths::display(&index)));
+            }
+        }
+        Ok(Self { folder })
+    }
+
+    /// `git` with the copy as its index. A split index (a rare setting) is
+    /// written whole into the copy, not as a new shared file in `.git`.
+    pub fn command(&self, worktree: &Path) -> Command {
+        let mut cmd = command(worktree);
+        cmd.env("GIT_INDEX_FILE", self.folder.path().join("index"))
+            .args(["-c", "core.splitIndex=false"]);
+        cmd
+    }
 }
 
 /// Every file that differs from the compare point, committed or not, plus
 /// new files Git doesn't ignore: the same set the Changes view shows.
 pub fn changed_files(worktree: &Path, base: Option<&str>) -> Result<BTreeMap<PathBuf, FileStatus>> {
-    let mut args = vec![
+    let compared = comparison(worktree, base)?;
+    let index = PrivateIndex::of(worktree)?;
+    let args = [
         "diff",
         "--name-status",
         "-z",
         "--find-renames",
         "--no-ext-diff",
+        "--end-of-options",
+        &compared.point,
+        "--",
     ];
-    let point = compare_point(worktree, base);
-    match &point {
-        Some(point) => args.push(point),
-        // No commits yet: what's staged.
-        None => args.extend(["--cached", EMPTY_TREE]),
+    let output = execute(index.command(worktree).args(args), None, TIMEOUT)?;
+    let mut files = parse_name_status(&check(output, &args)?);
+    for path in staged_only(&index, worktree, &compared, &files)? {
+        files.insert(path, FileStatus::Staged);
     }
-    let mut files = parse_name_status(&run_bytes(worktree, &args)?);
-    for path in untracked_files(worktree)? {
-        files.insert(path, FileStatus::Untracked);
+    for path in untracked_with(&mut index.command(worktree))? {
+        let status = if files.contains_key(&path) {
+            FileStatus::StagedRemoval
+        } else {
+            FileStatus::Untracked
+        };
+        files.insert(path, status);
     }
     Ok(files)
+}
+
+/// Files whose staged version differs from the compare point although the
+/// file on disk doesn't: an edit staged, then undone on disk. Comparing the
+/// disk with the base shows nothing for them, but `git commit` would still
+/// commit the staged edit, so they're listed on their own.
+pub fn staged_only(
+    index: &PrivateIndex,
+    worktree: &Path,
+    compared: &Comparison,
+    changed: &BTreeMap<PathBuf, FileStatus>,
+) -> Result<Vec<PathBuf>> {
+    // The index against a commit reads no files and writes nothing.
+    let args = [
+        "diff",
+        "--cached",
+        "--name-only",
+        "-z",
+        // Renamed as the disk diff renames, so a rename's old name
+        // isn't taken for a file of its own.
+        "--find-renames",
+        "--end-of-options",
+        &compared.point,
+        "--",
+    ];
+    let staged = check(
+        execute(index.command(worktree).args(args), None, TIMEOUT)?,
+        &args,
+    )?;
+    Ok(nul_fields(&staged)
+        .map(path_from_bytes)
+        .filter(|path| !changed.contains_key(path))
+        .collect())
 }
 
 /// Parses `git diff --name-status -z`: a status field, then one path, or two
@@ -553,15 +1236,104 @@ pub fn parse_name_status(output: &[u8]) -> BTreeMap<PathBuf, FileStatus> {
 }
 
 pub fn untracked_files(worktree: &Path) -> Result<Vec<PathBuf>> {
-    let output = run_bytes(
-        worktree,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )?;
+    untracked_with(&mut command(worktree))
+}
+
+pub fn untracked_with(cmd: &mut Command) -> Result<Vec<PathBuf>> {
+    let args = ["ls-files", "--others", "--exclude-standard", "-z"];
+    let output = check(execute(cmd.args(args), None, TIMEOUT)?, &args)?;
     Ok(nul_fields(&output)
         // A trailing slash marks a nested repository, not a file.
         .filter(|f| !f.ends_with(b"/"))
         .map(path_from_bytes)
         .collect())
+}
+
+/// Every file in `worktree` that Git doesn't ignore, relative to it, sorted:
+/// tracked files still on disk, and new ones. Submodules, which are folders,
+/// are left out.
+pub fn files(worktree: &Path) -> Result<Vec<PathBuf>> {
+    // `--stage` gives each tracked file's mode, to tell submodules apart.
+    let tracked = run_bytes(worktree, &["ls-files", "--stage", "-t", "-z"])?;
+    let deleted = run_bytes(worktree, &["ls-files", "--deleted", "-z"])?;
+    let deleted: HashSet<&[u8]> = nul_fields(&deleted).collect();
+    let mut files: Vec<PathBuf> = nul_fields(&tracked)
+        .filter_map(|record| {
+            // `<mode> <id> <stage>\t<path>`
+            let tab = record.iter().position(|&b| b == b'\t')?;
+            let (info, path) = (&record[..tab], &record[tab + 1..]);
+            if info.get(2..)?.starts_with(b"160000 ") || deleted.contains(path) {
+                return None;
+            }
+            let path = path_from_bytes(path);
+            (!info.starts_with(b"S ") || std::fs::symlink_metadata(worktree.join(&path)).is_ok())
+                .then_some(path)
+        })
+        .chain(untracked_files(worktree)?)
+        .collect();
+    // A file with a merge conflict is listed once per side.
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// A commit, as the history list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub id: String,
+    /// The id as Git abbreviates it: as short as stays unique.
+    pub short: String,
+    pub author: String,
+    /// When it was written, in seconds since 1970.
+    pub time: i64,
+    /// The message's first line.
+    pub subject: String,
+}
+
+/// Up to `count` commits of the history that ends at `start`, newest first,
+/// after leaving out the `skip` newest; and whether older ones are left.
+/// Every page comes from the same `start`, so a commit made between two
+/// pages doesn't shift the second.
+pub fn log(worktree: &Path, start: &str, skip: usize, count: usize) -> Result<(Vec<Commit>, bool)> {
+    let skip = format!("--skip={skip}");
+    // One more than asked for says whether there are more.
+    let max = format!("--max-count={}", count + 1);
+    let output = run(
+        worktree,
+        &[
+            "log",
+            "--no-color",
+            "--no-show-signature",
+            // Fields can't hold a NUL, and `%s` is one line.
+            "--format=%H%x00%h%x00%aN%x00%at%x00%s",
+            &skip,
+            &max,
+            start,
+            "--",
+        ],
+    )?;
+    let mut commits: Vec<Commit> = output.lines().filter_map(parse_commit).collect();
+    let more = commits.len() > count;
+    commits.truncate(count);
+    Ok((commits, more))
+}
+
+fn parse_commit(line: &str) -> Option<Commit> {
+    let mut fields = line.splitn(5, '\0');
+    let (id, short, author, time, subject) = (
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+    );
+    Some(Commit {
+        id: id.to_string(),
+        short: short.to_string(),
+        author: author.to_string(),
+        time: time.parse().ok()?,
+        subject: subject.to_string(),
+    })
 }
 
 /// Which of `paths` (relative to `worktree`) Git ignores, by the same rules
@@ -590,9 +1362,7 @@ pub fn ignored(worktree: &Path, paths: &[PathBuf]) -> Result<HashSet<PathBuf>> {
         // Paths are names, not patterns: `[` or `*` in one means itself.
         cmd.args(["--literal-pathspecs", "ls-files", "-z", "--cached", "--"]);
         cmd.args(chunk);
-        let output = cmd
-            .output()
-            .context("could not run git. Is it installed?")?;
+        let output = execute(&mut cmd, None, TIMEOUT)?;
         tracked.extend(nul_fields(&check(output, &["ls-files"])?).map(path_from_bytes));
     }
     Ok(matched
@@ -623,75 +1393,102 @@ fn matching_ignore_rules(worktree: &Path, paths: &[PathBuf]) -> Result<HashSet<P
 
 /// Runs Git with `input` on its standard input.
 fn output_with_input(dir: &Path, args: &[&str], input: Vec<u8>) -> Result<Output> {
-    let mut child = command(dir)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("could not run git. Is it installed?")?;
-    // Written from another thread, so a full output pipe can't deadlock us.
-    let mut stdin = child.stdin.take().context("no stdin for git")?;
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let output = child.wait_with_output()?;
-    let _ = writer.join();
-    Ok(output)
+    execute(command(dir).args(args), Some(input), TIMEOUT)
 }
 
-/// The contents of the blobs no bigger than `max` bytes, by id, with one
-/// `cat-file` asking their sizes and one reading them, however many there
-/// are. Others are left out.
-pub fn read_blobs(repo: &Path, ids: &[String], max: u64) -> Result<HashMap<String, Vec<u8>>> {
+/// The contents of the blobs no bigger than `max` bytes each, by id, with
+/// one `cat-file` asking their sizes and one reading them, however many
+/// there are. Blobs past `total` bytes in all, and others too big, are left
+/// out. Each is read straight into its place, never held twice.
+pub fn read_blobs(
+    repo: &Path,
+    ids: &[String],
+    max: u64,
+    total: u64,
+) -> Result<HashMap<String, Vec<u8>>> {
     let mut blobs = HashMap::new();
-    if ids.is_empty() {
+    let mut unique: Vec<&str> = Vec::new();
+    let mut seen = HashSet::new();
+    for id in ids {
+        if seen.insert(id.as_str()) {
+            unique.push(id);
+        }
+    }
+    if unique.is_empty() {
         return Ok(blobs);
     }
-    let lines = |ids: &[&str]| {
+    let lines = |ids: &[&str]| -> Vec<u8> {
         ids.iter()
             .flat_map(|id| [id.as_bytes(), b"\n"])
             .flatten()
             .copied()
             .collect()
     };
-    let all: Vec<&str> = ids.iter().map(String::as_str).collect();
     let args = [
         "cat-file",
         "--batch-check=%(objectname) %(objecttype) %(objectsize)",
     ];
-    let sizes = check(output_with_input(repo, &args, lines(&all))?, &args)?;
+    let sizes = check(output_with_input(repo, &args, lines(&unique))?, &args)?;
+    let mut budget = total;
     let small: Vec<&str> = String::from_utf8_lossy(&sizes)
         .lines()
         .filter_map(|line| {
             let mut parts = line.split(' ');
             let (id, kind, size) = (parts.next()?, parts.next()?, parts.next()?);
             let size: u64 = size.parse().ok()?;
-            (kind == "blob" && size <= max).then_some(id)
+            let fits = kind == "blob" && size <= max && size <= budget;
+            budget -= if fits { size } else { 0 };
+            fits.then(|| seen.get(id).copied()).flatten()
         })
-        .filter_map(|id| all.iter().find(|wanted| **wanted == id).copied())
         .collect();
     if small.is_empty() {
         return Ok(blobs);
     }
     let args = ["cat-file", "--batch"];
-    let output = check(output_with_input(repo, &args, lines(&small))?, &args)?;
+    let mut cmd = command(repo);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (process, pipes) = Guarded::spawn(&mut cmd, TIMEOUT)?;
+    let input = lines(&small);
+    let writer = pipes.stdin.map(|stdin| write_on_thread(stdin, input));
+    let errors = read_on_thread(pipes.stderr.context("no stderr for git")?);
+    let stdout = pipes.stdout.context("no stdout for git")?;
+    let mut reader = io::BufReader::new(TimedReader::new(stdout, process.deadline));
     // Each is `<id> blob <size>\n`, the contents, and `\n`.
-    let mut rest = &output[..];
-    while let Some(end) = rest.iter().position(|&b| b == b'\n') {
-        let header = String::from_utf8_lossy(&rest[..end]).into_owned();
-        rest = &rest[end + 1..];
-        let mut parts = header.split(' ');
+    let mut header = String::new();
+    loop {
+        header.clear();
+        if std::io::BufRead::read_line(&mut reader, &mut header)? == 0 {
+            break;
+        }
+        let mut parts = header.trim_end().split(' ');
         let (Some(id), Some(_), Some(size)) = (parts.next(), parts.next(), parts.next()) else {
             break;
         };
         let Ok(size) = size.parse::<usize>() else {
             break;
         };
-        if rest.len() < size {
-            break;
-        }
-        blobs.insert(id.to_string(), rest[..size].to_vec());
-        rest = rest.get(size + 1..).unwrap_or_default();
+        let mut contents = vec![0; size];
+        reader.read_exact(&mut contents)?;
+        let mut newline = [0];
+        let _ = reader.read_exact(&mut newline);
+        blobs.insert(id.to_string(), contents);
     }
+    if let Some(writer) = writer {
+        process.receive(&writer)?;
+    }
+    let stderr = process.receive(&errors)??;
+    let status = process.wait()?;
+    check(
+        Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        },
+        &args,
+    )?;
     Ok(blobs)
 }
 
@@ -730,9 +1527,6 @@ fn parse_version(text: &str) -> Option<(u32, u32)> {
     let mut parts = version.split(|c: char| !c.is_ascii_digit());
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
-
-/// Git's hash for a tree with nothing in it.
-pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 #[cfg(test)]
 pub mod tests {
@@ -878,8 +1672,9 @@ pub mod tests {
 
         let names: Vec<_> = branches(&clone)
             .unwrap()
+            .0
             .into_iter()
-            .map(|b| (b.name, b.remote))
+            .map(|b| (b.name.clone(), b.is_remote()))
             .collect();
         assert_eq!(
             names,
@@ -966,6 +1761,258 @@ pub mod tests {
         assert!(check_branch_name(&repo, "fix/auth").is_ok());
     }
 
+    /// A clone of `repo` as `name`, beside it, with `repo` as `origin`.
+    fn clone_of(repo: &Path, name: &str) -> PathBuf {
+        let clone = repo.with_file_name(name);
+        git(
+            repo.parent().unwrap(),
+            &[
+                "clone",
+                "-q",
+                repo.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        clone
+    }
+
+    #[test]
+    fn a_remembered_default_branch_that_is_gone_is_passed_over() {
+        let (_dir, repo) = repo();
+        git(&repo, &["branch", "-m", "main", "master"]);
+        let clone = clone_of(&repo, "clone");
+        assert_eq!(detect_base(&clone).as_deref(), Some("origin/master"));
+        // Upstream renames master to main; a pruning fetch leaves
+        // origin/HEAD naming a branch that's gone.
+        git(&repo, &["branch", "-m", "master", "main"]);
+        git(&clone, &["fetch", "-q", "--prune"]);
+        git(&clone, &["branch", "-q", "-m", "master", "old"]);
+        assert_eq!(detect_base(&clone).as_deref(), Some("origin/main"));
+    }
+
+    #[test]
+    fn remote_branches_are_checked_out_tracking_them() {
+        let (_dir, repo) = repo();
+        git(&repo, &["branch", "develop"]);
+        let clone = clone_of(&repo, "clone");
+        // A second remote with the same branch, as in a fork.
+        git(
+            &clone,
+            &["remote", "add", "upstream", repo.to_str().unwrap()],
+        );
+        git(&clone, &["fetch", "-q", "upstream"]);
+
+        let path = worktree_path(&clone, "develop");
+        add_worktree(&clone, &path, "develop", Some("main")).unwrap();
+        let upstream = run(&path, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap();
+        assert_eq!(upstream.trim(), "origin/develop");
+
+        // Typed as listed: the remote branch, not a new local one with
+        // that name hiding it.
+        let (_dir2, repo2) = super::tests::repo();
+        git(&repo2, &["branch", "fix"]);
+        let clone2 = clone_of(&repo2, "clone2");
+        let path = worktree_path(&clone2, "origin/fix");
+        add_worktree(&clone2, &path, "origin/fix", Some("main")).unwrap();
+        assert!(!ref_exists(&clone2, "refs/heads/origin/fix"));
+        let branch = run(&path, &["branch", "--show-current"]).unwrap();
+        assert_eq!(branch.trim(), "fix");
+        // And a new branch named like a remote's is refused.
+        let error =
+            add_worktree(&clone2, &worktree_path(&clone2, "x"), "origin/new", None).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("would hide origin"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn repository_variables_are_gits_own_list() {
+        let listed = run(Path::new("."), &["rev-parse", "--local-env-vars"]).unwrap();
+        let mut listed: Vec<&str> = listed.lines().collect();
+        let mut ours = REPOSITORY_VARIABLES.to_vec();
+        listed.sort();
+        ours.sort();
+        assert_eq!(ours, listed);
+        // And every Git Heatblast runs goes without them.
+        let cmd = command(Path::new("."));
+        let removed: Vec<_> = cmd
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        for name in REPOSITORY_VARIABLES {
+            assert!(removed.iter().any(|r| r == name), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_command_is_stopped() {
+        let started = std::time::Instant::now();
+        let error = execute(
+            Command::new("sleep").arg("30"),
+            None,
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(format!("{error}").contains("was stopped"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // One that finishes in time isn't.
+        let out = execute(Command::new("echo").arg("hi"), None, Duration::from_secs(5)).unwrap();
+        assert_eq!(out.stdout, b"hi\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_deadline_stays_armed_after_output_closes() {
+        let error = execute(
+            Command::new("sh").args(["-c", "exec >/dev/null 2>/dev/null; sleep 1"]),
+            None,
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
+        );
+    }
+
+    #[test]
+    fn staged_temporary_contents_stay_out_of_git() {
+        let (_dir, repo) = repo();
+        let staging = private_staging(&repo, Staging::Save).unwrap();
+        std::fs::write(staging.path().join("fixture"), "dummy value").unwrap();
+        assert!(untracked_files(&repo).unwrap().is_empty());
+    }
+
+    /// Staging beside the file, as when the Git folder is on another volume
+    /// or inside the checkout, is hidden by rules in `info/exclude`.
+    #[test]
+    fn staging_outside_the_git_folder_is_excluded_first() {
+        let (_dir, repo) = repo();
+        git(&repo, &["init", "-q", "--separate-git-dir", "metadata"]);
+        std::fs::create_dir(repo.join("src")).unwrap();
+        let visible = |repo: &Path| {
+            untracked_files(repo)
+                .unwrap()
+                .iter()
+                .any(|path| path.to_string_lossy().contains(".heatblast-"))
+        };
+        for kind in [Staging::Save, Staging::Copy] {
+            let staging = private_staging(&repo.join("src"), kind).unwrap();
+            assert!(
+                staging
+                    .path()
+                    .starts_with(repo.join("src").canonicalize().unwrap())
+            );
+            std::fs::write(staging.path().join("fixture"), "dummy value").unwrap();
+            assert!(!visible(&repo), "{kind:?}");
+        }
+        // The rules are added once.
+        let exclude = std::fs::read_to_string(repo.join("metadata/info/exclude")).unwrap();
+        assert_eq!(
+            exclude.matches(".heatblast-save-*/").count(),
+            1,
+            "{exclude}"
+        );
+
+        // A rule of the worktree's own that un-ignores them wins: nothing is
+        // staged where Git can see it.
+        std::fs::write(repo.join(".gitignore"), "!.heatblast-save-*/\n").unwrap();
+        assert!(private_staging(&repo.join("src"), Staging::Save).is_err());
+        assert!(!visible(&repo));
+    }
+
+    #[test]
+    fn sparse_checkout_omissions_are_not_search_results() {
+        let (_dir, repo) = repo();
+        std::fs::create_dir_all(repo.join("selected")).unwrap();
+        std::fs::create_dir_all(repo.join("omitted")).unwrap();
+        std::fs::write(repo.join("selected/file"), "a").unwrap();
+        std::fs::write(repo.join("omitted/file"), "b").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "add sparse fixture"]);
+        git(&repo, &["sparse-checkout", "set", "selected"]);
+        let paths = files(&repo).unwrap();
+        assert!(paths.contains(&PathBuf::from("selected/file")));
+        assert!(!paths.contains(&PathBuf::from("omitted/file")));
+    }
+
+    #[test]
+    fn long_lines_are_cut_as_they_stream() {
+        let (_dir, repo) = repo();
+        std::fs::write(
+            repo.join("long.txt"),
+            format!("{}\nshort\n", "x".repeat(10_000)),
+        )
+        .unwrap();
+        let mut lines = Vec::new();
+        stream_command(
+            command(&repo).args(["show", "HEAD:README.md"]),
+            &[],
+            3,
+            &mut |line, cut| lines.push((line.to_vec(), cut)),
+        )
+        .unwrap();
+        assert_eq!(lines, [(b"hel".to_vec(), true)]);
+        git(&repo, &["add", "long.txt"]);
+        git(&repo, &["commit", "-qm", "long"]);
+        let mut lines = Vec::new();
+        stream_command(
+            command(&repo).args(["show", "HEAD:long.txt"]),
+            &[],
+            100,
+            &mut |line, cut| lines.push((line.len(), cut)),
+        )
+        .unwrap();
+        assert_eq!(lines, [(100, true), (5, false)]);
+    }
+
+    #[test]
+    fn a_file_named_head_is_a_file() {
+        let (_dir, repo) = repo();
+        std::fs::write(repo.join("HEAD"), "x\n").unwrap();
+        git(&repo, &["add", "HEAD"]);
+        std::fs::write(repo.join("HEAD"), "y\n").unwrap();
+        // No base, so the comparison is with HEAD, which is also a file.
+        let files = changed_files(&repo, None).unwrap();
+        assert_eq!(files.get(Path::new("HEAD")), Some(&FileStatus::Added));
+    }
+
+    #[test]
+    fn a_linked_worktrees_index_is_traced_to_it() {
+        let (_dir, repo) = repo();
+        let path = worktree_path(&repo, "feat");
+        add_worktree(&repo, &path, "feat", Some("main")).unwrap();
+        let path = listed_path(&repo, &path);
+        let mut places = crate::watch::Places::default();
+        places.add_worktree(&repo, &repo);
+        places.add_worktree(&path, &repo);
+        places.add_git_dir(&common_dir(&repo).unwrap(), &repo);
+        let admin = run(&path, &["rev-parse", "--path-format=absolute", "--git-dir"]).unwrap();
+        let admin = PathBuf::from(admin.trim());
+        assert_eq!(
+            places.classify(&admin.join("index")),
+            Some(crate::watch::Change::Index {
+                worktree: path.clone()
+            })
+        );
+        assert_eq!(
+            places.classify(&admin.join("HEAD")),
+            Some(crate::watch::Change::Git {
+                project: repo.clone()
+            })
+        );
+        assert_eq!(
+            places.classify(&repo.join(".git/index")),
+            Some(crate::watch::Change::Index {
+                worktree: repo.clone()
+            })
+        );
+    }
+
     #[test]
     fn counts_committed_and_uncommitted_changes_since_base() {
         let (_dir, repo) = repo();
@@ -977,5 +2024,83 @@ pub mod tests {
         std::fs::write(path.join("README.md"), "changed\n").unwrap();
         // One committed, one uncommitted.
         assert_eq!(changed_files(&path, Some("main")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn history_comes_a_page_at_a_time_and_stays_put() {
+        let (_dir, repo) = repo();
+        for n in 2..=24 {
+            git(
+                &repo,
+                &[
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    &format!("commit {n}"),
+                ],
+            );
+        }
+        git(
+            &repo,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "日本語 \"quoted\" | last",
+            ],
+        );
+        let start = resolve(&repo, "HEAD").unwrap();
+        let (first, more) = log(&repo, &start, 0, 10).unwrap();
+        assert!(more);
+        assert_eq!(first.len(), 10);
+        assert_eq!(first[0].subject, "日本語 \"quoted\" | last");
+        assert_eq!(first[0].id, start);
+        assert!(start.starts_with(&first[0].short) && first[0].short.len() >= 7);
+        assert_eq!(first[0].author, "Test");
+        assert!(first[0].time > 1_600_000_000);
+        assert_eq!(first[1].subject, "commit 24");
+
+        // A commit lands between pages; the next page carries on where the
+        // first stopped.
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "meanwhile"]);
+        let (second, more) = log(&repo, &start, 10, 10).unwrap();
+        assert!(more);
+        assert_eq!(second[0].subject, "commit 15");
+        let (third, more) = log(&repo, &start, 20, 10).unwrap();
+        assert!(!more);
+        let subjects: Vec<_> = third.iter().map(|c| c.subject.as_str()).collect();
+        assert_eq!(
+            subjects,
+            ["commit 5", "commit 4", "commit 3", "commit 2", "first"]
+        );
+    }
+
+    #[test]
+    fn searchable_files_are_the_ones_git_would_show() {
+        let (_dir, repo) = repo();
+        std::fs::write(repo.join("gone.txt"), "x\n").unwrap();
+        std::fs::create_dir(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "more"]);
+        // A submodule, as Git records one: a commit where a folder would be.
+        let commit = resolve(&repo, "HEAD").unwrap();
+        git(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{commit},sub"),
+            ],
+        );
+        std::fs::remove_file(repo.join("gone.txt")).unwrap();
+        std::fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+        let files = files(&repo).unwrap();
+        let files: Vec<_> = files.iter().map(|p| crate::paths::display(p)).collect();
+        assert_eq!(files, [".gitignore", "README.md", "new.txt", "src/main.rs"]);
     }
 }

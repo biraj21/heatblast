@@ -49,7 +49,8 @@ pub fn default_color(index: usize) -> Rgb {
     }
 }
 
-fn lookup(colors: &Colors, index: usize) -> Rgb {
+/// The colour at `index`, with a program's override if it set one.
+pub fn lookup(colors: &Colors, index: usize) -> Rgb {
     colors[index].unwrap_or_else(|| default_color(index))
 }
 

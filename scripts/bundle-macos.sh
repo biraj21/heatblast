@@ -5,6 +5,7 @@
 # HEATBLAST_BUNDLE_ID sets the bundle identifier, which should be a reverse
 # domain you own, such as com.example.heatblast. HEATBLAST_BINARY bundles a
 # binary built some other way, such as a universal one, instead of building.
+# HEATBLAST_BUNDLE_PATH sets a separate output location for the installer.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -16,7 +17,7 @@ fi
 
 version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 bundle_id=${HEATBLAST_BUNDLE_ID:-dev.heatblast.Heatblast}
-app=target/release/Heatblast.app
+app=${HEATBLAST_BUNDLE_PATH:-target/release/Heatblast.app}
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -28,6 +29,8 @@ plutil -lint "$app/Contents/Info.plist" > /dev/null
 
 # An ad-hoc signature, tied to no one, so the bundle's contents are sealed
 # and it runs on this Mac. Other Macs need the real one in docs/release.md.
-codesign --force --sign - "$app"
+# The entitlements matter only under the hardened runtime a release turns
+# on, but go in now so the two builds agree.
+codesign --force --sign - --entitlements assets/macos/Heatblast.entitlements "$app"
 
 echo "$app"

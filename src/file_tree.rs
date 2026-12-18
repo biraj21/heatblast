@@ -6,19 +6,30 @@
 //!   watcher re-reads only the folders that changed.
 //! - `expanded`: which folders are open, kept while the worktree's session
 //!   lives, across switching worktrees.
-//! - `rows`: the open folders flattened into what's drawn, rebuilt when
-//!   either of the above changes. Only the rows on screen are drawn.
+//! - `rows`: the open folders flattened into what's drawn, rebuilt before
+//!   the next frame when either of the above changes, so a hundred folders
+//!   read at once rebuild them once. Only the rows on screen are drawn.
+//!
+//! A folder that changes while closed is marked stale and read again when
+//! it's next opened, and at most [`READS_AT_ONCE`] folders are read at a
+//! time, so a reload of a big tree doesn't start a flood of Git processes.
 //!
 //! Copy and Paste work on the selected entry. Copy puts its path on the
 //! clipboard as text, so pasting into a terminal types it, with the path
 //! attached for Heatblast; Paste takes that, or files copied in Finder or
 //! Explorer, and copies them into the selected folder (`paste.rs`).
 //!
+//! New File, New Folder, Rename and Delete are asked for here and done by
+//! the workspace, which owns the dialogs (`file_ops.rs` does the work).
+//! What's made goes in the selected folder, or the selected file's, or the
+//! top when nothing is selected; clicking empty space below the rows
+//! selects nothing.
+//!
 //! Ignore rules come from Git itself (`git::ignored`), so they match `git
 //! status` exactly. Symbolic links are shown and marked but never followed
 //! on their own, so a link loop can't hang the tree.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -48,7 +59,11 @@ actions!(
         Expand,
         Activate,
         Copy,
-        Paste
+        Paste,
+        NewFile,
+        NewFolder,
+        Rename,
+        Delete
     ]
 );
 
@@ -76,6 +91,17 @@ pub fn key_bindings() -> Vec<KeyBinding> {
                 "ctrl-v"
             },
             Paste,
+            context,
+        ),
+        // F2 as in VS Code on every system: Enter opens, here.
+        KeyBinding::new("f2", Rename, context),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-backspace"
+            } else {
+                "delete"
+            },
+            Delete,
             context,
         ),
     ]
@@ -156,6 +182,21 @@ pub enum TreeEvent {
     Open(PathBuf),
     /// Pasting failed, with what to tell the user.
     Failed(String),
+    /// New File or New Folder was asked for, to go in this folder (empty
+    /// for the top).
+    Create {
+        kind: NewEntry,
+        folder: PathBuf,
+    },
+    Rename(PathBuf),
+    Delete(PathBuf),
+}
+
+/// What New File and New Folder make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewEntry {
+    File,
+    Folder,
 }
 
 pub struct FileTree {
@@ -168,9 +209,14 @@ pub struct FileTree {
     scroll: UniformListScrollHandle,
     statuses: Arc<BTreeMap<PathBuf, FileStatus>>,
     folder_statuses: HashMap<PathBuf, FileStatus>,
-    /// Folders being read, and those to read again when that finishes.
+    /// Folders being read, those to read again when that finishes, those
+    /// waiting for a turn, and those closed since they changed.
     reading: HashSet<PathBuf>,
     read_again: HashSet<PathBuf>,
+    waiting: VecDeque<PathBuf>,
+    stale: HashSet<PathBuf>,
+    /// Whether `rows` needs rebuilding.
+    rows_stale: bool,
     /// What to select once its row appears: a file just pasted.
     select_when_shown: Option<PathBuf>,
 }
@@ -197,6 +243,9 @@ impl FileTree {
             folder_statuses: HashMap::new(),
             reading: HashSet::new(),
             read_again: HashSet::new(),
+            waiting: VecDeque::new(),
+            stale: HashSet::new(),
+            rows_stale: false,
             select_when_shown: None,
         };
         tree.read_folder(PathBuf::new(), cx);
@@ -217,7 +266,8 @@ impl FileTree {
         cx.notify();
     }
 
-    /// Re-reads the open folders that `paths` (relative) are in.
+    /// Re-reads the folders that `paths` (relative) are in: now if they're
+    /// open, when next opened if not.
     pub fn files_changed(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let mut folders = BTreeSet::new();
         for path in paths {
@@ -232,25 +282,72 @@ impl FileTree {
             folders.insert(path.clone());
         }
         for folder in folders {
-            if self.folders.contains_key(&folder) {
-                self.read_folder(folder, cx);
+            // One being read for the first time has no listing yet, but what
+            // it reads may already be out of date.
+            if self.folders.contains_key(&folder) || self.reading.contains(&folder) {
+                self.refresh_folder(folder, cx);
             }
         }
     }
 
-    /// Re-reads every open folder, as when ignore rules change.
+    /// Re-reads every folder read before: the open ones now, the others
+    /// when next opened. For when ignore rules change, or changes may have
+    /// been missed.
     pub fn reload_all(&mut self, cx: &mut Context<Self>) {
         let folders: Vec<PathBuf> = self.folders.keys().cloned().collect();
         for folder in folders {
+            self.refresh_folder(folder, cx);
+        }
+    }
+
+    /// Whether `folder`'s entries are drawn: it and every folder above it
+    /// are open.
+    fn shown(&self, folder: &Path) -> bool {
+        folder
+            .ancestors()
+            .all(|a| a.as_os_str().is_empty() || self.expanded.contains(a))
+    }
+
+    fn refresh_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if self.shown(&folder) {
             self.read_folder(folder, cx);
+        } else {
+            self.stale.insert(folder);
+        }
+    }
+
+    /// Reads `folder` and every open folder below it that's out of date or
+    /// was never read, as when it's opened.
+    fn read_shown(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        let below: Vec<PathBuf> = std::iter::once(folder.to_path_buf())
+            .chain(
+                self.expanded
+                    .iter()
+                    .filter(|f| f.starts_with(folder) && f.as_path() != folder)
+                    .cloned(),
+            )
+            .filter(|f| self.shown(f))
+            .collect();
+        for path in below {
+            if self.stale.remove(&path) || !self.folders.contains_key(&path) {
+                self.read_folder(path, cx);
+            }
         }
     }
 
     fn read_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        if !self.reading.insert(folder.clone()) {
+        self.stale.remove(&folder);
+        if self.reading.contains(&folder) {
             self.read_again.insert(folder);
             return;
         }
+        if self.reading.len() >= READS_AT_ONCE {
+            if !self.waiting.contains(&folder) {
+                self.waiting.push_back(folder);
+            }
+            return;
+        }
+        self.reading.insert(folder.clone());
         let root = self.root.clone();
         let ignored = self.entry(&folder).is_some_and(|e| e.ignored);
         cx.spawn(async move |this, cx| {
@@ -262,7 +359,34 @@ impl FileTree {
                 this.reading.remove(&folder);
                 match result {
                     Ok(entries) => {
+                        // A folder read while its parent was thought ignored, or
+                        // not, was read with the wrong rules.
+                        let flipped: Vec<PathBuf> = match this.folders.get(&folder) {
+                            Some(Folder::Loaded(old)) => {
+                                let ignored: HashMap<&Path, bool> = old
+                                    .iter()
+                                    .filter(|entry| {
+                                        this.folders.contains_key(&entry.path)
+                                            || this.reading.contains(&entry.path)
+                                    })
+                                    .map(|entry| (entry.path.as_path(), entry.ignored))
+                                    .collect();
+                                entries
+                                    .iter()
+                                    .filter(|new| {
+                                        ignored
+                                            .get(new.path.as_path())
+                                            .is_some_and(|was| *was != new.ignored)
+                                    })
+                                    .map(|entry| entry.path.clone())
+                                    .collect()
+                            }
+                            _ => Vec::new(),
+                        };
                         this.folders.insert(folder.clone(), Folder::Loaded(entries));
+                        for path in flipped {
+                            this.refresh_folder(path, cx);
+                        }
                     }
                     // Gone, so its parent's next read drops it.
                     Err(error)
@@ -281,14 +405,23 @@ impl FileTree {
                 if this.read_again.remove(&folder) {
                     this.read_folder(folder, cx);
                 }
-                this.rebuild();
+                while this.reading.len() < READS_AT_ONCE
+                    && let Some(next) = this.waiting.pop_front()
+                {
+                    this.read_folder(next, cx);
+                }
+                this.rows_stale = true;
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn rebuild(&mut self) {
+    /// Rebuilds the rows if they're out of date.
+    fn sync_rows(&mut self) {
+        if !std::mem::take(&mut self.rows_stale) {
+            return;
+        }
         self.rows = Rc::new(flatten(&self.folders, &self.expanded));
         if let Some(wanted) = &self.select_when_shown
             && let Some(ix) = self
@@ -318,11 +451,9 @@ impl FileTree {
     pub fn toggle(&mut self, path: &Path, cx: &mut Context<Self>) {
         if !self.expanded.remove(path) {
             self.expanded.insert(path.to_path_buf());
-            if !self.folders.contains_key(path) {
-                self.read_folder(path.to_path_buf(), cx);
-            }
+            self.read_shown(path, cx);
         }
-        self.rebuild();
+        self.rows_stale = true;
         cx.notify();
     }
 
@@ -346,12 +477,19 @@ impl FileTree {
             return;
         };
         let full = self.root.join(selected);
-        cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
-            full.to_string_lossy().into_owned(),
-            CopiedFiles {
-                heatblast_files: vec![full],
-            },
-        ));
+        let text = full.to_string_lossy().into_owned();
+        // The attached paths are JSON, which can't hold a name that isn't
+        // UTF-8 (possible on Linux): such a file is copied as text alone.
+        cx.write_to_clipboard(if full.to_str().is_some() {
+            ClipboardItem::new_string_with_json_metadata(
+                text,
+                CopiedFiles {
+                    heatblast_files: vec![full],
+                },
+            )
+        } else {
+            ClipboardItem::new_string(text)
+        });
     }
 
     /// Paste: the clipboard's files, copied into the selected folder, or
@@ -365,22 +503,21 @@ impl FileTree {
         if sources.is_empty() {
             return;
         }
-        let folder = match &self.selected {
-            Some(path) if self.entry(path).is_some_and(|e| e.kind.is_dir()) => path.clone(),
-            Some(path) => path.parent().map(Path::to_path_buf).unwrap_or_default(),
-            None => PathBuf::new(),
-        };
+        let folder = self.target_folder();
         let root = self.root.clone();
         cx.spawn(async move |this, cx| {
-            let into = root.join(&folder);
+            let destination = folder.clone();
             let (created, error) = cx
-                .background_spawn(async move { crate::paste::paste_into(&sources, &into) })
+                .background_spawn(async move {
+                    match crate::paths::worktree_folder(&root, &destination) {
+                        Ok(into) => crate::paste::paste_into(&sources, &into),
+                        Err(error) => (Vec::new(), Some(error)),
+                    }
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(first) = created.first().and_then(|p| p.strip_prefix(&root).ok()) {
-                    this.select_when_shown = Some(first.to_path_buf());
-                    this.expanded.insert(folder.clone());
-                    this.read_folder(folder, cx);
+                if let Some(first) = created.first().and_then(|p| p.file_name()) {
+                    this.reveal(&folder.join(first), cx);
                 }
                 if let Some(error) = error {
                     cx.emit(TreeEvent::Failed(format!("{error:#}")));
@@ -391,6 +528,39 @@ impl FileTree {
         .detach();
     }
 
+    /// Where Paste, New File and New Folder put things: the selected
+    /// folder, or the selected file's folder, or the top.
+    pub fn target_folder(&self) -> PathBuf {
+        match &self.selected {
+            Some(path) if self.entry(path).is_some_and(|e| e.kind.is_dir()) => path.clone(),
+            Some(path) => path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            None => PathBuf::new(),
+        }
+    }
+
+    /// Shows `path`, just made or renamed: opens the folders above it,
+    /// reads them now rather than when the watcher gets to it, and
+    /// selects it once it's there.
+    pub fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let folders: Vec<PathBuf> = path.ancestors().skip(1).map(Path::to_path_buf).collect();
+        for folder in folders.iter().rev() {
+            self.expanded.insert(folder.clone());
+        }
+        for folder in folders {
+            self.read_folder(folder, cx);
+        }
+        self.select_when_shown = Some(path.to_path_buf());
+        self.rows_stale = true;
+        cx.notify();
+    }
+
+    /// Asks the workspace to do `ask` with the selected entry, if any.
+    fn ask_about_selected(&mut self, ask: fn(PathBuf) -> TreeEvent, cx: &mut Context<Self>) {
+        if let Some(selected) = self.selected.clone() {
+            cx.emit(ask(selected));
+        }
+    }
+
     fn selected_index(&self) -> Option<usize> {
         let selected = self.selected.as_ref()?;
         self.rows
@@ -399,6 +569,7 @@ impl FileTree {
     }
 
     fn select_index(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.sync_rows();
         if let Some(path) = self.rows.get(ix).and_then(row_path) {
             self.selected = Some(path.clone());
             self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
@@ -407,6 +578,7 @@ impl FileTree {
     }
 
     fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.sync_rows();
         let paths: Vec<usize> = (0..self.rows.len())
             .filter(|&ix| row_path(&self.rows[ix]).is_some())
             .collect();
@@ -430,6 +602,7 @@ impl FileTree {
 
     /// Left: close the selected folder, or else go to its parent.
     fn collapse(&mut self, cx: &mut Context<Self>) {
+        self.sync_rows();
         let Some(selected) = self.selected.clone() else {
             return;
         };
@@ -447,6 +620,7 @@ impl FileTree {
 
     /// Right: open the selected folder, or else go to its first entry.
     fn expand(&mut self, cx: &mut Context<Self>) {
+        self.sync_rows();
         let Some(selected) = self.selected.clone() else {
             return;
         };
@@ -466,8 +640,9 @@ impl FileTree {
         }
     }
 
+    /// A link to a folder is a file to Git, so it has a file's status.
     fn status_of(&self, entry: &Entry) -> Option<FileStatus> {
-        if entry.kind.is_dir() {
+        if entry.kind == Kind::Dir {
             self.folder_statuses.get(&entry.path).copied()
         } else {
             self.statuses.get(&entry.path).copied()
@@ -519,9 +694,9 @@ impl FileTree {
                             .child(tree_chevron(entry.kind.is_dir().then_some(*expanded)))
                             .child(
                                 if entry.kind.is_dir() {
-                                    file_icons::folder_icon(&entry.name, *expanded)
+                                    file_icons::folder_icon(&entry.path, *expanded)
                                 } else {
-                                    file_icons::file_icon(&entry.name)
+                                    file_icons::file_icon(&entry.path)
                                 }
                                 // Ignored files are dimmed, icon and all, as in VS Code.
                                 .when(entry.ignored, |icon| icon.opacity(0.5)),
@@ -536,7 +711,7 @@ impl FileTree {
                             .when(matches!(entry.kind, Kind::Link { .. }), |el| {
                                 el.child(Icon::Link.sized(px(12.), theme::faint()))
                             })
-                            .when_some(status.filter(|_| !entry.kind.is_dir()), |el, status| {
+                            .when_some(status.filter(|_| entry.kind != Kind::Dir), |el, status| {
                                 el.child(div().flex_1()).child(
                                     div()
                                         .flex_none()
@@ -545,12 +720,14 @@ impl FileTree {
                                         .child(status.letter()),
                                 )
                             })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
+                            .on_mouse_down(MouseButton::Left, {
+                                let path = entry.path.clone();
+                                cx.listener(move |this, _, window, cx| {
                                     window.focus(&this.focus_handle, cx);
-                                }),
-                            )
+                                    this.selected = Some(path.clone());
+                                    cx.notify();
+                                })
+                            })
                             // A right click picks the row the menu acts on.
                             .on_mouse_down(MouseButton::Right, {
                                 let path = entry.path.clone();
@@ -577,7 +754,7 @@ impl FileTree {
 impl FileTree {
     /// The rows as names indented by depth, for tests.
     pub fn outline(&self) -> Vec<String> {
-        self.rows
+        flatten(&self.folders, &self.expanded)
             .iter()
             .map(|row| match row {
                 Row::Entry { depth, entry, .. } => format!("{}{}", "  ".repeat(*depth), entry.name),
@@ -606,6 +783,7 @@ impl FileTree {
 
 impl Render for FileTree {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_rows();
         div()
             .id("file-tree")
             .key_context("FileTree")
@@ -622,6 +800,39 @@ impl Render for FileTree {
             }))
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
+            .on_action(cx.listener(|this, _: &NewFile, _, cx| {
+                let folder = this.target_folder();
+                cx.emit(TreeEvent::Create {
+                    kind: NewEntry::File,
+                    folder,
+                });
+            }))
+            .on_action(cx.listener(|this, _: &NewFolder, _, cx| {
+                let folder = this.target_folder();
+                cx.emit(TreeEvent::Create {
+                    kind: NewEntry::Folder,
+                    folder,
+                });
+            }))
+            .on_action(
+                cx.listener(|this, _: &Rename, _, cx| {
+                    this.ask_about_selected(TreeEvent::Rename, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &Delete, _, cx| {
+                    this.ask_about_selected(TreeEvent::Delete, cx)
+                }),
+            )
+            // Any press here selects nothing first; a row's own handler,
+            // which runs after, selects it. So a press on the empty space
+            // below the rows leaves nothing selected, and New File goes at
+            // the top.
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.selected = None;
+                this.select_when_shown = None;
+                cx.notify();
+            }))
             .child(
                 uniform_list(
                     "file-tree-rows",
@@ -645,8 +856,18 @@ impl Render for FileTree {
                         .read_from_clipboard()
                         .is_some_and(|item| !clipboard_files(&item).is_empty());
                     menu.action_context(focus.clone())
+                        .menu("New File…", Box::new(NewFile))
+                        .menu("New Folder…", Box::new(NewFolder))
+                        .separator()
                         .menu_with_enable("Copy", Box::new(Copy), selected)
                         .menu_with_enable("Paste", Box::new(Paste), files)
+                        .separator()
+                        .menu_with_enable("Rename…", Box::new(Rename), selected)
+                        .menu_with_enable(
+                            format!("Move to {}", crate::file_ops::TRASH),
+                            Box::new(Delete),
+                            selected,
+                        )
                 }
             })
     }
@@ -670,11 +891,14 @@ impl Render for DragLabel {
     }
 }
 
+/// How many folders one tree reads at once.
+const READS_AT_ONCE: usize = 4;
+
 pub fn status_color(status: FileStatus) -> gpui::Hsla {
     match status {
         FileStatus::Added | FileStatus::Untracked => theme::green(),
         FileStatus::Deleted => theme::red(),
-        FileStatus::Modified => theme::yellow(),
+        FileStatus::Modified | FileStatus::Staged | FileStatus::StagedRemoval => theme::yellow(),
         FileStatus::Renamed => theme::accent(),
     }
 }
@@ -697,7 +921,7 @@ pub(crate) fn read_entries(
     for item in fs::read_dir(root.join(folder))? {
         let item = item?;
         let name = item.file_name();
-        if name == ".git" {
+        if crate::paths::reserved(&name) {
             continue;
         }
         let file_type = item.file_type()?;
@@ -1018,5 +1242,82 @@ mod tests {
         // Inside an ignored folder, Git isn't asked.
         let inside = read_entries(&repo, Path::new("target"), true).unwrap();
         assert!(inside.iter().all(|e| e.ignored));
+    }
+
+    #[gpui::test]
+    async fn folders_are_read_when_shown_a_few_at_a_time(cx: &mut gpui::TestAppContext) {
+        let (_dir, repo) = crate::git::tests::repo();
+        fs::write(repo.join(".gitignore"), "build/\n").unwrap();
+        fs::create_dir_all(repo.join("build/sub")).unwrap();
+        fs::write(repo.join("build/sub/x.o"), "").unwrap();
+        for ix in 0..8 {
+            fs::create_dir_all(repo.join(format!("dir{ix}"))).unwrap();
+        }
+        let tree = cx.new(|cx| FileTree::new(repo.clone(), cx));
+        // A change heard while the first read runs isn't lost.
+        fs::write(repo.join("early.txt"), "").unwrap();
+        tree.update(cx, |t, cx| t.files_changed(&["early.txt".into()], cx));
+        assert!(tree.read_with(cx, |t, _| t.read_again.contains(Path::new(""))));
+        cx.run_until_parked();
+        assert!(tree.read_with(cx, |t, _| t.outline().contains(&"early.txt".into())));
+
+        let open = |path: &str, cx: &mut gpui::TestAppContext| {
+            tree.update(cx, |t, cx| t.toggle(Path::new(path), cx));
+            cx.run_until_parked();
+        };
+        open("build", cx);
+        open("build/sub", cx);
+        assert!(tree.read_with(cx, |t, _| t.is_ignored("build/sub/x.o")));
+
+        // Unignored: the folders below are read again with Git's new answer,
+        // not the parent's old one.
+        fs::write(repo.join(".gitignore"), "").unwrap();
+        tree.update(cx, |t, cx| t.reload_all(cx));
+        cx.run_until_parked();
+        for path in ["build", "build/sub", "build/sub/x.o"] {
+            assert!(!tree.read_with(cx, |t, _| t.is_ignored(path)), "{path}");
+        }
+
+        // A change in a closed folder is read when it's opened again.
+        open("build", cx);
+        fs::write(repo.join("build/sub/new.txt"), "").unwrap();
+        tree.update(cx, |t, cx| {
+            t.files_changed(&["build/sub/new.txt".into()], cx)
+        });
+        assert!(tree.read_with(cx, |t, _| t.reading.is_empty()));
+        open("build", cx);
+        assert!(
+            tree.read_with(cx, |t, _| t.outline().contains(&"    new.txt".into())),
+            "{:?}",
+            tree.read_with(cx, |t, _| t.outline())
+        );
+
+        // Reloading many open folders reads only a few at once.
+        for ix in 0..8 {
+            open(&format!("dir{ix}"), cx);
+        }
+        tree.update(cx, |t, cx| t.reload_all(cx));
+        tree.read_with(cx, |t, _| {
+            assert_eq!(t.reading.len(), READS_AT_ONCE);
+            assert!(!t.waiting.is_empty());
+        });
+        cx.run_until_parked();
+        tree.read_with(cx, |t, _| {
+            assert!(t.reading.is_empty() && t.waiting.is_empty())
+        });
+
+        // A link to a folder is a file to Git.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("build", repo.join("linked")).unwrap();
+            tree.update(cx, |t, cx| t.files_changed(&["linked".into()], cx));
+            let statuses = BTreeMap::from([(PathBuf::from("linked"), FileStatus::Untracked)]);
+            tree.update(cx, |t, cx| t.set_statuses(Arc::new(statuses), cx));
+            cx.run_until_parked();
+            assert_eq!(
+                tree.read_with(cx, |t, _| t.status("linked")),
+                Some(FileStatus::Untracked)
+            );
+        }
     }
 }

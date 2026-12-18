@@ -7,6 +7,8 @@
 //! tree. Folders start open; the panel remembers the ones closed.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use crate::diff::FileDiff;
 use crate::file_tree::SortKey;
@@ -16,7 +18,7 @@ use crate::file_tree::SortKey;
 pub enum ChangeRow {
     Folder {
         /// The folder's path from the worktree, its id for opening and closing.
-        path: String,
+        path: PathBuf,
         /// What the row says: one folder, or a chain of them, `src/ui`.
         label: String,
         depth: usize,
@@ -34,29 +36,29 @@ pub enum ChangeRow {
 pub fn sort(files: &mut [FileDiff]) {
     // Each path as the keys of its parts, compared part by part.
     files.sort_by_cached_key(|file| {
-        let parts: Vec<&str> = file.path.split('/').collect();
-        let last = parts.len() - 1;
+        let parts: Vec<&OsStr> = file.path.iter().collect();
+        let last = parts.len().saturating_sub(1);
         parts
             .iter()
             .enumerate()
-            .map(|(i, part)| SortKey::new(i < last, part))
+            .map(|(i, part)| SortKey::new(i < last, &part.to_string_lossy()))
             .collect::<Vec<_>>()
     });
 }
 
 #[derive(Default)]
 struct Node<'a> {
-    folders: Vec<(&'a str, Node<'a>)>,
+    folders: Vec<(&'a OsStr, Node<'a>)>,
     files: Vec<usize>,
 }
 
 /// The rows for `files`, which [`sort`] has put in order, with the folders
 /// in `collapsed` closed.
-pub fn rows(files: &[FileDiff], collapsed: &HashSet<String>) -> Vec<ChangeRow> {
+pub fn rows(files: &[FileDiff], collapsed: &HashSet<PathBuf>) -> Vec<ChangeRow> {
     let mut root = Node::default();
     for (ix, file) in files.iter().enumerate() {
         let mut node = &mut root;
-        let mut parts = file.path.split('/').peekable();
+        let mut parts = file.path.iter().peekable();
         while let Some(part) = parts.next() {
             if parts.peek().is_none() {
                 node.files.push(ix);
@@ -70,26 +72,26 @@ pub fn rows(files: &[FileDiff], collapsed: &HashSet<String>) -> Vec<ChangeRow> {
         }
     }
     let mut rows = Vec::new();
-    emit(&root, "", 0, collapsed, &mut rows);
+    emit(&root, Path::new(""), 0, collapsed, &mut rows);
     rows
 }
 
 fn emit(
     node: &Node,
-    prefix: &str,
+    prefix: &Path,
     depth: usize,
-    collapsed: &HashSet<String>,
+    collapsed: &HashSet<PathBuf>,
     rows: &mut Vec<ChangeRow>,
 ) {
     for (name, child) in &node.folders {
-        let mut path = join(prefix, name);
-        let mut label = name.to_string();
+        let mut path = prefix.join(name);
+        let mut label = name.to_string_lossy().into_owned();
         let mut child = child;
         while child.files.is_empty()
             && let [(name, only)] = child.folders.as_slice()
         {
-            path = join(&path, name);
-            label = format!("{label}/{name}");
+            path = path.join(name);
+            label = format!("{label}/{}", name.to_string_lossy());
             child = only;
         }
         let expanded = !collapsed.contains(&path);
@@ -110,17 +112,10 @@ fn emit(
     );
 }
 
-fn join(prefix: &str, name: &str) -> String {
-    if prefix.is_empty() {
-        name.to_string()
-    } else {
-        format!("{prefix}/{name}")
-    }
-}
-
-/// The folders to open so `path` has a row: each folder above it.
-pub fn ancestors(path: &str) -> impl Iterator<Item = &str> {
-    path.match_indices('/').map(|(i, _)| &path[..i])
+/// The folders to open so `path` has a row: each folder above it, outermost
+/// first.
+pub fn ancestors(path: &Path) -> impl Iterator<Item = &Path> {
+    crate::watch::ancestors(path)
 }
 
 #[cfg(test)]
@@ -136,7 +131,7 @@ mod tests {
     /// The tree as text: two spaces a level, folders ending in `/`, closed
     /// ones in brackets.
     fn outline(files: &[FileDiff], collapsed: &[&str]) -> Vec<String> {
-        let collapsed = collapsed.iter().map(|s| s.to_string()).collect();
+        let collapsed = collapsed.iter().map(PathBuf::from).collect();
         rows(files, &collapsed)
             .into_iter()
             .map(|row| match row {
@@ -154,7 +149,7 @@ mod tests {
                     format!("{}{label}", "  ".repeat(depth))
                 }
                 ChangeRow::File { file, depth } => {
-                    let name = files[file].path.rsplit('/').next().unwrap();
+                    let name = files[file].name();
                     format!("{}{name}", "  ".repeat(depth))
                 }
             })
@@ -193,8 +188,8 @@ mod tests {
             ]
         );
         // The diff follows the same order.
-        assert_eq!(files[0].path, "docs/guide/intro.md");
-        assert_eq!(files.last().unwrap().path, "README.md");
+        assert_eq!(files[0].path, Path::new("docs/guide/intro.md"));
+        assert_eq!(files.last().unwrap().path, Path::new("README.md"));
     }
 
     #[test]
@@ -206,8 +201,8 @@ mod tests {
         );
         assert_eq!(outline(&files, &["src"]), ["[src/]", "c.rs"]);
         assert_eq!(
-            ancestors("src/ui/a.rs").collect::<Vec<_>>(),
-            ["src", "src/ui"]
+            ancestors(Path::new("src/ui/a.rs")).collect::<Vec<_>>(),
+            [Path::new("src"), Path::new("src/ui")]
         );
     }
 

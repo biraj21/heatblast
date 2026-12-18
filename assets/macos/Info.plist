@@ -28,5 +28,14 @@
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
+	<!-- macOS asks the user on behalf of the app that started a program, so
+	     a program run in Heatblast's terminals that wants these is asked
+	     about as Heatblast. Without a reason here, it's refused or killed. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>A program running in Heatblast wants to use the microphone.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>A program running in Heatblast wants to use the camera.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>A program running in Heatblast wants to control another app.</string>
 </dict>
 </plist>

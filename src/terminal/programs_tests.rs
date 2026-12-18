@@ -400,6 +400,9 @@ fn programs_box_drawing() {
         " ▐▛███▜▌   ╷╶┼╴╵  ╸╺╋╹╻  ╼╽╾╿",
         "▝▜█████▛▘",
         "  ▘▘ ▝▝",
+        // Letters beyond ASCII share runs; the bars must still line up.
+        "|café|naïve|Ωμέγα|Жизнь|→←|",
+        "|abcd|abcde|abcde|abcde|ab|",
     ];
     let mut script = String::from("clear; printf '");
     for line in pattern {

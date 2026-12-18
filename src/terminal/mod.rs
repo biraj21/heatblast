@@ -22,21 +22,24 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
+use alacritty_terminal::index::{Column, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{self, Config as TermConfig, Term, TermMode};
 use alacritty_terminal::tty;
-use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
+use alacritty_terminal::vte::ansi::{
+    ClearMode, Color, CursorShape, Handler as _, NamedColor, Processor,
+};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::{
@@ -52,22 +55,81 @@ use gpui::{Entity, Keystroke};
 use unicode_width::UnicodeWidthStr;
 
 use crate::file_tree::DraggedFile;
-
-use crate::theme;
+use crate::text::{clamp_utf16, utf16_len, utf16_slice};
+use crate::{paths, theme};
 
 const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 1.35;
 const PADDING: f32 = 8.;
 /// Output within this long counts as "working" for the status dots.
 pub const ACTIVE_FOR: Duration = Duration::from_secs(2);
+/// A shell that ends this soon after starting never got going, whatever its
+/// exit code says, so its tab stays open to show what it printed.
+const STARTUP: Duration = Duration::from_secs(3);
 
 /// Hands terminal events from the PTY thread to the UI thread.
 #[derive(Clone)]
-struct EventProxy(mpsc::UnboundedSender<TermEvent>);
+struct EventProxy {
+    events: mpsc::UnboundedSender<TermEvent>,
+    /// Answers to programs' questions queued for the view and not yet sent.
+    replies: Arc<AtomicUsize>,
+}
+
+/// How many answers can wait for the view at once. A program that asks
+/// faster than the view answers (`yes $'\e[6n'`) loses the extra ones
+/// rather than queueing them until memory runs out.
+const MAX_QUEUED_REPLIES: usize = 256;
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: TermEvent) {
-        let _ = self.0.unbounded_send(event);
+        if is_reply(&event) && self.replies.fetch_add(1, Ordering::Relaxed) >= MAX_QUEUED_REPLIES {
+            self.replies.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        let _ = self.events.unbounded_send(event);
+    }
+}
+
+/// Events that make the view write an answer back to the program.
+fn is_reply(event: &TermEvent) -> bool {
+    matches!(
+        event,
+        TermEvent::PtyWrite(_)
+            | TermEvent::ColorRequest(..)
+            | TermEvent::TextAreaSizeRequest(_)
+            | TermEvent::ClipboardLoad(..)
+    )
+}
+
+/// How many answers the view sends a program. A program that asks without
+/// reading the answers leaves them queued on the PTY thread, so past a burst
+/// they're limited to a trickle.
+struct ReplyBudget {
+    tokens: f32,
+    at: Instant,
+}
+
+impl ReplyBudget {
+    const BURST: f32 = 1024.;
+    const PER_SECOND: f32 = 64.;
+
+    fn new() -> Self {
+        Self {
+            tokens: Self::BURST,
+            at: Instant::now(),
+        }
+    }
+
+    fn take(&mut self) -> bool {
+        let now = Instant::now();
+        let refill = now.duration_since(self.at).as_secs_f32() * Self::PER_SECOND;
+        self.tokens = (self.tokens + refill).min(Self::BURST);
+        self.at = now;
+        if self.tokens < 1. {
+            return false;
+        }
+        self.tokens -= 1.;
+        true
     }
 }
 
@@ -98,7 +160,30 @@ struct Layout {
     rows: usize,
 }
 
+impl Layout {
+    /// The cell under `position`, counted from the top left of the screen,
+    /// and which half of it. Outside the grid, the nearest cell.
+    fn cell_at(&self, position: Point<Pixels>) -> (usize, usize, Side) {
+        if self.cols == 0 || self.rows == 0 {
+            return (0, 0, Side::Left);
+        }
+        let x = ((position.x - self.origin.x) / self.cell_width).max(0.);
+        let y = ((position.y - self.origin.y) / self.line_height).max(0.);
+        let col = (x.floor() as usize).min(self.cols - 1);
+        let row = (y.floor() as usize).min(self.rows - 1);
+        let side = if x - col as f32 > 0.5 {
+            Side::Right
+        } else {
+            Side::Left
+        };
+        (col, row, side)
+    }
+}
+
 pub enum TerminalEvent {
+    /// The shell ended normally, so its tab can close. One that failed, or
+    /// ended as soon as it started, stays open with its exit code shown, so
+    /// what it printed can be read.
     Exited,
     Bell,
 }
@@ -109,7 +194,14 @@ pub struct TerminalView {
     focus_handle: FocusHandle,
     title: Option<SharedString>,
     exited: bool,
+    started: Instant,
+    exit_status: Option<ExitStatus>,
     last_output: Option<Instant>,
+    /// Whether the terminal is the tab on screen. One that isn't redraws
+    /// only when its status dot would change.
+    on_screen: bool,
+    replies: Arc<AtomicUsize>,
+    reply_budget: ReplyBudget,
     layout: Rc<Cell<Layout>>,
     scroll_remainder: Pixels,
     selecting: bool,
@@ -119,9 +211,9 @@ pub struct TerminalView {
     marked_text: Option<String>,
     /// The part of `marked_text` the input method has selected, in UTF-16.
     marked_selection: Option<Range<usize>>,
-    /// The button pressed while the program had the mouse, so its release
-    /// and any drag go to the program too.
-    mouse_button: Option<mouse::Button>,
+    /// The buttons pressed while the program had the mouse, in the order
+    /// pressed, so each one's release, and any drag, go to the program too.
+    mouse_buttons: Vec<mouse::Button>,
     /// The cell movement was last reported in. Programs hear about movement
     /// from cell to cell, not every pixel.
     mouse_cell: Option<(usize, usize)>,
@@ -146,6 +238,7 @@ pub struct Spawned {
     term: Arc<FairMutex<Term<EventProxy>>>,
     sender: EventLoopSender,
     events: mpsc::UnboundedReceiver<TermEvent>,
+    replies: Arc<AtomicUsize>,
     #[cfg(unix)]
     process: (i32, std::fs::File),
 }
@@ -155,8 +248,17 @@ pub struct Spawned {
 pub fn spawn(cwd: &Path) -> anyhow::Result<Spawned> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+    // The PTY's child ignores a failed `chdir`, so a missing folder would
+    // start the shell in Heatblast's own folder instead, where an agent
+    // would edit the wrong files.
+    anyhow::ensure!(cwd.is_dir(), "there's no folder at {}", paths::display(cwd));
+
     let (events_tx, events) = mpsc::unbounded();
-    let proxy = EventProxy(events_tx);
+    let replies = Arc::new(AtomicUsize::new(0));
+    let proxy = EventProxy {
+        events: events_tx,
+        replies: replies.clone(),
+    };
     let grid = GridSize { cols: 80, rows: 24 };
     let term = Term::new(TermConfig::default(), &grid, proxy.clone());
     let term = Arc::new(FairMutex::new(term));
@@ -201,6 +303,7 @@ pub fn spawn(cwd: &Path) -> anyhow::Result<Spawned> {
         term,
         sender,
         events,
+        replies,
         #[cfg(unix)]
         process,
     })
@@ -212,6 +315,7 @@ impl TerminalView {
             term,
             sender,
             mut events,
+            replies,
             #[cfg(unix)]
             process,
         } = spawned;
@@ -249,13 +353,18 @@ impl TerminalView {
             focus_handle,
             title: None,
             exited: false,
+            started: Instant::now(),
+            exit_status: None,
             last_output: None,
+            on_screen: true,
+            replies,
+            reply_budget: ReplyBudget::new(),
             layout: Rc::default(),
             scroll_remainder: px(0.),
             selecting: false,
             marked_text: None,
             marked_selection: None,
-            mouse_button: None,
+            mouse_buttons: Vec::new(),
             mouse_cell: None,
             has_focus: false,
             #[cfg(unix)]
@@ -279,7 +388,8 @@ impl TerminalView {
         self.last_output.is_some_and(|at| at.elapsed() < ACTIVE_FOR)
     }
 
-    /// Whether something other than the shell, like an agent, is running.
+    /// Whether something other than the shell, like an agent, is running:
+    /// in the foreground, or in the background (`npm run dev &`).
     pub fn has_running_process(&self) -> bool {
         if self.exited {
             return false;
@@ -290,18 +400,42 @@ impl TerminalView {
             let (shell_pid, file) = &self.process;
             // The terminal's foreground process group is the shell itself
             // while it waits at a prompt.
+            // SAFETY: the descriptor is the PTY's, open for as long as
+            // `file` is.
             let foreground = unsafe { libc::tcgetpgrp(file.as_raw_fd()) };
-            foreground > 0 && foreground != *shell_pid
+            (foreground > 0 && foreground != *shell_pid)
+                || background_job(*shell_pid, open_file(*shell_pid, 0))
         }
         #[cfg(not(unix))]
         true
     }
 
+    /// The terminal's background: the theme's, or one a program set.
+    pub fn background(&self) -> Hsla {
+        background(&self.term.lock())
+    }
+
+    /// Says whether the terminal is the tab on screen.
+    pub fn set_on_screen(&mut self, on_screen: bool) {
+        self.on_screen = on_screen;
+    }
+
     fn handle_event(&mut self, event: TermEvent, cx: &mut Context<Self>) {
+        if is_reply(&event) {
+            self.replies.fetch_sub(1, Ordering::Relaxed);
+            if !self.reply_budget.take() {
+                return;
+            }
+        }
         match event {
             TermEvent::Wakeup => {
+                let was_active = self.is_active();
                 self.last_output = Some(Instant::now());
-                cx.notify();
+                // Off screen, output only shows as the status dot turning on.
+                // The workspace's timer turns it off again.
+                if self.on_screen || !was_active {
+                    cx.notify();
+                }
             }
             // A program that clears its title on the way out, as Claude Code
             // does, gives the terminal its own name back, not a blank tab.
@@ -329,23 +463,36 @@ impl TerminalView {
                 self.write(format(&text).into_bytes());
             }
             TermEvent::ColorRequest(index, format) => {
-                let color = self.term.lock().colors()[index]
-                    .unwrap_or_else(|| colors::default_color(index));
+                let color = colors::lookup(self.term.lock().colors(), index);
                 self.write(format(color).into_bytes());
             }
             TermEvent::TextAreaSizeRequest(format) => {
                 let layout = self.layout.get();
                 self.write(format(window_size(&layout)).into_bytes());
             }
-            TermEvent::ChildExit(_) | TermEvent::Exit => {
+            // The exit status comes first, then `Exit` once the last output
+            // is read.
+            TermEvent::ChildExit(status) => self.exit_status = Some(status),
+            TermEvent::Exit => {
                 if !self.exited {
                     self.exited = true;
-                    cx.emit(TerminalEvent::Exited);
+                    match exit_message(self.exit_status, self.started.elapsed()) {
+                        Some(message) => self.show_message(&message),
+                        None => cx.emit(TerminalEvent::Exited),
+                    }
                     cx.notify();
                 }
             }
             TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {}
         }
+    }
+
+    /// Prints a line of Heatblast's own below the output, dimmed.
+    fn show_message(&self, message: &str) {
+        let text = format!("\r\n\x1b[0;2m[{message}]\x1b[0m");
+        let mut term = self.term.lock();
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *term, text.as_bytes());
     }
 
     fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
@@ -363,7 +510,7 @@ impl TerminalView {
         let grid = term.grid();
         (0..grid.screen_lines())
             .map(|line| {
-                let row = &grid[Line(line as i32)];
+                let row = &grid[alacritty_terminal::index::Line(line as i32)];
                 (0..grid.columns())
                     .map(|c| &row[Column(c)])
                     .filter(|cell| !cell.flags.contains(Flags::WIDE_CHAR_SPACER))
@@ -376,8 +523,6 @@ impl TerminalView {
             .join("\n")
     }
 
-    /// Sends text as if typed.
-    #[cfg(test)]
     /// Columns and rows, as last drawn.
     #[cfg(test)]
     pub fn grid_size(&self) -> (usize, usize) {
@@ -385,9 +530,16 @@ impl TerminalView {
         (layout.cols, layout.rows)
     }
 
+    /// Sends text as if typed.
     #[cfg(test)]
     pub fn type_text(&self, text: &str) {
         self.write(text.as_bytes().to_vec());
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.term.lock().selection_to_string() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -402,9 +554,7 @@ impl TerminalView {
         };
 
         if shortcut("c") {
-            if let Some(text) = self.term.lock().selection_to_string() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
+            self.copy_selection(cx);
             cx.stop_propagation();
             return;
         }
@@ -415,12 +565,18 @@ impl TerminalView {
         }
         if shortcut("k") {
             let mut term = self.term.lock();
-            term.grid_mut().clear_history();
+            term.clear_screen(ClearMode::Saved);
             term.scroll_display(Scroll::Bottom);
+            // A selection could reach into the rows just cleared.
+            term.selection = None;
             drop(term);
-            // Ask the shell to redraw its prompt at the top too.
-            self.write(b"\x0c".as_slice());
+            // At a prompt, the shell clears the screen and redraws its prompt
+            // at the top. A running program would take `^L` as a key.
+            if !self.has_running_process() {
+                self.write(b"\x0c".as_slice());
+            }
             cx.stop_propagation();
+            cx.notify();
             return;
         }
 
@@ -482,19 +638,13 @@ impl TerminalView {
     }
 
     fn paste_text(&mut self, text: &str) {
+        if self.exited {
+            return;
+        }
         // Terminals send Enter as a carriage return.
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        if bracketed {
-            // Programs that ask for it get pasted text wrapped in markers, so
-            // a pasted newline isn't mistaken for pressing Enter. A marker
-            // inside the text could end the paste early, so it's removed.
-            let text = text.replace("\x1b[201~", "");
-            self.write(format!("\x1b[200~{text}\x1b[201~").into_bytes());
-        } else {
-            self.write(text.into_bytes());
-        }
-        self.term.lock().scroll_display(Scroll::Bottom);
+        self.send_input(pasted(text.into_bytes(), bracketed));
     }
 
     /// Types dropped files' paths, quoted for the shell, as other terminals
@@ -507,28 +657,15 @@ impl TerminalView {
         }
         let mut text = quoted.join(&b' ');
         text.push(b' ');
-        if self.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
-            text.splice(0..0, *b"\x1b[200~");
-            text.extend(b"\x1b[201~");
-        }
-        self.send_input(text);
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        self.send_input(pasted(text, bracketed));
         window.focus(&self.focus_handle, cx);
     }
 
+    /// The point in the grid under `position`, scrollback included, and
+    /// which half of its cell.
     fn grid_point(&self, position: Point<Pixels>) -> (GridPoint, Side) {
-        let layout = self.layout.get();
-        if layout.cols == 0 || layout.rows == 0 {
-            return (GridPoint::new(Line(0), Column(0)), Side::Left);
-        }
-        let x = ((position.x - layout.origin.x) / layout.cell_width).max(0.);
-        let y = ((position.y - layout.origin.y) / layout.line_height).max(0.);
-        let col = (x.floor() as usize).min(layout.cols - 1);
-        let row = (y.floor() as usize).min(layout.rows - 1);
-        let side = if x - col as f32 > 0.5 {
-            Side::Right
-        } else {
-            Side::Left
-        };
+        let (col, row, side) = self.layout.get().cell_at(position);
         let display_offset = self.term.lock().grid().display_offset();
         let point = term::viewport_to_point(display_offset, GridPoint::new(row, Column(col)));
         (point, side)
@@ -536,16 +673,8 @@ impl TerminalView {
 
     /// The cell under `position`, counted from the top left of the screen.
     fn cell_at(&self, position: Point<Pixels>) -> (usize, usize) {
-        let layout = self.layout.get();
-        if layout.cols == 0 || layout.rows == 0 {
-            return (0, 0);
-        }
-        let x = ((position.x - layout.origin.x) / layout.cell_width).max(0.);
-        let y = ((position.y - layout.origin.y) / layout.line_height).max(0.);
-        (
-            (x.floor() as usize).min(layout.cols - 1),
-            (y.floor() as usize).min(layout.rows - 1),
-        )
+        let (col, row, _) = self.layout.get().cell_at(position);
+        (col, row)
     }
 
     /// Whether the program has the mouse. Shift keeps it for selecting.
@@ -596,13 +725,12 @@ impl TerminalView {
     ) {
         window.focus(&self.focus_handle, cx);
         if let Some(mode) = self.program_has_mouse(&event.modifiers) {
-            let button = match event.button {
-                MouseButton::Left => mouse::Button::Left,
-                MouseButton::Middle => mouse::Button::Middle,
-                MouseButton::Right => mouse::Button::Right,
-                _ => return,
+            let Some(button) = mouse_button(event.button) else {
+                return;
             };
-            self.mouse_button = Some(button);
+            if !self.mouse_buttons.contains(&button) {
+                self.mouse_buttons.push(button);
+            }
             self.mouse_cell = Some(self.cell_at(event.position));
             self.report_mouse(
                 mouse::Action::Press,
@@ -639,7 +767,7 @@ impl TerminalView {
             let cell = self.cell_at(event.position);
             if self.mouse_cell != Some(cell) {
                 self.mouse_cell = Some(cell);
-                let button = self.mouse_button;
+                let button = self.mouse_buttons.first().copied();
                 self.report_mouse(
                     mouse::Action::Move,
                     button,
@@ -661,7 +789,10 @@ impl TerminalView {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(button) = self.mouse_button.take() {
+        let held = mouse_button(event.button)
+            .and_then(|button| self.mouse_buttons.iter().position(|b| *b == button));
+        if let Some(ix) = held {
+            let button = self.mouse_buttons.remove(ix);
             // Sent even with Shift held, so the program never sees a press
             // without its release.
             let mode = *self.term.lock().mode();
@@ -860,39 +991,163 @@ impl EntityInputHandler for TerminalView {
     }
 }
 
-fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
+/// The button a program hears about for one GPUI reports.
+fn mouse_button(button: MouseButton) -> Option<mouse::Button> {
+    match button {
+        MouseButton::Left => Some(mouse::Button::Left),
+        MouseButton::Middle => Some(mouse::Button::Middle),
+        MouseButton::Right => Some(mouse::Button::Right),
+        _ => None,
+    }
 }
 
-/// `range` limited to `text`, with both ends moved onto character
-/// boundaries.
-fn clamp_utf16(text: &str, range: Range<usize>) -> Range<usize> {
-    let len = utf16_len(text);
-    let start = range.start.min(len);
-    let end = range.end.clamp(start, len);
-    let to_utf16 = |offset| utf16_len(utf16_slice(text, 0..offset));
-    to_utf16(start)..to_utf16(end)
+/// Text to send as a paste. Programs that ask for it get it wrapped in
+/// markers, so a pasted newline isn't mistaken for pressing Enter. Inside
+/// the markers every ESC and Ctrl-C goes, as in Alacritty: an ESC left in
+/// could spell the end marker (removing one `\e[201~` can join the pieces
+/// around it into another), and whatever followed would run as typed. Some
+/// shells also end a paste at Ctrl-C.
+fn pasted(mut text: Vec<u8>, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return text;
+    }
+    text.retain(|b| !matches!(b, 0x1b | 0x03));
+    let mut out = Vec::with_capacity(text.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.append(&mut text);
+    out.extend_from_slice(b"\x1b[201~");
+    out
 }
 
-/// The part of `text` between two UTF-16 offsets. An offset inside a
-/// character moves to that character's start.
-fn utf16_slice(text: &str, range: Range<usize>) -> &str {
-    let byte_at = |target: usize| {
-        let mut utf16 = 0;
-        for (byte, c) in text.char_indices() {
-            if utf16 >= target {
-                return byte;
-            }
-            utf16 += c.len_utf16();
-            if utf16 > target {
-                return byte;
-            }
-        }
-        text.len()
+/// What to print when the shell exits, if its tab should stay open: it
+/// failed, or ended as soon as it started (a `$SHELL` that's no longer
+/// installed makes `env` print why and exit). `None` for a shell the user
+/// ended, whose tab closes.
+fn exit_message(status: Option<ExitStatus>, ran_for: Duration) -> Option<String> {
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        status.and_then(|status| status.signal())
     };
-    let start = byte_at(range.start);
-    let end = byte_at(range.end).max(start);
-    &text[start..end]
+    #[cfg(not(unix))]
+    let signal: Option<i32> = None;
+    let code = status.and_then(|status| status.code());
+    // 126 and 127: the program couldn't be run, or wasn't found.
+    let failed = signal.is_some() || matches!(code, Some(126 | 127));
+    if !failed && ran_for >= STARTUP {
+        return None;
+    }
+    Some(match (code, signal) {
+        (_, Some(signal)) => format!("The shell was stopped by signal {signal}"),
+        (Some(0) | None, _) => "The shell exited".to_string(),
+        (Some(code), _) => format!("The shell exited with code {code}"),
+    })
+}
+
+/// Whether the shell has a background job that's still on its terminal,
+/// such as `npm run dev &`: a child in a process group of its own, as job
+/// control gives each job, writing to `terminal`, the file the shell reads
+/// from. Neither the short-lived children a prompt hook starts, which stay
+/// in the shell's own group, nor helpers kept running in the background
+/// that write elsewhere (an async prompt's `gitstatusd`) count. When
+/// `terminal` can't be known, any job counts: better to ask once too often
+/// than to stop one without asking.
+#[cfg(unix)]
+fn background_job(shell: i32, terminal: Option<(u64, u64)>) -> bool {
+    // SAFETY: getpgid only reads the process table.
+    let shell_group = unsafe { libc::getpgid(shell) };
+    children(shell).into_iter().any(|child| {
+        // SAFETY: as above. A child that's gone, or in another session,
+        // isn't the shell's job.
+        let group = unsafe { libc::getpgid(child) };
+        if group <= 0 || group == shell_group {
+            return false;
+        }
+        match terminal {
+            Some(terminal) => [1, 2]
+                .iter()
+                .any(|&fd| open_file(child, fd) == Some(terminal)),
+            None => true,
+        }
+    })
+}
+
+/// The process's children.
+#[cfg(target_os = "macos")]
+fn children(pid: i32) -> Vec<i32> {
+    let mut children = vec![0 as libc::pid_t; 64];
+    loop {
+        let size = std::mem::size_of_val(children.as_slice()) as libc::c_int;
+        // SAFETY: the buffer is valid for `size` bytes. It returns how many
+        // children it wrote, or how many there are if more than fit.
+        let count = unsafe { libc::proc_listchildpids(pid, children.as_mut_ptr().cast(), size) };
+        let Ok(count) = usize::try_from(count) else {
+            return Vec::new();
+        };
+        if count < children.len() {
+            children.truncate(count);
+            return children;
+        }
+        children.resize(children.len() * 2, 0);
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn children(pid: i32) -> Vec<i32> {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .map(|list| {
+            list.split_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Which file a process has open as `fd`, by device and inode, if it's a
+/// file at all.
+#[cfg(target_os = "macos")]
+fn open_file(pid: i32, fd: i32) -> Option<(u64, u64)> {
+    // From <sys/proc_info.h>, which the libc crate doesn't have.
+    const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+    #[repr(C)]
+    struct ProcFileInfo {
+        open_flags: u32,
+        status: u32,
+        offset: libc::off_t,
+        kind: i32,
+        guard_flags: u32,
+    }
+    #[repr(C)]
+    struct VnodeFdInfoWithPath {
+        file: ProcFileInfo,
+        vnode: libc::vnode_info_path,
+    }
+    let mut info = std::mem::MaybeUninit::<VnodeFdInfoWithPath>::zeroed();
+    let size = std::mem::size_of::<VnodeFdInfoWithPath>() as libc::c_int;
+    // SAFETY: the buffer is valid for `size` bytes; the kernel fills it in
+    // and says how many bytes it wrote.
+    let written = unsafe {
+        libc::proc_pidfdinfo(
+            pid,
+            fd,
+            PROC_PIDFDVNODEPATHINFO,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: the kernel wrote all of it, and every bit pattern is valid.
+    let stat = unsafe { info.assume_init() }.vnode.vip_vi.vi_stat;
+    Some((u64::from(stat.vst_dev), stat.vst_ino))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_file(pid: i32, fd: i32) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(format!("/proc/{pid}/fd/{fd}")).ok()?;
+    Some((metadata.dev(), metadata.ino()))
 }
 
 impl Drop for TerminalView {
@@ -976,8 +1231,43 @@ struct Batch {
     style: TextStyle,
 }
 
+fn background(term: &Term<EventProxy>) -> Hsla {
+    colors::to_hsla(colors::resolve(
+        Color::Named(NamedColor::Background),
+        term.colors(),
+    ))
+}
+
+/// Which characters the terminal font draws exactly one cell wide, so they
+/// can share a run with their neighbours. Asked once per character a frame.
+struct FitsGrid<'a> {
+    text_system: &'a gpui::WindowTextSystem,
+    font_id: gpui::FontId,
+    font_size: Pixels,
+    cell_width: Pixels,
+    known: HashMap<char, bool>,
+}
+
+impl FitsGrid<'_> {
+    fn check(&mut self, c: char) -> bool {
+        if c.is_ascii() {
+            return true;
+        }
+        *self.known.entry(c).or_insert_with(|| {
+            // The font's own glyph, not a fallback's: `advance` fails for a
+            // character the font lacks.
+            self.text_system
+                .advance(self.font_id, self.font_size, c)
+                .is_ok_and(|size| (size.width - self.cell_width).abs() < px(0.01))
+        })
+    }
+}
+
 /// What one frame paints, prepared before painting starts.
 struct Frame {
+    /// The whole terminal's background: the theme's, or one a program set
+    /// (OSC 11), which cells with the default background are compared to.
+    background: (Bounds<Pixels>, Hsla),
     backgrounds: Vec<(Bounds<Pixels>, Hsla)>,
     /// Box-drawing and block characters, drawn as shapes.
     shapes: Vec<(Bounds<Pixels>, glyphs::Shape, Hsla)>,
@@ -1023,11 +1313,16 @@ impl Render for TerminalView {
         div()
             .id("terminal")
             .size_full()
-            .bg(theme::terminal_bg())
+            .bg(self.background())
             .track_focus(&self.focus_handle)
             .key_context("Terminal")
             .cursor(cursor_style)
             .on_key_down(cx.listener(Self::on_key_down))
+            // What the Edit menu sends; the keys are handled above.
+            .on_action(
+                cx.listener(|this, _: &gpui_component::input::Copy, _, cx| this.copy_selection(cx)),
+            )
+            .on_action(cx.listener(|this, _: &gpui_component::input::Paste, _, cx| this.paste(cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
@@ -1107,6 +1402,7 @@ fn prepare_frame(
         let _ = sender.send(Msg::Resize(window_size(&layout)));
     }
 
+    let background = background(&term);
     let content = term.renderable_content();
     let palette = content.colors;
     let default_bg = colors::resolve(Color::Named(NamedColor::Background), palette);
@@ -1141,6 +1437,13 @@ fn prepare_frame(
         )
     };
 
+    let mut fits = FitsGrid {
+        text_system: &text_system,
+        font_id,
+        font_size,
+        cell_width,
+        known: HashMap::new(),
+    };
     let mut backgrounds: Vec<(usize, usize, usize, Hsla)> = Vec::new();
     let mut shapes = Vec::new();
     let mut batches: Vec<Batch> = Vec::new();
@@ -1182,7 +1485,7 @@ fn prepare_frame(
         }
         if block_cursor && cursor_at == Some(at) {
             bg = Some(cursor_color);
-            fg = theme::terminal_bg();
+            fg = background;
         }
 
         if let Some(color) = bg {
@@ -1215,10 +1518,11 @@ fn prepare_frame(
             continue;
         }
 
-        // ASCII cells join runs, which is cheaper to shape. Anything else is
-        // drawn alone at its own cell, because a fallback font may not match
-        // the grid's width and would push later characters out of line.
-        if c.is_ascii() && width == 1 && zerowidth.is_none() {
+        // Cells join runs, which is cheaper to shape: ASCII, and any other
+        // character the terminal font has at the grid's width. Anything else
+        // is drawn alone at its own cell, because a fallback font may not
+        // match the grid's width and would push later characters out of line.
+        if width == 1 && zerowidth.is_none() && fits.check(c) {
             if let Some(batch) = open.as_mut()
                 && batch.row == row
                 && batch.col + batch.cols == col
@@ -1335,6 +1639,7 @@ fn prepare_frame(
 
     Frame {
         composition,
+        background: (bounds, background),
         backgrounds: backgrounds
             .into_iter()
             .map(|(row, col, n, color)| (snapped(row, col, n), color))
@@ -1347,6 +1652,8 @@ fn prepare_frame(
 }
 
 fn paint_frame(frame: Frame, window: &mut Window, cx: &mut App) {
+    let (bounds, background) = frame.background;
+    window.paint_quad(fill(bounds, background));
     for (bounds, color) in frame.backgrounds {
         window.paint_quad(fill(bounds, color));
     }
@@ -1411,7 +1718,7 @@ fn paint_frame(frame: Frame, window: &mut Window, cx: &mut App) {
         let width = bounds.size.width.max(line.width);
         window.paint_quad(fill(
             Bounds::new(bounds.origin, size(width, bounds.size.height)),
-            theme::terminal_bg(),
+            background,
         ));
         let _ = line.paint(
             bounds.origin,
@@ -1627,6 +1934,15 @@ mod tests {
             s.contains("^[[<0;3;6M^[[<32;4;6M^[[<0;4;6m^[[<64;2;2M")
         });
 
+        // Two buttons at once: each release is the button lifted.
+        cx.simulate_mouse_down(cell(1.5, 2.5), MouseButton::Left, none);
+        cx.simulate_mouse_down(cell(1.5, 2.5), MouseButton::Right, none);
+        cx.simulate_mouse_up(cell(1.5, 2.5), MouseButton::Left, none);
+        cx.simulate_mouse_up(cell(1.5, 2.5), MouseButton::Right, none);
+        wait_for_screen(&view, &mut cx, "both releases", |s| {
+            s.contains("^[[<0;2;3M^[[<2;2;3M^[[<0;2;3m^[[<2;2;3m")
+        });
+
         // With Shift the mouse selects, and the program hears nothing.
         let shift = Modifiers::shift();
         cx.simulate_mouse_down(cell(0., 0.5), MouseButton::Left, shift);
@@ -1637,7 +1953,90 @@ mod tests {
 
         cx.deactivate_window();
         let screen = wait_for_screen(&view, &mut cx, "the focus report", |s| s.contains("^[[O"));
-        assert_eq!(screen.matches("^[[<").count(), 4, "{screen}");
+        assert_eq!(screen.matches("^[[<").count(), 8, "{screen}");
+    }
+
+    #[test]
+    fn pasted_text_cannot_end_the_paste() {
+        // Removing one end marker used to leave another behind it.
+        let payload = b"X\x1b[20\x1b[201~1~\rtouch pwned\r".to_vec();
+        let sent = pasted(payload.clone(), true);
+        assert_eq!(sent, b"\x1b[200~X[20[201~1~\rtouch pwned\r\x1b[201~");
+        assert_eq!(pasted(b"a\x03b".to_vec(), true), b"\x1b[200~ab\x1b[201~");
+        // Without bracketed paste the program can't tell a paste from
+        // typing anyway.
+        assert_eq!(pasted(payload.clone(), false), payload);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_fails_keeps_its_tab() {
+        use std::os::unix::process::ExitStatusExt;
+        let code = |code: i32| Some(ExitStatus::from_raw(code << 8));
+        let long = Duration::from_secs(60);
+        let soon = Duration::from_millis(100);
+        assert_eq!(
+            exit_message(code(127), long).as_deref(),
+            Some("The shell exited with code 127")
+        );
+        assert_eq!(
+            exit_message(Some(ExitStatus::from_raw(9)), long).as_deref(),
+            Some("The shell was stopped by signal 9")
+        );
+        assert_eq!(
+            exit_message(code(0), soon).as_deref(),
+            Some("The shell exited")
+        );
+        // Ended by the user, even after a command that failed.
+        assert_eq!(exit_message(code(0), long), None);
+        assert_eq!(exit_message(code(1), long), None);
+    }
+
+    #[test]
+    fn a_missing_folder_gets_no_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = spawn(&dir.path().join("gone")).err().unwrap();
+        assert!(format!("{error}").contains("no folder"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_jobs_count_as_running() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::process::CommandExt;
+        // This test's process stands in for the shell, and a file for its
+        // terminal; other tests' children write elsewhere.
+        let dir = tempfile::tempdir().unwrap();
+        let tty = dir.path().join("tty");
+        let metadata = std::fs::File::create(&tty).unwrap().metadata().unwrap();
+        let terminal = Some((metadata.dev(), metadata.ino()));
+        let me = std::process::id() as i32;
+        let sleep = |own_group: bool, to_terminal: bool| {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("30");
+            if own_group {
+                cmd.process_group(0);
+            }
+            if to_terminal {
+                cmd.stdout(std::fs::OpenOptions::new().append(true).open(&tty).unwrap());
+            } else {
+                cmd.stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+            }
+            cmd.spawn().unwrap()
+        };
+        // A prompt hook's child, in the shell's group, and a helper kept
+        // running that writes elsewhere: neither is a job on the terminal.
+        let mut quiet = [sleep(false, true), sleep(true, false)];
+        assert!(!background_job(me, terminal));
+        // `npm run dev &`: its own group, printing to the terminal.
+        let mut job = sleep(true, true);
+        assert!(background_job(me, terminal));
+        assert_eq!(open_file(job.id() as i32, 1), terminal);
+        for child in quiet.iter_mut().chain([&mut job]) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -1688,16 +2087,5 @@ mod tests {
         wait_for_screen(&view, &mut cx, "the path", |s| {
             s.contains("[/tmp/a b/it's.txt]")
         });
-    }
-
-    #[test]
-    fn utf16_ranges_respect_characters() {
-        let text = "a🙂b";
-        assert_eq!(utf16_len(text), 4);
-        assert_eq!(utf16_slice(text, 1..3), "🙂");
-        // Half a surrogate pair moves to the character's start.
-        assert_eq!(utf16_slice(text, 2..4), "🙂b");
-        assert_eq!(clamp_utf16(text, 2..9), 1..4);
-        assert_eq!(utf16_slice(text, 9..12), "");
     }
 }

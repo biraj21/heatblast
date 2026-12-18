@@ -1,14 +1,19 @@
 //! Collects a worktree's changes for review: everything since its branch
 //! split from the base, committed or not, including new files.
+//!
+//! Git's output is read as bytes. File names are kept as the bytes Git
+//! gives (on Unix a name needn't be UTF-8), and only their labels are
+//! converted for display, so two names that differ only in bytes that
+//! aren't UTF-8 stay two files.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::Read as _;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use similar::{ChangeTag, TextDiff};
 
@@ -16,6 +21,7 @@ use anyhow::Result;
 
 use crate::git;
 use crate::highlight::{self, FileColors, Language, Spans};
+use crate::text;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileStatus {
@@ -25,6 +31,12 @@ pub enum FileStatus {
     Renamed,
     /// New and not yet added to Git.
     Untracked,
+    /// Changed in what's staged or committed, but the file on disk is as it
+    /// was at the base: an edit staged, then undone on disk. The disk shows
+    /// no change, yet `git commit` or a push would still carry one.
+    Staged,
+    /// Removed from the index while an untracked file remains at the path.
+    StagedRemoval,
 }
 
 impl FileStatus {
@@ -35,6 +47,8 @@ impl FileStatus {
             FileStatus::Modified => "M",
             FileStatus::Renamed => "R",
             FileStatus::Untracked => "U",
+            FileStatus::Staged => "S",
+            FileStatus::StagedRemoval => "D/U",
         }
     }
 }
@@ -53,7 +67,11 @@ pub struct DiffLine {
     pub kind: LineKind,
     pub old: Option<u32>,
     pub new: Option<u32>,
+    /// The line, or its first [`Limits::line_bytes`] bytes when `cut`.
     pub text: String,
+    /// Whether the line went on past `text`: minified code or data, whose
+    /// rest is never drawn and so never kept.
+    pub cut: bool,
     /// The words that changed, in an edited line paired with its old or
     /// new version. Byte ranges in `text`.
     pub emphasis: Vec<Range<usize>>,
@@ -65,17 +83,36 @@ pub struct Hunk {
     pub lines: Vec<DiffLine>,
 }
 
+/// A new file that wasn't read, and so has only its size to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unread {
+    /// Bigger than [`Limits::untracked_bytes`]: never read.
+    TooLarge(u64),
+    /// Not read because the review already holds as much as it keeps; it's
+    /// read when asked for.
+    Later(u64),
+}
+
+impl Unread {
+    pub fn bytes(self) -> u64 {
+        match self {
+            Unread::TooLarge(bytes) | Unread::Later(bytes) => bytes,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileDiff {
-    pub path: String,
-    pub old_path: Option<String>,
+    /// The file's path in the worktree, as Git names it.
+    pub path: PathBuf,
+    pub old_path: Option<PathBuf>,
     pub status: FileStatus,
     /// The blobs before and after, as Git names them, for highlighting.
     pub old_id: Option<String>,
     pub new_id: Option<String>,
     pub binary: bool,
-    /// The size of a new file too big to read.
-    pub too_large: Option<u64>,
+    /// A new file that wasn't read.
+    pub unread: Option<Unread>,
     /// Too many changed lines to show unless asked: only counted.
     pub collapsed: bool,
     /// Lines past [`Limits::shown`] in a file shown on request.
@@ -83,16 +120,20 @@ pub struct FileDiff {
     pub hunks: Vec<Hunk>,
     pub additions: usize,
     pub deletions: usize,
+    /// Lines in `hunks`, counted as they're added rather than summed for
+    /// each new one.
+    kept: usize,
+    kept_bytes: usize,
 }
 
 impl FileDiff {
     /// A modified file with no lines, for tests that only need its path.
     #[cfg(test)]
     pub fn named(path: &str) -> Self {
-        Self::new(path.to_string(), FileStatus::Modified)
+        Self::new(path.into(), FileStatus::Modified)
     }
 
-    fn new(path: String, status: FileStatus) -> Self {
+    fn new(path: PathBuf, status: FileStatus) -> Self {
         Self {
             path,
             old_path: None,
@@ -100,17 +141,35 @@ impl FileDiff {
             old_id: None,
             new_id: None,
             binary: false,
-            too_large: None,
+            unread: None,
             collapsed: false,
             hidden_lines: 0,
             hunks: Vec::new(),
             additions: 0,
             deletions: 0,
+            kept: 0,
+            kept_bytes: 0,
         }
     }
 
-    fn kept_lines(&self) -> usize {
-        self.hunks.iter().map(|h| h.lines.len()).sum()
+    #[cfg(test)]
+    pub fn kept_lines(&self) -> usize {
+        self.kept
+    }
+
+    /// The path as shown to people. Bytes that aren't UTF-8 show as `�`; the
+    /// path itself keeps them.
+    pub fn label(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+
+    /// What the file is called, without its folders.
+    pub fn name(&self) -> String {
+        self.path
+            .file_name()
+            .unwrap_or(self.path.as_os_str())
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -123,26 +182,64 @@ pub struct Limits {
     pub collapse: usize,
     /// Once this many lines are kept in all, later files start collapsed.
     pub total: usize,
+    /// Once this many bytes of lines are kept in all, later files start
+    /// collapsed too: a few files of very long lines weigh as much as many.
+    pub total_bytes: usize,
     /// A file shown on request keeps at most this many lines.
     pub shown: usize,
+    /// Files shown on request keep at most this many lines between them,
+    /// however many are asked for in a session.
+    pub shown_total: usize,
+    /// A line keeps at most this many bytes. Only the first few hundred
+    /// characters are drawn, so the rest of a minified line is never kept.
+    pub line_bytes: usize,
     /// New files bigger than this aren't read at all.
     pub untracked_bytes: u64,
+    /// New files are read up to this many bytes in all; the rest wait until
+    /// asked for. A folder of new files nothing ignores (a fresh
+    /// `node_modules`) would otherwise be read on every refresh.
+    pub untracked_total: u64,
 }
 
 impl Limits {
     pub const DEFAULT: Limits = Limits {
         collapse: 2_000,
         total: 100_000,
+        total_bytes: 32 * 1024 * 1024,
         shown: 50_000,
-        untracked_bytes: 1024 * 1024,
+        shown_total: 200_000,
+        line_bytes: 4096,
+        untracked_bytes: text::MAX_READ_BYTES,
+        untracked_total: 16 * 1024 * 1024,
     };
     #[cfg(test)]
     const NONE: Limits = Limits {
         collapse: usize::MAX,
         total: usize::MAX,
+        total_bytes: usize::MAX,
         shown: usize::MAX,
+        shown_total: usize::MAX,
+        line_bytes: usize::MAX,
         untracked_bytes: u64::MAX,
+        untracked_total: u64::MAX,
     };
+}
+
+/// A worktree's changes, and what they're compared with.
+pub struct Changes {
+    pub files: Vec<FileDiff>,
+    pub compared: git::Comparison,
+}
+
+impl Changes {
+    /// Each file's status, as [`git::changed_files`] gives it: the review and
+    /// the change counts come from the same Git answer.
+    pub fn statuses(&self) -> BTreeMap<PathBuf, FileStatus> {
+        self.files
+            .iter()
+            .map(|file| (file.path.clone(), file.status))
+            .collect()
+    }
 }
 
 /// Everything since `base`, committed or not, plus new files. Files in
@@ -150,72 +247,165 @@ impl Limits {
 pub fn collect(
     worktree: &Path,
     base: Option<&str>,
-    expanded: &HashSet<String>,
+    expanded: &HashSet<PathBuf>,
     limits: Limits,
-) -> Result<Vec<FileDiff>> {
-    let point = git::compare_point(worktree, base);
-    let mut args = vec![
+) -> Result<Changes> {
+    let compared = git::comparison(worktree, base)?;
+    let args = [
         "-c",
         "core.quotePath=false",
         "diff",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        // One line per submodule, whatever `diff.submodule` the user set:
+        // its log or its own diff would read as lines of the file before.
+        "--submodule=short",
         "--find-renames",
         "--full-index",
         "--src-prefix=a/",
         "--dst-prefix=b/",
+        "--end-of-options",
+        &compared.point,
+        "--",
     ];
-    match &point {
-        Some(point) => args.push(point),
-        // No commits yet: show what's staged.
-        None => args.extend(["--cached", git::EMPTY_TREE]),
-    }
+    let index = git::PrivateIndex::of(worktree)?;
     let mut parser = Parser::new(expanded, limits);
-    git::stream_lines(worktree, &args, |line| {
-        parser.line(&String::from_utf8_lossy(line))
-    })?;
-    for path in git::untracked_files(worktree)? {
-        parser.untracked(worktree, path.to_string_lossy().into_owned());
+    git::stream_command(
+        index.command(worktree).args(args),
+        &args,
+        limits.line_bytes,
+        &mut |line, cut| parser.line(line, cut),
+    )?;
+    let changed = parser
+        .files
+        .iter()
+        .map(|f| (f.path.clone(), f.status))
+        .collect();
+    for path in git::staged_only(&index, worktree, &compared, &changed)? {
+        parser.files.push(FileDiff::new(path, FileStatus::Staged));
+    }
+    let tracked_rows: HashMap<_, _> = parser
+        .files
+        .iter()
+        .enumerate()
+        .map(|(ix, file)| (file.path.clone(), ix))
+        .collect();
+    for path in git::untracked_with(&mut index.command(worktree))? {
+        let existing = tracked_rows.get(&path).copied();
+        parser.untracked(worktree, path);
+        if let Some(ix) = existing {
+            let untracked = parser.files.pop().expect("untracked file was added");
+            let file = &mut parser.files[ix];
+            file.status = FileStatus::StagedRemoval;
+            file.unread = untracked.unread;
+            file.collapsed |= untracked.collapsed;
+            file.binary |= untracked.binary;
+            file.hidden_lines += untracked.hidden_lines;
+            file.additions += untracked.additions;
+            file.hunks.extend(untracked.hunks);
+        }
     }
     let mut files = parser.files;
     // In the order the CHANGES tree shows them, so the review matches it.
     crate::change_tree::sort(&mut files);
+    let mut words = WordBudget::new();
     for hunk in files.iter_mut().flat_map(|f| &mut f.hunks) {
-        emphasize(&mut hunk.lines);
+        emphasize(&mut hunk.lines, &mut words);
     }
-    Ok(files)
+    Ok(Changes { files, compared })
+}
+
+/// How long shading changed words may take in one diff. Comparing two long
+/// unrelated lines takes about a third of a millisecond, and a rewritten
+/// file has thousands of them; past this, lines not compared before are
+/// shown whole.
+const WORD_TIME: Duration = Duration::from_millis(200);
+
+struct WordBudget {
+    until: Instant,
+}
+
+impl WordBudget {
+    fn new() -> Self {
+        Self {
+            until: Instant::now() + WORD_TIME,
+        }
+    }
+}
+
+type Ranges = Vec<Range<usize>>;
+type Shading = Option<(Ranges, Ranges)>;
+
+/// What word shading found for pairs of lines, by a hash of the two, kept
+/// between refreshes so one after an agent's edit only compares the lines
+/// that changed. Emptied when it grows past [`WORDS_KEPT`].
+static WORDS: Mutex<Option<HashMap<u64, Shading>>> = Mutex::new(None);
+const WORDS_KEPT: usize = 50_000;
+
+/// [`changed_words`], from what was found before when it can be.
+fn changed_words_cached(old: &str, new: &str, budget: &mut WordBudget) -> Shading {
+    let mut hasher = DefaultHasher::new();
+    (old, new).hash(&mut hasher);
+    let key = hasher.finish();
+    if let Some(found) = WORDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|words| words.get(&key))
+    {
+        return found.clone();
+    }
+    if Instant::now() > budget.until {
+        return None;
+    }
+    let found = changed_words(old, new);
+    let mut words = WORDS.lock().unwrap_or_else(|e| e.into_inner());
+    let words = words.get_or_insert_with(HashMap::new);
+    if words.len() >= WORDS_KEPT {
+        words.clear();
+    }
+    words.insert(key, found.clone());
+    found
 }
 
 /// Pairs the removed and added lines of each change in a hunk, first with
 /// first, and shades the words that differ. Lines too unlike to be edits of
-/// each other stay whole-line changes.
-fn emphasize(lines: &mut [DiffLine]) {
+/// each other stay whole-line changes. Git's "\ No newline" note between
+/// the two sides doesn't part them: it's how an edit to a last line without
+/// a newline reads.
+fn emphasize(lines: &mut [DiffLine], budget: &mut WordBudget) {
+    // The lines that aren't notes, by index.
+    let order: Vec<usize> = (0..lines.len())
+        .filter(|&ix| lines[ix].kind != LineKind::Note)
+        .collect();
+    let kind = |lines: &[DiffLine], i: usize| lines[order[i]].kind;
     let mut i = 0;
-    while i < lines.len() {
-        if lines[i].kind != LineKind::Removed {
+    while i < order.len() {
+        if kind(lines, i) != LineKind::Removed {
             i += 1;
             continue;
         }
         let removed = i;
-        while i < lines.len() && lines[i].kind == LineKind::Removed {
+        while i < order.len() && kind(lines, i) == LineKind::Removed {
             i += 1;
         }
         let added = i;
-        while i < lines.len() && lines[i].kind == LineKind::Added {
+        while i < order.len() && kind(lines, i) == LineKind::Added {
             i += 1;
         }
         for k in 0..(added - removed).min(i - added) {
-            let (old, new) = (removed + k, added + k);
-            if let Some((a, b)) = changed_words(&lines[old].text, &lines[new].text) {
+            let (old, new) = (order[removed + k], order[added + k]);
+            if lines[old].cut || lines[new].cut {
+                continue;
+            }
+            if let Some((a, b)) = changed_words_cached(&lines[old].text, &lines[new].text, budget) {
                 lines[old].emphasis = a;
                 lines[new].emphasis = b;
             }
         }
     }
 }
-
-type Ranges = Vec<Range<usize>>;
 
 /// Longer lines, such as minified code, aren't compared by words.
 const MAX_WORD_DIFF_LINE: usize = 1000;
@@ -272,39 +462,77 @@ fn join_ranges(ranges: Vec<Range<usize>>, text: &str) -> Vec<Range<usize>> {
 /// Syntax colours for each kept line, by file, hunk and line.
 pub type DiffColors = Vec<Option<Vec<Vec<Spans>>>>;
 
-/// Bigger files aren't highlighted.
-const MAX_HIGHLIGHT_BYTES: u64 = 1024 * 1024;
+/// Old blobs read from Git for one colouring, at most, in all.
+const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Each file's colours, by its language and blob id (or contents), so a
+/// reload only highlights what changed.
+#[derive(Default)]
+pub struct ColorCache {
+    /// The colours, and the last colouring that used them.
+    entries: HashMap<String, (Arc<FileColors>, u64)>,
+    /// Colourings started, which numbers each one.
+    passes: u64,
+}
 
 /// Colours what `collect` found, highlighting each whole file before and
-/// after: the old one from Git, the new one from disk. `cache` holds each
-/// file's colours by blob id, so a reload only highlights what changed.
-pub fn syntax_colors(
-    worktree: &Path,
-    files: &[FileDiff],
-    cache: &Mutex<HashMap<String, Arc<FileColors>>>,
-) -> DiffColors {
-    let mut known = std::mem::take(&mut *cache.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut used = HashMap::new();
+/// after: the old one from Git, the new one from disk.
+///
+/// The cache is only locked to look up and to store, never while a file
+/// is highlighted, so colourings that overlap (a reload while the last one
+/// runs) each find what the other kept. Each one drops what neither it nor
+/// a later one used.
+pub fn syntax_colors(worktree: &Path, files: &[FileDiff], cache: &Mutex<ColorCache>) -> DiffColors {
+    let lock = || cache.lock().unwrap_or_else(|e| e.into_inner());
+    let pass = {
+        let mut cache = lock();
+        cache.passes += 1;
+        cache.passes
+    };
     let wanted: Vec<(usize, Language)> = files
         .iter()
         .enumerate()
         .filter(|(_, f)| !f.hunks.is_empty())
         .filter_map(|(ix, f)| Language::for_path(&f.path).map(|l| (ix, l)))
         .collect();
+    let key = |language: Language, id: &str| format!("{}:{id}", language.name());
+    // What's known already, taken out by reference.
+    let known = |key: &str| -> Option<Arc<FileColors>> {
+        let mut cache = lock();
+        let (colors, used) = cache.entries.get_mut(key)?;
+        *used = (*used).max(pass);
+        Some(colors.clone())
+    };
+    let mut found: HashMap<String, Arc<FileColors>> = HashMap::new();
+    let mut highlight = |key: String, language: Language, text: &dyn Fn() -> Option<String>| {
+        if let Some(colors) = found.get(&key) {
+            return Some(colors.clone());
+        }
+        let colors = match known(&key) {
+            Some(colors) => colors,
+            None => Arc::new(highlight::highlight(language, &text()?)?),
+        };
+        found.insert(key, colors.clone());
+        Some(colors)
+    };
 
     // The old versions come from Git, all in one go.
     let missing: Vec<String> = wanted
         .iter()
-        .filter_map(|&(ix, _)| files[ix].old_id.clone())
-        .filter(|id| !known.contains_key(id))
+        .filter_map(|&(ix, language)| {
+            let id = files[ix].old_id.as_ref()?;
+            let cached = lock().entries.contains_key(&key(language, id));
+            (!cached).then(|| id.clone())
+        })
         .collect();
-    let blobs = git::read_blobs(worktree, &missing, MAX_HIGHLIGHT_BYTES).unwrap_or_default();
+    let blobs = git::read_blobs(worktree, &missing, text::MAX_READ_BYTES, MAX_BLOB_BYTES)
+        .unwrap_or_default();
 
     let mut colors: DiffColors = vec![None; files.len()];
     for (ix, language) in wanted {
         let file = &files[ix];
         let old = file.old_id.as_ref().and_then(|id| {
-            lookup(&mut known, &mut used, id.clone(), language, || {
+            highlight(key(language, id), language, &|| {
                 blobs
                     .get(id)
                     .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
@@ -313,25 +541,17 @@ pub fn syntax_colors(
         // The new version is what's on disk. A file Git hasn't hashed is
         // known by its contents.
         let full = worktree.join(&file.path);
-        let read_new = || {
-            let metadata = fs::metadata(&full).ok()?;
-            if !metadata.is_file() || metadata.len() > MAX_HIGHLIGHT_BYTES {
-                return None;
-            }
-            fs::read(&full)
-                .ok()
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        };
+        let read_new = || read_text(&full);
         let new = if file.status == FileStatus::Deleted {
             None
         } else if let Some(id) = &file.new_id {
-            lookup(&mut known, &mut used, id.clone(), language, read_new)
+            highlight(key(language, id), language, &read_new)
         } else {
             read_new().and_then(|text| {
                 let mut hasher = DefaultHasher::new();
                 text.hash(&mut hasher);
-                let key = format!("contents:{:x}", hasher.finish());
-                lookup(&mut known, &mut used, key, language, || Some(text))
+                let id = format!("contents:{:x}", hasher.finish());
+                highlight(key(language, &id), language, &|| Some(text.clone()))
             })
         };
         if old.is_none() && new.is_none() {
@@ -344,6 +564,7 @@ pub fn syntax_colors(
                 LineKind::Note => None,
             };
             found
+                .filter(|_| !line.cut)
                 .and_then(|(colors, number)| colors.line(number, &line.text))
                 .cloned()
                 .unwrap_or_default()
@@ -355,28 +576,29 @@ pub fn syntax_colors(
                 .collect(),
         );
     }
-    // Keep only what this diff uses.
-    *cache.lock().unwrap_or_else(|e| e.into_inner()) = used;
+    let mut cache = lock();
+    for (key, colors) in found {
+        cache.entries.insert(key, (colors, pass));
+    }
+    // Keep only what this colouring or a later one used.
+    cache.entries.retain(|_, (_, used)| *used >= pass);
     colors
 }
 
-/// A file's colours from the cache, or highlighted from `text` and kept.
-fn lookup(
-    known: &mut HashMap<String, Arc<FileColors>>,
-    used: &mut HashMap<String, Arc<FileColors>>,
-    key: String,
-    language: Language,
-    text: impl FnOnce() -> Option<String>,
-) -> Option<Arc<FileColors>> {
-    if let Some(colors) = used.get(&key) {
-        return Some(colors.clone());
+/// A file on disk as text, if it's a file small enough to colour.
+fn read_text(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
     }
-    let colors = match known.remove(&key) {
-        Some(colors) => colors,
-        None => Arc::new(highlight::highlight(language, &text()?)?),
-    };
-    used.insert(key, colors.clone());
-    Some(colors)
+    let mut bytes = Vec::new();
+    file.take(text::MAX_READ_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > text::MAX_READ_BYTES {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Parses `git diff` output in the unified format.
@@ -386,10 +608,10 @@ pub fn parse(output: &str) -> Vec<FileDiff> {
 }
 
 #[cfg(test)]
-fn parse_with(output: &str, expanded: &HashSet<String>, limits: Limits) -> Vec<FileDiff> {
+fn parse_with(output: &str, expanded: &HashSet<PathBuf>, limits: Limits) -> Vec<FileDiff> {
     let mut parser = Parser::new(expanded, limits);
     for line in output.lines() {
-        parser.line(line);
+        parser.line(line.as_bytes(), false);
     }
     parser.files
 }
@@ -401,20 +623,39 @@ struct Parser<'a> {
     new_line: u32,
     /// Header lines like `+++` only count as headers before the first hunk.
     in_hunk: bool,
-    /// Lines kept so far, in all files.
+    keep_hunk: bool,
+    /// The current file is the second half of a type change (a file that
+    /// became a symlink, say), which Git shows as a deletion and then an
+    /// addition of the same path; the two are read as one change.
+    type_change: bool,
+    /// Lines and bytes kept so far, in all files.
     kept: usize,
-    expanded: &'a HashSet<String>,
+    kept_bytes: usize,
+    /// Lines kept so far in files shown on request.
+    kept_shown: usize,
+    kept_shown_bytes: usize,
+    /// Bytes of new files read so far.
+    untracked_read: u64,
+    untracked_shown: u64,
+    expanded: &'a HashSet<PathBuf>,
     limits: Limits,
 }
 
 impl<'a> Parser<'a> {
-    fn new(expanded: &'a HashSet<String>, limits: Limits) -> Self {
+    fn new(expanded: &'a HashSet<PathBuf>, limits: Limits) -> Self {
         Self {
             files: Vec::new(),
             old_line: 0,
             new_line: 0,
             in_hunk: false,
+            keep_hunk: false,
+            type_change: false,
             kept: 0,
+            kept_bytes: 0,
+            kept_shown: 0,
+            kept_shown_bytes: 0,
+            untracked_read: 0,
+            untracked_shown: 0,
             expanded,
             limits,
         }
@@ -422,51 +663,80 @@ impl<'a> Parser<'a> {
 
     /// Whether the current file may keep one more line. When it may not and
     /// wasn't asked for, it's collapsed and the lines it had are let go.
-    fn keep_line(&mut self) -> bool {
+    fn keep_line(&mut self, bytes: usize) -> bool {
         let Some(file) = self.files.last_mut() else {
             return false;
         };
         if file.collapsed {
             return false;
         }
-        let has = file.kept_lines();
+        let has = file.kept;
         if self.expanded.contains(&file.path) {
-            if has < self.limits.shown {
+            if has < self.limits.shown
+                && self.kept_shown < self.limits.shown_total
+                && bytes
+                    <= self
+                        .limits
+                        .total_bytes
+                        .saturating_sub(self.kept_shown_bytes)
+            {
                 return true;
             }
             file.hidden_lines += 1;
             return false;
         }
-        if has < self.limits.collapse && self.kept < self.limits.total {
+        if has < self.limits.collapse
+            && self.kept < self.limits.total
+            && bytes <= self.limits.total_bytes.saturating_sub(self.kept_bytes)
+        {
             return true;
         }
         file.collapsed = true;
+        self.kept_bytes -= std::mem::take(&mut file.kept_bytes);
         file.hunks.clear();
+        file.kept = 0;
         self.kept -= has;
         false
     }
 
-    fn line(&mut self, line: &str) {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
+    fn account_bytes(&mut self, bytes: usize) {
+        let file = self.files.last_mut().expect("keeping a line of a file");
+        file.kept_bytes += bytes;
+        if self.expanded.contains(&file.path) {
+            self.kept_shown_bytes += bytes;
+        } else {
+            self.kept_bytes += bytes;
+        }
+    }
+
+    fn line(&mut self, line: &[u8], cut: bool) {
+        if let Some(rest) = line.strip_prefix(b"diff --git ") {
             let path = header_path(rest).unwrap_or_default();
-            self.files.push(FileDiff::new(path, FileStatus::Modified));
+            self.files.push(FileDiff::new(
+                git::path_from_bytes(&path),
+                FileStatus::Modified,
+            ));
             self.in_hunk = false;
+            self.keep_hunk = false;
+            self.type_change = false;
             return;
         }
         if self.files.is_empty() {
             return;
         }
 
-        if let Some(header) = line.strip_prefix("@@") {
-            let (old, new) = parse_hunk_header(header);
+        if line.starts_with(b"@@") {
+            let header = String::from_utf8_lossy(line);
+            let (old, new) = parse_hunk_header(&header[2..]);
             self.old_line = old;
             self.new_line = new;
             self.in_hunk = true;
-            if self.keep_line()
-                && let Some(file) = self.files.last_mut()
-            {
+            self.keep_hunk = self.keep_line(header.len());
+            if self.keep_hunk {
+                self.account_bytes(header.len());
+                let file = self.files.last_mut().expect("keeping a hunk of a file");
                 file.hunks.push(Hunk {
-                    header: line.to_string(),
+                    header: header.into_owned(),
                     lines: Vec::new(),
                 });
             }
@@ -474,13 +744,13 @@ impl<'a> Parser<'a> {
         }
 
         if self.in_hunk {
-            let (kind, text) = match line.as_bytes().first() {
+            let (kind, text) = match line.first() {
                 Some(b'+') => (LineKind::Added, &line[1..]),
                 Some(b'-') => (LineKind::Removed, &line[1..]),
                 Some(b' ') => (LineKind::Context, &line[1..]),
                 Some(b'\\') => (LineKind::Note, line),
                 // Some tools strip the space from empty context lines.
-                None => (LineKind::Context, ""),
+                None => (LineKind::Context, &line[..0]),
                 _ => return,
             };
             let (old, new) = match kind {
@@ -499,10 +769,22 @@ impl<'a> Parser<'a> {
                 }
                 LineKind::Note => (None, None),
             };
-            let keep = self.keep_line();
+            let text = String::from_utf8_lossy(text);
+            let keep = self.keep_hunk && self.keep_line(text.len());
+            if keep {
+                self.account_bytes(text.len());
+            }
+            let shown = keep
+                && self
+                    .files
+                    .last()
+                    .is_some_and(|f| self.expanded.contains(&f.path));
             let Some(file) = self.files.last_mut() else {
                 return;
             };
+            if !self.keep_hunk && !file.collapsed && self.expanded.contains(&file.path) {
+                file.hidden_lines += 1;
+            }
             match kind {
                 LineKind::Added => file.additions += 1,
                 LineKind::Removed => file.deletions += 1,
@@ -513,54 +795,85 @@ impl<'a> Parser<'a> {
                     kind,
                     old,
                     new,
-                    text: text.to_string(),
+                    text: text.into_owned(),
+                    cut,
                     emphasis: Vec::new(),
                 });
+                file.kept += 1;
                 self.kept += 1;
+                if shown {
+                    self.kept_shown += 1;
+                }
             }
             return;
         }
 
+        if line.starts_with(b"new file mode") && self.joins_previous() {
+            // The addition half of a type change: read on into the deletion
+            // before it, which becomes one modified file.
+            self.files.pop();
+            self.type_change = true;
+            if let Some(file) = self.files.last_mut() {
+                file.status = FileStatus::Modified;
+            }
+            return;
+        }
+        let type_change = self.type_change;
         let Some(file) = self.files.last_mut() else {
             return;
         };
-        if let Some(ids) = line.strip_prefix("index ") {
+        if let Some(ids) = line.strip_prefix(b"index ") {
             // `index <old>..<new> <mode>`; all zeros means there's none.
+            let ids = String::from_utf8_lossy(ids);
             let ids = ids.split(' ').next().unwrap_or_default();
             if let Some((old, new)) = ids.split_once("..") {
                 let id = |id: &str| (!id.bytes().all(|b| b == b'0')).then(|| id.to_string());
-                file.old_id = id(old);
+                if !type_change {
+                    file.old_id = id(old);
+                }
                 file.new_id = id(new);
             }
-        } else if line.starts_with("new file mode") {
+        } else if line.starts_with(b"new file mode") {
             file.status = FileStatus::Added;
-        } else if line.starts_with("deleted file mode") {
+        } else if line.starts_with(b"deleted file mode") {
             file.status = FileStatus::Deleted;
-        } else if let Some(from) = line.strip_prefix("rename from ") {
-            file.old_path = Some(unquote(from));
+        } else if let Some(from) = line.strip_prefix(b"rename from ") {
+            file.old_path = Some(git::path_from_bytes(&unquote(from)));
             file.status = FileStatus::Renamed;
-        } else if let Some(to) = line.strip_prefix("rename to ") {
-            file.path = unquote(to);
+        } else if let Some(to) = line.strip_prefix(b"rename to ") {
+            file.path = git::path_from_bytes(&unquote(to));
             file.status = FileStatus::Renamed;
-        } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
+        } else if line.starts_with(b"Binary files ") || line == b"GIT binary patch" {
             file.binary = true;
-        } else if let Some(path) = line.strip_prefix("+++ ") {
-            if path != "/dev/null" {
+        } else if let Some(path) = line.strip_prefix(b"+++ ") {
+            if path != b"/dev/null" {
                 let path = unquote(path);
-                file.path = path.strip_prefix("b/").unwrap_or(&path).to_string();
+                file.path = git::path_from_bytes(path.strip_prefix(b"b/").unwrap_or(&path));
             }
-        } else if let Some(path) = line.strip_prefix("--- ")
-            && path != "/dev/null"
-            && file.path.is_empty()
+        } else if let Some(path) = line.strip_prefix(b"--- ")
+            && path != b"/dev/null"
+            && file.path.as_os_str().is_empty()
         {
             let path = unquote(path);
-            file.path = path.strip_prefix("a/").unwrap_or(&path).to_string();
+            file.path = git::path_from_bytes(path.strip_prefix(b"a/").unwrap_or(&path));
         }
     }
 
+    /// Whether the file just started is the same path as a deletion just
+    /// before it: how Git shows a type change.
+    fn joins_previous(&self) -> bool {
+        let [.., before, current] = self.files.as_slice() else {
+            return false;
+        };
+        before.status == FileStatus::Deleted
+            && before.path == current.path
+            && current.hunks.is_empty()
+    }
+
     /// A file Git doesn't know yet, shown as all added.
-    fn untracked(&mut self, worktree: &Path, path: String) {
+    fn untracked(&mut self, worktree: &Path, path: PathBuf) {
         let full = worktree.join(&path);
+        let asked = self.expanded.contains(&path);
         self.files.push(FileDiff::new(path, FileStatus::Untracked));
         let Ok(metadata) = fs::symlink_metadata(&full) else {
             return;
@@ -568,32 +881,93 @@ impl<'a> Parser<'a> {
         if !metadata.is_file() {
             return;
         }
-        if metadata.len() > self.limits.untracked_bytes {
+        let size = metadata.len();
+        let read = if asked {
+            self.untracked_shown
+        } else {
+            self.untracked_read
+        };
+        let budget = if asked {
+            self.limits.untracked_total.max(self.limits.untracked_bytes)
+        } else {
+            self.limits.untracked_total
+        };
+        let room = budget.saturating_sub(read);
+        let no_rows = if asked {
+            self.kept_shown >= self.limits.shown_total
+                || self.kept_shown_bytes >= self.limits.total_bytes
+        } else {
+            self.kept >= self.limits.total || self.kept_bytes >= self.limits.total_bytes
+        };
+        let unread = if size > self.limits.untracked_bytes {
+            Some(Unread::TooLarge(size))
+        } else if no_rows || size > room {
+            Some(Unread::Later(size))
+        } else {
+            None
+        };
+        if let Some(unread) = unread {
             if let Some(file) = self.files.last_mut() {
-                file.too_large = Some(metadata.len());
+                file.unread = Some(unread);
+                file.collapsed = matches!(unread, Unread::Later(_));
             }
             return;
         }
+        // Read no more than the limit, in case it grew since it was looked at.
         let mut bytes = Vec::new();
-        if fs::File::open(&full)
-            .and_then(|mut f| f.read_to_end(&mut bytes))
+        let Ok(opened) = fs::File::open(&full) else {
+            return;
+        };
+        let cap = room.min(self.limits.untracked_bytes);
+        if opened
+            .take(cap.saturating_add(1))
+            .read_to_end(&mut bytes)
             .is_err()
         {
             return;
         }
-        if bytes.iter().take(8000).any(|&b| b == 0) {
+        let used = if asked {
+            &mut self.untracked_shown
+        } else {
+            &mut self.untracked_read
+        };
+        *used = used.saturating_add(bytes.len() as u64);
+        if bytes.len() as u64 > cap {
+            if let Some(file) = self.files.last_mut() {
+                file.unread = Some(if cap == self.limits.untracked_bytes {
+                    Unread::TooLarge(bytes.len() as u64)
+                } else {
+                    Unread::Later(bytes.len() as u64)
+                });
+            }
+            return;
+        }
+        if text::looks_binary(&bytes) {
             if let Some(file) = self.files.last_mut() {
                 file.binary = true;
             }
             return;
         }
         let text = String::from_utf8_lossy(&bytes);
-        let count = text.lines().count();
-        if count > 0 {
-            self.line(&format!("@@ -0,0 +1,{count} @@"));
-            for line in text.lines() {
-                self.line(&format!("+{line}"));
+        let count = text::lines(&text).count();
+        if count == 0 {
+            return;
+        }
+        self.line(format!("@@ -0,0 +1,{count} @@").as_bytes(), false);
+        let mut added = Vec::new();
+        for line in text::lines(&text) {
+            if self.files.last().is_some_and(|f| f.collapsed) {
+                // Only counted from here on, as Git's lines are.
+                if let Some(file) = self.files.last_mut() {
+                    file.additions = count;
+                }
+                break;
             }
+            added.clear();
+            added.push(b'+');
+            let room = self.limits.line_bytes.min(line.len());
+            added.extend_from_slice(&line.as_bytes()[..room]);
+            self.line(&added, room < line.len());
         }
     }
 }
@@ -615,34 +989,39 @@ fn parse_hunk_header(header: &str) -> (u32, u32) {
     (old, new)
 }
 
-/// The path from `a/x b/x`. When old and new differ the later `rename to`
-/// or `+++` line corrects it.
-fn header_path(rest: &str) -> Option<String> {
-    if let Some(quoted) = rest.strip_prefix('"') {
-        let end = quoted.find("\" ")? + 1;
-        let new = unquote(rest[end + 2..].trim());
-        return Some(new.strip_prefix("b/").unwrap_or(&new).to_string());
+/// The path from `a/x b/x`, as bytes, so any name splits safely. When old
+/// and new differ, the later `rename to` or `+++` line corrects it.
+fn header_path(rest: &[u8]) -> Option<Vec<u8>> {
+    if rest.first() == Some(&b'"') {
+        let end = rest.windows(2).position(|w| w == b"\" ")? + 1;
+        let new = unquote(rest[end + 1..].trim_ascii());
+        return Some(new.strip_prefix(b"b/").unwrap_or(&new).to_vec());
     }
     // `a/P b/P`: the two halves have the same length when the path is unchanged.
     let len = rest.len();
     if len >= 7 && (len - 5).is_multiple_of(2) {
         let half = (len - 5) / 2;
-        let (a, b) = (&rest[2..2 + half], &rest.get(5 + half..)?);
-        if rest.starts_with("a/") && rest[2 + half..].starts_with(" b/") && a == *b {
-            return Some(a.to_string());
+        let (a, b) = (&rest[2..2 + half], &rest[5 + half..]);
+        if rest.starts_with(b"a/") && rest[2 + half..].starts_with(b" b/") && a == b {
+            return Some(a.to_vec());
         }
     }
-    rest.rsplit_once(" b/").map(|(_, path)| path.to_string())
+    let split = rest.windows(3).rposition(|w| w == b" b/")?;
+    Some(rest[split + 3..].to_vec())
 }
 
-/// Undoes Git's C-style quoting of unusual paths: `"tab\there"`.
-fn unquote(s: &str) -> String {
-    let s = s.trim_end_matches('\t');
-    let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-        return s.to_string();
+/// Undoes Git's C-style quoting of unusual paths: `"tab\there"`. The result
+/// is the name's bytes, which needn't be UTF-8.
+fn unquote(s: &[u8]) -> Vec<u8> {
+    let mut s = s;
+    while let [rest @ .., b'\t'] = s {
+        s = rest;
+    }
+    let Some(inner) = s.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\"")) else {
+        return s.to_vec();
     };
     let mut bytes = Vec::new();
-    let mut chars = inner.bytes().peekable();
+    let mut chars = inner.iter().copied().peekable();
     while let Some(b) = chars.next() {
         if b != b'\\' {
             bytes.push(b);
@@ -668,7 +1047,7 @@ fn unquote(s: &str) -> String {
             None => {}
         }
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    bytes
 }
 
 #[cfg(test)]
@@ -704,13 +1083,17 @@ deleted file mode 100644
 -bye
 ";
 
+    fn p(path: &str) -> PathBuf {
+        PathBuf::from(path)
+    }
+
     #[test]
     fn parses_unified_diff() {
         let files = parse(SAMPLE);
         assert_eq!(files.len(), 4);
 
         let sync = &files[0];
-        assert_eq!(sync.path, "src/sync.ts");
+        assert_eq!(sync.path, p("src/sync.ts"));
         assert_eq!((sync.additions, sync.deletions), (2, 1));
         let lines = &sync.hunks[0].lines;
         assert_eq!(lines[1].kind, LineKind::Removed);
@@ -721,14 +1104,14 @@ deleted file mode 100644
         assert_eq!(lines[5].kind, LineKind::Note);
 
         assert_eq!(files[1].status, FileStatus::Renamed);
-        assert_eq!(files[1].path, "new name.txt");
-        assert_eq!(files[1].old_path.as_deref(), Some("old name.txt"));
+        assert_eq!(files[1].path, p("new name.txt"));
+        assert_eq!(files[1].old_path, Some(p("old name.txt")));
 
-        assert_eq!(files[2].path, "logo.png");
+        assert_eq!(files[2].path, p("logo.png"));
         assert!(files[2].binary);
         assert_eq!(files[2].status, FileStatus::Added);
 
-        assert_eq!(files[3].path, "gone.txt");
+        assert_eq!(files[3].path, p("gone.txt"));
         assert_eq!(files[3].status, FileStatus::Deleted);
     }
 
@@ -746,6 +1129,21 @@ deleted file mode 100644
         out
     }
 
+    fn summary(files: &[FileDiff]) -> Vec<(PathBuf, usize, bool, usize, usize)> {
+        files
+            .iter()
+            .map(|f| {
+                (
+                    f.path.clone(),
+                    f.kept_lines(),
+                    f.collapsed,
+                    f.hidden_lines,
+                    f.additions,
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn big_files_are_only_counted_unless_asked_for() {
         let limits = Limits {
@@ -753,40 +1151,70 @@ deleted file mode 100644
             total: 15,
             shown: 25,
             untracked_bytes: 100,
+            ..Limits::NONE
         };
         let diff = adding(&[("a", 10), ("big", 30), ("c", 3), ("d", 10)]);
-        let summary = |files: &[FileDiff]| {
-            files
-                .iter()
-                .map(|f| {
-                    (
-                        f.path.clone(),
-                        f.kept_lines(),
-                        f.collapsed,
-                        f.hidden_lines,
-                        f.additions,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        let s = |p: &str| p.to_string();
         // `big` is past the total once it has 5 lines, so it collapses and
         // gives them back; `c` fits; `d` runs past the total too.
         assert_eq!(
             summary(&parse_with(&diff, &HashSet::new(), limits)),
             [
-                (s("a"), 10, false, 0, 10),
-                (s("big"), 0, true, 0, 30),
-                (s("c"), 3, false, 0, 3),
-                (s("d"), 0, true, 0, 10),
+                (p("a"), 10, false, 0, 10),
+                (p("big"), 0, true, 0, 30),
+                (p("c"), 3, false, 0, 3),
+                (p("d"), 0, true, 0, 10),
             ]
         );
         // Asked for, `big` keeps all it's allowed and counts the rest.
-        let expanded = HashSet::from([s("big")]);
+        let expanded = HashSet::from([p("big")]);
         assert_eq!(
             summary(&parse_with(&diff, &expanded, limits))[1],
-            (s("big"), 25, false, 5, 30)
+            (p("big"), 25, false, 5, 30)
         );
+    }
+
+    #[test]
+    fn files_asked_for_share_one_budget() {
+        let limits = Limits {
+            collapse: 5,
+            shown: 25,
+            shown_total: 30,
+            ..Limits::NONE
+        };
+        let diff = adding(&[("a", 20), ("b", 20)]);
+        let expanded = HashSet::from([p("a"), p("b")]);
+        // However many are asked for, they hold no more than the budget.
+        assert_eq!(
+            summary(&parse_with(&diff, &expanded, limits)),
+            [(p("a"), 20, false, 0, 20), (p("b"), 10, false, 10, 20)]
+        );
+    }
+
+    #[test]
+    fn long_lines_and_heavy_diffs_are_bounded() {
+        // A line is kept only as far as it can be drawn.
+        let none = HashSet::new();
+        let mut parser = Parser::new(&none, Limits::NONE);
+        parser.line(b"diff --git a/min.js b/min.js", false);
+        parser.line(b"@@ -1 +1 @@", false);
+        parser.line(b"+abc", true);
+        let line = &parser.files[0].hunks[0].lines[0];
+        assert!(line.cut);
+        assert_eq!(line.text, "abc");
+
+        // Past the byte budget, later files collapse even with few lines.
+        let limits = Limits {
+            total_bytes: 100,
+            ..Limits::NONE
+        };
+        let long = "x".repeat(40);
+        let diff = format!(
+            "diff --git a/a b/a\n@@ -0,0 +1,2 @@\n+{long}\n+{long}\n\
+             diff --git a/b b/b\n@@ -0,0 +1,1 @@\n+short\n"
+        );
+        let files = parse_with(&diff, &HashSet::new(), limits);
+        assert!(!files[0].collapsed && files[1].collapsed);
+        assert_eq!((files[0].additions, files[1].additions), (2, 1));
     }
 
     #[test]
@@ -795,23 +1223,43 @@ deleted file mode 100644
         fs::write(dir.path().join("small.txt"), "a\nb\n").unwrap();
         fs::write(dir.path().join("huge.log"), "x\n".repeat(100)).unwrap();
         fs::write(dir.path().join("image.bin"), b"\x89PNG\0\0").unwrap();
+        fs::write(dir.path().join("crlf.txt"), "one\r\ntwo\r\n").unwrap();
+        fs::write(dir.path().join("later.txt"), "x\n".repeat(40)).unwrap();
         let limits = Limits {
             untracked_bytes: 100,
+            untracked_total: 40,
             ..Limits::DEFAULT
         };
         let none = HashSet::new();
         let mut parser = Parser::new(&none, limits);
-        for name in ["small.txt", "huge.log", "image.bin"] {
+        for name in [
+            "small.txt",
+            "huge.log",
+            "image.bin",
+            "crlf.txt",
+            "later.txt",
+        ] {
             parser.untracked(dir.path(), name.into());
         }
-        let [small, huge, image] = &parser.files[..] else {
-            panic!("expected three files");
+        let [small, huge, image, crlf, later] = &parser.files[..] else {
+            panic!("expected five files");
         };
         assert_eq!((small.additions, small.kept_lines()), (2, 2));
         assert_eq!(small.hunks[0].lines[1].new, Some(2));
-        assert_eq!(huge.too_large, Some(200));
+        assert_eq!(huge.unread, Some(Unread::TooLarge(200)));
         assert!(huge.hunks.is_empty());
         assert!(image.binary);
+        // Lines as Git shows them once the file is added: the `\r` kept.
+        assert_eq!(crlf.hunks[0].lines[0].text, "one\r");
+        // Past the budget for reading new files, a file waits to be asked
+        // for, and asking reads it.
+        assert_eq!(later.unread, Some(Unread::Later(80)));
+        assert!(later.collapsed);
+        let asked = HashSet::from([p("later.txt")]);
+        let mut parser = Parser::new(&asked, limits);
+        parser.untracked_read = 1000;
+        parser.untracked(dir.path(), "later.txt".into());
+        assert_eq!(parser.files[0].additions, 40);
     }
 
     fn line(kind: LineKind, text: &str) -> DiffLine {
@@ -820,8 +1268,16 @@ deleted file mode 100644
             old: None,
             new: None,
             text: text.into(),
+            cut: false,
             emphasis: Vec::new(),
         }
+    }
+
+    fn shaded(l: &DiffLine) -> Vec<String> {
+        l.emphasis
+            .iter()
+            .map(|r| l.text[r.clone()].to_string())
+            .collect()
     }
 
     #[test]
@@ -834,13 +1290,7 @@ deleted file mode 100644
             line(LineKind::Added, "    struct Unrelated { field: u8 }"),
             line(LineKind::Added, "    extra();"),
         ];
-        emphasize(&mut lines);
-        let shaded = |l: &DiffLine| -> Vec<String> {
-            l.emphasis
-                .iter()
-                .map(|r| l.text[r.clone()].to_string())
-                .collect()
-        };
+        emphasize(&mut lines, &mut WordBudget::new());
         assert!(lines[1].emphasis.is_empty());
         assert_eq!(shaded(&lines[3]).concat().trim(), "+ c");
         // Too different to be the same line edited: left whole.
@@ -852,6 +1302,19 @@ deleted file mode 100644
         // "old_name" and "new_name" are bytes 8 to 16 on both sides.
         assert_eq!((old.len(), new.len()), (1, 1));
         assert_eq!((old[0].clone(), new[0].clone()), (8..16, 8..16));
+    }
+
+    #[test]
+    fn a_last_line_without_a_newline_is_shaded_too() {
+        let mut lines = vec![
+            line(LineKind::Removed, "export const port = 3000;"),
+            line(LineKind::Note, "\\ No newline at end of file"),
+            line(LineKind::Added, "export const port = 4000;"),
+            line(LineKind::Note, "\\ No newline at end of file"),
+        ];
+        emphasize(&mut lines, &mut WordBudget::new());
+        assert_eq!(shaded(&lines[0]), ["3000"]);
+        assert_eq!(shaded(&lines[2]), ["4000"]);
     }
 
     #[test]
@@ -870,9 +1333,17 @@ deleted file mode 100644
         )
         .unwrap();
         fs::write(repo.join("new.py"), "def f():\n    return 1\n").unwrap();
+        // Windows line endings on disk; Git shows the lines without them.
+        fs::write(repo.join("win.py"), "x = 1\r\n").unwrap();
+        git(&repo, &["add", "win.py"]);
+        git(&repo, &["commit", "-qm", "win"]);
+        fs::write(repo.join("win.py"), "x = 1\r\ndef g():\r\n    pass\r\n").unwrap();
+        git(&repo, &["config", "core.autocrlf", "true"]);
 
-        let files = collect(&repo, None, &HashSet::new(), Limits::DEFAULT).unwrap();
-        let cache = Mutex::new(HashMap::new());
+        let files = collect(&repo, None, &HashSet::new(), Limits::DEFAULT)
+            .unwrap()
+            .files;
+        let cache = Mutex::new(ColorCache::default());
         let colors = syntax_colors(&repo, &files, &cache);
         let names = |f: usize, kind: LineKind| -> Vec<(String, &str)> {
             let file = &files[f];
@@ -898,7 +1369,7 @@ deleted file mode 100644
                 })
                 .collect()
         };
-        assert_eq!(files[0].path, "lib.rs");
+        assert_eq!(files[0].path, p("lib.rs"));
         // Both sides of the edit are inside a comment, which only the whole
         // file shows.
         assert_eq!(
@@ -909,21 +1380,55 @@ deleted file mode 100644
             names(0, LineKind::Added)[0],
             ("   new words".into(), "comment")
         );
-        assert_eq!(files[1].path, "new.py");
+        assert_eq!(files[1].path, p("new.py"));
         assert!(names(1, LineKind::Added).contains(&("def".into(), "keyword")));
+        assert_eq!(files[2].path, p("win.py"));
+        assert!(
+            names(2, LineKind::Added).contains(&("def".into(), "keyword")),
+            "a file with Windows line endings is coloured too"
+        );
 
-        // The old file, the new one and the new Python file are cached; a
-        // second pass highlights nothing again.
-        assert_eq!(cache.lock().unwrap().len(), 3);
+        // The old and new files are cached; a second pass highlights
+        // nothing again, and keeps them.
+        let kept = cache.lock().unwrap().entries.len();
+        assert!(kept >= 4, "{kept}");
         let again = syntax_colors(&repo, &files, &cache);
         assert_eq!(again[0], colors[0]);
+        assert_eq!(cache.lock().unwrap().entries.len(), kept);
     }
 
     #[test]
     fn unquotes_paths() {
-        assert_eq!(unquote("\"a\\tb\""), "a\tb");
-        assert_eq!(unquote("\"caf\\303\\251\""), "café");
-        assert_eq!(header_path("a/x y b/x y").as_deref(), Some("x y"));
+        assert_eq!(unquote(b"\"a\\tb\""), b"a\tb");
+        assert_eq!(unquote("\"caf\\303\\251\"".as_bytes()), "café".as_bytes());
+        assert_eq!(header_path(b"a/x y b/x y").as_deref(), Some(&b"x y"[..]));
+        // Not UTF-8: kept as the bytes on disk.
+        assert_eq!(unquote(b"\"\\377x\""), b"\xffx");
+    }
+
+    #[test]
+    fn a_unicode_rename_is_read_without_slicing_a_character() {
+        // The header Git writes for a staged rename of a Japanese name:
+        // its halves differ, so no midpoint splits it, and the bytes either
+        // side of the would-be middle fall inside a character.
+        let diff = "diff --git a/日本語 b/x\n\
+                    similarity index 100%\n\
+                    rename from 日本語\n\
+                    rename to x\n";
+        let files = parse(diff);
+        assert_eq!(files[0].path, p("x"));
+        assert_eq!(files[0].old_path, Some(p("日本語")));
+
+        let (_dir, repo) = repo();
+        fs::write(repo.join("日本語"), "hello\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "jp"]);
+        git(&repo, &["mv", "日本語", "x"]);
+        let files = collect(&repo, Some("main"), &HashSet::new(), Limits::DEFAULT)
+            .unwrap()
+            .files;
+        let x = files.iter().find(|f| f.path == p("x")).unwrap();
+        assert_eq!(x.status, FileStatus::Renamed);
     }
 
     #[test]
@@ -942,22 +1447,224 @@ deleted file mode 100644
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-qm", "main"]);
 
-        let files = collect(&worktree, Some("main"), &HashSet::new(), Limits::DEFAULT).unwrap();
-        let summary: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.status)).collect();
+        let changes = collect(&worktree, Some("main"), &HashSet::new(), Limits::DEFAULT).unwrap();
+        let files = &changes.files;
+        let summary: Vec<_> = files.iter().map(|f| (f.label(), f.status)).collect();
         assert_eq!(
             summary,
             // The CHANGES tree's order: case doesn't sort capitals first.
             [
-                ("committed.txt", FileStatus::Added),
-                ("new.txt", FileStatus::Untracked),
-                ("README.md", FileStatus::Modified),
+                ("committed.txt".to_string(), FileStatus::Added),
+                ("new.txt".to_string(), FileStatus::Untracked),
+                ("README.md".to_string(), FileStatus::Modified),
             ]
         );
-        let new = files.iter().find(|f| f.path == "new.txt").unwrap();
+        let new = files.iter().find(|f| f.path == p("new.txt")).unwrap();
         assert_eq!(new.additions, 2);
+        // The counts say what the review shows.
         assert_eq!(
-            git::changed_files(&worktree, Some("main")).unwrap().len(),
-            3
+            git::changed_files(&worktree, Some("main")).unwrap(),
+            changes.statuses()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_became_a_link_is_one_change() {
+        let (_dir, repo) = repo();
+        fs::write(repo.join("config"), "real\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "config"]);
+        fs::remove_file(repo.join("config")).unwrap();
+        std::os::unix::fs::symlink("README.md", repo.join("config")).unwrap();
+        let files = collect(&repo, Some("main"), &HashSet::new(), Limits::DEFAULT)
+            .unwrap()
+            .files;
+        let config: Vec<_> = files.iter().filter(|f| f.path == p("config")).collect();
+        assert_eq!(config.len(), 1, "{files:?}");
+        assert_eq!(config[0].status, FileStatus::Modified);
+        assert_eq!((config[0].additions, config[0].deletions), (1, 1));
+        assert!(config[0].old_id.is_some() && config[0].new_id.is_some());
+    }
+
+    #[test]
+    fn a_submodule_is_one_line_whatever_the_users_settings() {
+        let (dir, repo) = repo();
+        let sub = dir.path().canonicalize().unwrap().join("sub");
+        fs::create_dir(&sub).unwrap();
+        git(&sub, &["init", "-q"]);
+        git(&sub, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        git(&repo, &["commit", "-qm", "sub"]);
+        git(
+            &repo.join("sub"),
+            &["commit", "-q", "--allow-empty", "-m", "two"],
+        );
+        fs::write(repo.join("README.md"), "changed\n").unwrap();
+        for setting in ["log", "diff"] {
+            git(&repo, &["config", "diff.submodule", setting]);
+            let files = collect(&repo, Some("main"), &HashSet::new(), Limits::DEFAULT)
+                .unwrap()
+                .files;
+            let names: Vec<_> = files.iter().map(|f| f.label()).collect();
+            assert_eq!(names, ["README.md", "sub"], "diff.submodule={setting}");
+            let readme = &files[0];
+            assert_eq!(readme.hunks[0].lines.len(), 2, "diff.submodule={setting}");
+        }
+    }
+
+    #[test]
+    fn reading_changes_never_writes_the_index() {
+        let (_dir, repo) = repo();
+        let index = repo.join(".git/index");
+        // Touched but not changed: a plain `git diff` would refresh the index
+        // and write it back, holding index.lock while it does.
+        let before = fs::read(&index).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        let changes = collect(&repo, Some("main"), &HashSet::new(), Limits::DEFAULT).unwrap();
+        assert!(changes.files.is_empty(), "{:?}", changes.files);
+        assert!(git::changed_files(&repo, Some("main")).unwrap().is_empty());
+        assert_eq!(fs::read(&index).unwrap(), before);
+    }
+
+    #[test]
+    fn an_edit_staged_then_undone_on_disk_still_shows() {
+        let (_dir, repo) = repo();
+        fs::write(repo.join("README.md"), "staged\n").unwrap();
+        git(&repo, &["add", "README.md"]);
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        let files = collect(&repo, Some("main"), &HashSet::new(), Limits::DEFAULT)
+            .unwrap()
+            .files;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].status, FileStatus::Staged);
+        assert_eq!(
+            git::changed_files(&repo, Some("main")).unwrap()[&p("README.md")],
+            FileStatus::Staged
+        );
+    }
+
+    #[test]
+    fn a_base_that_is_gone_is_said() {
+        let (_dir, repo) = repo();
+        fs::write(repo.join("README.md"), "changed\n").unwrap();
+        let changes = collect(
+            &repo,
+            Some("origin/master"),
+            &HashSet::new(),
+            Limits::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(changes.compared.point, git::resolve(&repo, "HEAD").unwrap());
+        let problem = changes.compared.problem.unwrap();
+        assert!(problem.contains("There's no origin/master"), "{problem}");
+        assert_eq!(changes.files.len(), 1);
+    }
+
+    #[test]
+    fn a_staged_removal_and_untracked_replacement_share_one_entry() {
+        let (_dir, repo) = repo();
+        git(&repo, &["rm", "-q", "--cached", "README.md"]);
+        let changes = collect(&repo, None, &HashSet::new(), Limits::DEFAULT).unwrap();
+        assert_eq!(changes.files.len(), 1);
+        let file = &changes.files[0];
+        assert_eq!(file.status, FileStatus::StagedRemoval);
+        assert!(file.additions > 0 && file.deletions > 0);
+        assert_eq!(changes.statuses(), git::changed_files(&repo, None).unwrap());
+    }
+
+    #[test]
+    fn expanded_files_share_their_byte_budget() {
+        let limits = Limits {
+            total_bytes: 100,
+            ..Limits::NONE
+        };
+        let line = "x".repeat(50);
+        let diff = format!(
+            "diff --git a/a b/a\n@@ -0,0 +1,1 @@\n+{line}\n\
+             diff --git a/b b/b\n@@ -0,0 +1,1 @@\n+{line}\n"
+        );
+        let expanded = HashSet::from([p("a"), p("b")]);
+        let mut parser = Parser::new(&expanded, limits);
+        for line in diff.lines() {
+            parser.line(line.as_bytes(), false);
+        }
+        assert!(parser.kept_shown_bytes <= limits.total_bytes);
+        assert_eq!(parser.files[0].kept, 1);
+        assert_eq!(parser.files[1].kept, 0);
+        assert_eq!(parser.files[1].hidden_lines, 1);
+    }
+
+    #[test]
+    fn a_repository_without_commits_shows_everything_on_disk() {
+        for format in ["sha1", "sha256"] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().canonicalize().unwrap();
+            git(&repo, &["init", "-q", &format!("--object-format={format}")]);
+            fs::write(repo.join("staged.txt"), "one\n").unwrap();
+            git(&repo, &["add", "."]);
+            // Edited again after staging: the review shows the file on disk.
+            fs::write(repo.join("staged.txt"), "one\ntwo\n").unwrap();
+            fs::write(repo.join("new.txt"), "x\n").unwrap();
+            let files = collect(&repo, Some("main"), &HashSet::new(), Limits::DEFAULT)
+                .unwrap()
+                .files;
+            let summary: Vec<_> = files
+                .iter()
+                .map(|f| (f.label(), f.status, f.additions))
+                .collect();
+            assert_eq!(
+                summary,
+                [
+                    ("new.txt".to_string(), FileStatus::Untracked, 1),
+                    ("staged.txt".to_string(), FileStatus::Added, 2),
+                ],
+                "{format}"
+            );
+            assert_eq!(git::changed_files(&repo, Some("main")).unwrap().len(), 2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_that_are_not_utf8_stay_apart() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let (_dir, repo) = repo();
+        let names = [
+            OsStr::from_bytes(b"caf\xe9.txt"),
+            OsStr::from_bytes(b"caf\xea.txt"),
+        ];
+        for name in names {
+            // Some filesystems (APFS) refuse names that aren't UTF-8.
+            if fs::write(repo.join(name), "x\n").is_err() {
+                return;
+            }
+        }
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "latin1"]);
+        for name in names {
+            fs::write(repo.join(name), "y\n").unwrap();
+        }
+        let files = collect(&repo, Some("HEAD~1"), &HashSet::new(), Limits::DEFAULT)
+            .unwrap()
+            .files;
+        let paths: HashSet<_> = files.iter().map(|f| f.path.as_os_str()).collect();
+        assert!(
+            paths.contains(names[0]) && paths.contains(names[1]),
+            "{files:?}"
         );
     }
 }

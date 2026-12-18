@@ -20,7 +20,8 @@ scripts/bundle-macos.sh
 ```
 
 This makes `target/release/Heatblast.app` from the release build, with
-`assets/macos/Info.plist` and the placeholder icon `assets/macos/AppIcon.icns`.
+`assets/macos/Info.plist`, the placeholder icon `assets/macos/AppIcon.icns`
+and the entitlements in `assets/macos/Heatblast.entitlements`.
 `HEATBLAST_BUNDLE_ID` sets the bundle identifier. Use a reverse domain you
 own, such as `com.example.heatblast`; it can't easily change after release,
 because macOS keys permissions and preferences to it.
@@ -50,6 +51,7 @@ Then, for each release:
 
 ```sh
 codesign --force --timestamp --options runtime \
+  --entitlements assets/macos/Heatblast.entitlements \
   --sign "Developer ID Application: Your Name (TEAMID1234)" \
   target/release/Heatblast.app
 codesign --verify --strict --verbose=2 target/release/Heatblast.app
@@ -60,9 +62,17 @@ codesign --verify --strict --verbose=2 target/release/Heatblast.app
 - `--timestamp` adds Apple's secure timestamp, which notarization requires
   too.
 
-Heatblast needs no entitlements: it runs shells and Git as ordinary child
-processes, and draws with Metal. If a future version loads unsigned plug-ins
-or uses JIT code, it would need hardened-runtime entitlements for that.
+- `--entitlements` keeps the entitlements: `--force` replaces the whole
+  signature, and without them the hardened runtime refuses the microphone,
+  the camera and Apple Events.
+
+macOS asks the user about those on behalf of the app that started a
+program, so a program run in Heatblast's terminals, such as a voice tool or
+an `osascript` call, is asked about as Heatblast. The hardened runtime
+refuses them unless the app has the entitlement, and macOS kills an app that
+asks without a reason in `Info.plist` (`NSMicrophoneUsageDescription` and
+the others). Everything else Heatblast does, running shells and Git as
+ordinary child processes and drawing with Metal, needs none.
 
 ## Notarize
 

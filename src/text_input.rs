@@ -24,6 +24,9 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use gpui_component::input as edit;
+
+use crate::text::{byte_to_utf16, utf16_to_byte};
 use crate::theme;
 
 actions!(
@@ -327,23 +330,6 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
-/// The byte offset of a UTF-16 offset, moved back to a character start if
-/// it lands inside one.
-fn utf16_to_byte(text: &str, utf16: usize) -> usize {
-    let mut count = 0;
-    for (byte, c) in text.char_indices() {
-        if count + c.len_utf16() > utf16 {
-            return byte;
-        }
-        count += c.len_utf16();
-    }
-    text.len()
-}
-
-fn byte_to_utf16(text: &str, byte: usize) -> usize {
-    text[..byte.min(text.len())].encode_utf16().count()
-}
-
 pub enum TextInputEvent {
     Changed,
     Submit,
@@ -393,6 +379,17 @@ impl TextInput {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub fn selected_text(&self) -> &str {
+        self.editor.selected_text()
+    }
+
+    /// Selects `range` of the text, in bytes.
+    pub fn select(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.editor.select(range);
+        cx.notify();
+    }
+
     /// Applies a change to the editor, then tells the input method and
     /// whoever listens what changed.
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut Editor)) {
@@ -407,15 +404,26 @@ impl TextInput {
         cx.notify();
     }
 
+    /// The offset nearest `x` in the line last drawn, if that line still
+    /// shows the text as it is. Right after an input method changes the
+    /// text it doesn't, and its offsets could land inside a character.
+    fn shaped_index(&self, x: Pixels) -> Option<usize> {
+        let (bounds, line) = (self.last_bounds?, self.last_line.as_ref()?);
+        if line.text.as_ref() != self.editor.text {
+            return None;
+        }
+        Some(
+            line.closest_index_for_x(x - bounds.left() + self.scroll)
+                .min(self.editor.text.len()),
+        )
+    }
+
     fn index_at(&self, position: Point<Pixels>) -> usize {
-        let (Some(bounds), Some(line)) = (self.last_bounds, self.last_line.as_ref()) else {
-            return self.editor.text.len();
-        };
         if self.editor.text.is_empty() {
             return 0;
         }
-        line.closest_index_for_x(position.x - bounds.left() + self.scroll)
-            .min(self.editor.text.len())
+        self.shaped_index(position.x)
+            .unwrap_or_else(|| self.editor.cursor())
     }
 
     fn on_mouse_down(
@@ -554,6 +562,15 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
+            // What the Edit menu sends.
+            .on_action(cx.listener(|this, _: &edit::Copy, window, cx| this.copy(&Copy, window, cx)))
+            .on_action(cx.listener(|this, _: &edit::Cut, window, cx| this.cut(&Cut, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &edit::Paste, window, cx| this.paste(&Paste, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &edit::SelectAll, window, cx| {
+                this.edit(window, cx, Editor::select_all)
+            }))
             .on_action(cx.listener(|_, _: &Submit, _, cx| cx.emit(TextInputEvent::Submit)))
             .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &FocusPrev, window, cx| window.focus_prev(cx))
@@ -866,12 +883,7 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let bounds = self.last_bounds?;
-        let line = self.last_line.as_ref()?;
-        if line.text.as_ref() != self.editor.text {
-            return None;
-        }
-        let index = line.closest_index_for_x(point.x - bounds.left() + self.scroll);
+        let index = self.shaped_index(point.x)?;
         Some(byte_to_utf16(&self.editor.text, index))
     }
 }

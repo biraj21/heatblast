@@ -2,17 +2,17 @@
 //! in Heatblast, from any worktree, or in Finder or Explorer.
 //!
 //! Nothing that exists is ever overwritten. A name that's taken gets
-//! ` copy`, then ` copy 2` and so on, as Finder does, and the new file or
-//! folder is created with "fail if it exists", so even a file that appears
-//! meanwhile is safe. Symbolic links are copied as links, never followed, so
-//! a link loop can't copy forever.
+//! ` copy`, then ` copy 2` and so on, as Finder does. The copying itself is
+//! [`crate::copy`]'s: a copy appears whole or not at all, even when a file
+//! with its name appears meanwhile, and links are copied as links.
 
 use std::ffi::OsString;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
+
+use crate::copy::{self, Failure, TopLink};
 
 /// Copies each of `sources` into `dir`, in order, stopping at the first
 /// failure. Returns what was created, even when something failed.
@@ -31,6 +31,7 @@ fn paste_one(source: &Path, dir: &Path) -> Result<PathBuf> {
     let name = source
         .file_name()
         .with_context(|| format!("{} has no name to copy", crate::paths::display(source)))?;
+    anyhow::ensure!(!crate::paths::reserved(name), "that name is reserved");
     let display = name.to_string_lossy().into_owned();
     // A folder can't go inside itself: it would copy forever.
     let meta = fs::symlink_metadata(source).with_context(|| format!("couldn't read {display}"))?;
@@ -45,7 +46,7 @@ fn paste_one(source: &Path, dir: &Path) -> Result<PathBuf> {
     // inside what was just claimed.
     for _ in 0..100 {
         let target = free_name(dir, name);
-        match copy_entry(source, &target) {
+        match copy::copy_new(source, &target, TopLink::Keep) {
             Ok(()) => return Ok(target),
             Err(Failure::Taken) => continue,
             Err(Failure::Io(error)) => {
@@ -54,26 +55,6 @@ fn paste_one(source: &Path, dir: &Path) -> Result<PathBuf> {
         }
     }
     bail!("couldn't paste {display}: no free name for it")
-}
-
-enum Failure {
-    /// The target's name was taken before it could be claimed.
-    Taken,
-    Io(io::Error),
-}
-
-impl From<io::Error> for Failure {
-    fn from(error: io::Error) -> Self {
-        Failure::Io(error)
-    }
-}
-
-/// Makes `target` by `make`, which fails if it exists: the claim.
-fn claim(make: io::Result<()>) -> Result<(), Failure> {
-    make.map_err(|error| match error.kind() {
-        io::ErrorKind::AlreadyExists => Failure::Taken,
-        _ => Failure::Io(error),
-    })
 }
 
 /// `name` in `dir`, or the first of `name copy`, `name copy 2`, … that
@@ -106,49 +87,6 @@ pub fn free_name(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
         })
         .find(|candidate| !taken(candidate))
         .expect("some name is free")
-}
-
-/// Copies `source` to `target`, which must not exist: a folder with all
-/// that's in it. `Taken` if `target` exists.
-fn copy_entry(source: &Path, target: &Path) -> Result<(), Failure> {
-    let meta = fs::symlink_metadata(source)?;
-    let kind = meta.file_type();
-    if kind.is_symlink() {
-        let link = fs::read_link(source)?;
-        #[cfg(unix)]
-        claim(std::os::unix::fs::symlink(&link, target))?;
-        #[cfg(windows)]
-        claim(if fs::metadata(source).is_ok_and(|m| m.is_dir()) {
-            std::os::windows::fs::symlink_dir(&link, target)
-        } else {
-            std::os::windows::fs::symlink_file(&link, target)
-        })?;
-    } else if kind.is_dir() {
-        claim(fs::create_dir(target))?;
-        for entry in fs::read_dir(source)? {
-            let entry = entry?;
-            // Inside a folder just made, a clash is an error, not a retry.
-            copy_entry(&entry.path(), &target.join(entry.file_name())).map_err(|f| match f {
-                Failure::Taken => Failure::Io(io::ErrorKind::AlreadyExists.into()),
-                other => other,
-            })?;
-        }
-        // Last, so a read-only folder can still be filled.
-        fs::set_permissions(target, meta.permissions())?;
-    } else {
-        // Claims the name first, so nothing that exists is overwritten.
-        claim(
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(target)
-                .map(drop),
-        )?;
-        // Copies the contents and permissions; on macOS, as a clone where
-        // the disk allows.
-        fs::copy(source, target)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -224,6 +162,29 @@ mod tests {
         assert_eq!(
             fs::read_link(into.join("loop/up")).unwrap(),
             Path::new("..")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn files_are_cloned_not_copied_byte_by_byte() {
+        // A clone shares the original's blocks, so making one of a big file
+        // takes no time and, until either changes, no space.
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.bin");
+        let file = fs::File::create(&big).unwrap();
+        file.set_len(256 * 1024 * 1024).unwrap();
+        drop(file);
+        let into = dir.path().join("into");
+        fs::create_dir(&into).unwrap();
+        let started = std::time::Instant::now();
+        let (_, error) = paste_into(std::slice::from_ref(&big), &into);
+        assert!(error.is_none(), "{error:?}");
+        // Copying a quarter of a gigabyte byte by byte takes far longer.
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert_eq!(
+            fs::metadata(into.join("big.bin")).unwrap().len(),
+            256 * 1024 * 1024
         );
     }
 

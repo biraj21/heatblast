@@ -14,6 +14,13 @@
 //!   `CLAUDE_CODE_CHILD_SESSION`. A `claude` started with those behaves as
 //!   part of that session.
 //!
+//!   Only when Heatblast itself was started from such a session: a
+//!   `CLAUDE_CODE_*` setting the user made themselves (with `launchctl
+//!   setenv`, say) is kept.
+//! - **Another repository.** Started from a Git hook or alias, Heatblast
+//!   inherits `GIT_DIR` and the like, which would point every shell's Git at
+//!   that repository instead of the worktree it's in.
+//!
 //! These are dropped. The terminals run a login shell, which sets the user's
 //! own variables again from their profile, so nothing the user chose is lost.
 
@@ -50,6 +57,9 @@ const TERMINAL_NAMES: &[&str] = &[
 /// Variables a parent Claude Code session gives the shells it starts.
 const AGENT_PREFIXES: &[&str] = &["CLAUDE_CODE_"];
 const AGENT_NAMES: &[&str] = &["CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT"];
+/// Set in every shell Claude Code starts, so its presence says Heatblast was
+/// started from one.
+const AGENT_MARK: &str = "CLAUDECODE";
 
 /// `alacritty_terminal` sets these in every child for Alacritty's own use.
 /// Heatblast isn't Alacritty, so they're removed too.
@@ -62,16 +72,23 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut remove: Vec<String> = names
+    let names: Vec<String> = names
         .into_iter()
         .map(|name| name.as_ref().to_string())
+        .collect();
+    let in_agent = names.iter().any(|name| name == AGENT_MARK);
+    let mut remove: Vec<String> = names
+        .into_iter()
         .filter(|name| {
             let name = name.as_str();
-            TERMINAL_NAMES.contains(&name)
-                || AGENT_NAMES.contains(&name)
+            let agent = in_agent
+                && (AGENT_NAMES.contains(&name)
+                    || AGENT_PREFIXES.iter().any(|prefix| name.starts_with(prefix)));
+            agent
+                || TERMINAL_NAMES.contains(&name)
+                || crate::git::repository_variables().contains(&name)
                 || TERMINAL_PREFIXES
                     .iter()
-                    .chain(AGENT_PREFIXES)
                     .any(|prefix| name.starts_with(prefix))
         })
         .collect();
@@ -105,6 +122,8 @@ mod tests {
             "ANTHROPIC_API_KEY",
             "SSH_AUTH_SOCK",
             "TERMINFO",
+            "GIT_DIR",
+            "GIT_AUTHOR_NAME",
         ];
         assert_eq!(
             inherited_to_remove(inherited),
@@ -114,10 +133,20 @@ mod tests {
                 "CLAUDE_CODE_SESSION_ID",
                 "COLORFGBG",
                 "GHOSTTY_RESOURCES_DIR",
+                "GIT_DIR",
                 "TERMINFO",
                 "TMUX",
                 "TMUX_PANE",
             ]
+        );
+    }
+
+    #[test]
+    fn keeps_the_users_own_agent_settings() {
+        // Not started from Claude Code: a setting the user made stays.
+        assert_eq!(
+            inherited_to_remove(["PATH", "CLAUDE_CODE_USE_BEDROCK"]),
+            Vec::<String>::new()
         );
     }
 }

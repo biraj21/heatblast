@@ -1,5 +1,12 @@
 //! File and folder icons from Material Icon Theme, matched the way VS Code
-//! matches an icon theme's rules.
+//! matches an icon theme's rules, in its order:
+//!
+//! 1. the name, with the folders it's in for a rule that names them, such
+//!    as `.github/workflows`; the rule naming the most folders wins;
+//! 2. each extension, from the longest: `app.test.ts` tries `test.ts`
+//!    before `ts`;
+//! 3. the file's language, as VS Code's own language definitions tell it
+//!    from the name, then the extension: `.zshrc` is a shell script.
 //!
 //! The icons and rules come from the published extension through
 //! `scripts/update-material-icons.py`, and are embedded in the binary.
@@ -7,6 +14,7 @@
 mod embedded;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use gpui::{Image, ImageFormat, ImageSource, Img, Pixels, Styled, img, px};
@@ -26,50 +34,95 @@ struct Rules {
     file_extensions: HashMap<String, String>,
     folder_names: HashMap<String, String>,
     folder_names_expanded: HashMap<String, String>,
+    language_file_names: HashMap<String, String>,
+    language_extensions: HashMap<String, String>,
+    /// The most folders any rule names, plus the name itself.
+    #[serde(skip)]
+    deepest: usize,
 }
 
 static RULES: LazyLock<Rules> = LazyLock::new(|| {
-    serde_json::from_str(embedded::MAPPING).expect("the embedded icon rules are valid JSON")
+    let mut rules: Rules =
+        serde_json::from_str(embedded::MAPPING).expect("the embedded icon rules are valid JSON");
+    rules.deepest = [
+        &rules.file_names,
+        &rules.folder_names,
+        &rules.folder_names_expanded,
+    ]
+    .iter()
+    .flat_map(|section| section.keys())
+    .map(|key| key.matches('/').count() + 1)
+    .max()
+    .unwrap_or(1);
+    rules
 });
+
+/// Looks `path` up in `section` by its name, and by the folders it's in for
+/// rules that name them, the most folders first.
+fn by_name<'a>(
+    section: &'a HashMap<String, String>,
+    path: &Path,
+    deepest: usize,
+) -> Option<&'a String> {
+    let parts: Vec<String> = path
+        .components()
+        .rev()
+        .take(deepest)
+        .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    (1..=parts.len()).rev().find_map(|len| {
+        let mut key = parts[..len].to_vec();
+        key.reverse();
+        section.get(&key.join("/"))
+    })
+}
+
+/// Each extension of `name`, from the longest.
+fn extensions(name: &str) -> impl Iterator<Item = &str> {
+    name.match_indices('.')
+        .map(|(ix, _)| &name[ix + 1..])
+        .filter(|ext| !ext.is_empty())
+}
 
 /// Decoded images are kept, so each icon is hashed once and GPUI's image
 /// cache sees the same image every frame.
 static IMAGES: LazyLock<Mutex<HashMap<&'static str, Arc<Image>>>> = LazyLock::new(Default::default);
 
-/// The icon for a file, from its name: an exact file name first, then each
-/// extension from the longest, so `app.test.ts` tries `test.ts` before `ts`.
-pub fn file_icon_name(name: &str) -> &'static str {
-    let rules = &*RULES;
-    let name = name.to_lowercase();
-    let found = rules.file_names.get(&name).or_else(|| {
-        name.match_indices('.')
-            .map(|(ix, _)| &name[ix + 1..])
-            .filter(|ext| !ext.is_empty())
-            .find_map(|ext| rules.file_extensions.get(ext))
-    });
+/// The icon for a file, from its path: relative to the worktree, or just
+/// its name.
+pub fn file_icon_name(path: impl AsRef<Path>) -> &'static str {
+    let (rules, path) = (&*RULES, path.as_ref());
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let found = by_name(&rules.file_names, path, rules.deepest)
+        .or_else(|| extensions(&name).find_map(|ext| rules.file_extensions.get(ext)))
+        .or_else(|| rules.language_file_names.get(&name))
+        .or_else(|| extensions(&name).find_map(|ext| rules.language_extensions.get(ext)));
     embedded_name(found.unwrap_or(&rules.file))
 }
 
-/// The icon for a folder, closed or open, from its name.
-pub fn folder_icon_name(name: &str, open: bool) -> &'static str {
+/// The icon for a folder, closed or open, from its path: relative to the
+/// worktree, or just its name.
+pub fn folder_icon_name(path: impl AsRef<Path>, open: bool) -> &'static str {
     let rules = &*RULES;
-    let name = name.to_lowercase();
     let (named, default) = if open {
         (&rules.folder_names_expanded, &rules.folder_expanded)
     } else {
         (&rules.folder_names, &rules.folder)
     };
-    embedded_name(named.get(&name).unwrap_or(default))
+    embedded_name(by_name(named, path.as_ref(), rules.deepest).unwrap_or(default))
 }
 
 /// An image element for a file's icon.
-pub fn file_icon(name: &str) -> Img {
-    icon(file_icon_name(name))
+pub fn file_icon(path: impl AsRef<Path>) -> Img {
+    icon(file_icon_name(path))
 }
 
 /// An image element for a folder's icon.
-pub fn folder_icon(name: &str, open: bool) -> Img {
-    icon(folder_icon_name(name, open))
+pub fn folder_icon(path: impl AsRef<Path>, open: bool) -> Img {
+    icon(folder_icon_name(path, open))
 }
 
 fn icon(name: &'static str) -> Img {
@@ -132,10 +185,44 @@ mod tests {
             ("photo.PNG", "image"),
             ("no-extension", "file"),
             ("trailing.", "file"),
+            // By language, as VS Code's own definitions say.
+            (".zshrc", "console"),
+            (".bashrc", "console"),
+            ("PKGBUILD", "console"),
         ];
         for (name, icon) in cases {
             assert_eq!(file_icon_name(name), icon, "{name}");
         }
+    }
+
+    #[test]
+    fn rules_can_name_the_folders_a_file_is_in() {
+        let rules = &*RULES;
+        let (key, icon) = rules
+            .file_names
+            .iter()
+            .find(|(key, icon)| {
+                let name = key.rsplit('/').next().unwrap();
+                key.contains('/') && file_icon_name(name) != embedded_name(icon)
+            })
+            .expect("the theme has rules naming folders");
+        assert_eq!(
+            file_icon_name(format!("deep/{key}")),
+            embedded_name(icon),
+            "{key}"
+        );
+        assert_eq!(
+            folder_icon_name(".github/workflows", false),
+            "folder-gh-workflows"
+        );
+        assert_eq!(
+            folder_icon_name("src/.GitHub/Workflows", true),
+            "folder-gh-workflows-open"
+        );
+        assert_eq!(
+            folder_icon_name("workflows", false),
+            folder_icon_name("other/workflows", false)
+        );
     }
 
     #[test]
@@ -149,7 +236,7 @@ mod tests {
                     && rules.file_extensions.get(ext.rsplit('.').next().unwrap()) != Some(icon)
             })
             .expect("the theme has compound extensions");
-        assert_eq!(file_icon_name(&format!("name.{compound}")), icon);
+        assert_eq!(file_icon_name(format!("name.{compound}")), icon);
     }
 
     #[test]
@@ -172,6 +259,8 @@ mod tests {
             .chain(rules.file_extensions.values())
             .chain(rules.folder_names.values())
             .chain(rules.folder_names_expanded.values())
+            .chain(rules.language_file_names.values())
+            .chain(rules.language_extensions.values())
             .chain([&rules.file, &rules.folder, &rules.folder_expanded]);
         for icon in named {
             assert!(svg_bytes(icon).is_some(), "{icon} isn't embedded");

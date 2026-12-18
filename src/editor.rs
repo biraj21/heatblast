@@ -9,40 +9,38 @@
 //! - following an agent's changes while the file is open: an untouched file
 //!   reloads in place; one with edits says so, and nothing is lost.
 
+use std::borrow::Cow;
 use std::fs;
-use std::io::Write as _;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
+use futures::FutureExt as _;
+use futures::future::Shared;
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyBinding, PromptLevel, SharedString, Subscription, Window, actions, div, prelude::*, px,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, KeyBinding, PromptLevel, SharedString, Subscription, Task, WeakEntity, Window,
+    actions, div, prelude::*, px,
 };
 use gpui_component::highlighter::{GrammarConfig, LanguageRegistry};
-use gpui_component::input::{Editor, EditorState, InputEvent};
-use gpui_component::{Rope, Theme, ThemeConfig};
+use gpui_component::input::{Editor, EditorState, InputEditsEvent, InputEvent, Point};
+use gpui_component::{Rope, RopeExt as _, Theme, ThemeConfig};
 
-use crate::highlight::Language;
-use crate::theme;
+use crate::highlight::{self, Language};
+use crate::{safe_write, text, theme};
 
 actions!(editor, [Save]);
 
 const CONTEXT: &str = "FileEditor";
 
-/// Captures the grammars use that the editor's highlighter calls something
-/// else. It colours only the names it knows, so without these Markdown's
-/// headings, emphasis and links, and escapes in strings, would show plain.
-const CAPTURE_RENAMES: &[(&str, &str)] = &[
-    ("escape", "string.escape"),
-    ("text.title", "title"),
-    ("text.emphasis", "emphasis"),
-    ("text.strong", "emphasis.strong"),
-    ("text.uri", "link_uri"),
-    ("text.reference", "link_text"),
-];
-
-/// A highlight query with its captures renamed by `CAPTURE_RENAMES`.
+/// A highlight query with its captures renamed to what the editor calls
+/// them (see [`highlight::Capture`]). It colours only the names it knows, so
+/// without this Markdown's headings, emphasis and links, and escapes in
+/// strings, would show plain.
 fn rename_captures(query: &str) -> String {
     let is_name = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
     let mut out = String::with_capacity(query.len());
@@ -52,8 +50,11 @@ fn rename_captures(query: &str) -> String {
         rest = &rest[at + 1..];
         let end = rest.find(|c: char| !is_name(c)).unwrap_or(rest.len());
         let name = &rest[..end];
-        match CAPTURE_RENAMES.iter().find(|(from, _)| *from == name) {
-            Some((_, to)) => out.push_str(to),
+        match highlight::CAPTURES
+            .iter()
+            .find(|capture| capture.name == name)
+        {
+            Some(capture) => out.push_str(capture.editor),
             None => out.push_str(name),
         }
         rest = &rest[end..];
@@ -116,35 +117,24 @@ fn theme_json() -> String {
             byte(rgba.a)
         )
     };
-    let color = |c| serde_json::json!({ "color": hex(c) });
-    let syntax = serde_json::json!({
-        "attribute": color(theme::red()),
-        "boolean": color(theme::syntax_number()),
-        "comment": { "color": hex(theme::syntax_comment()), "font_style": "italic" },
-        "comment.doc": { "color": hex(theme::syntax_comment()), "font_style": "italic" },
-        "constant": color(theme::syntax_number()),
-        "constructor": color(theme::yellow()),
-        "emphasis": { "font_style": "italic" },
-        "emphasis.strong": { "font_weight": 700 },
-        "function": color(theme::accent()),
-        "keyword": color(theme::syntax_keyword()),
-        "label": color(theme::red()),
-        "link_text": color(theme::accent()),
-        "link_uri": color(theme::syntax_cyan()),
-        "number": color(theme::syntax_number()),
-        "operator": color(theme::syntax_cyan()),
-        "property": color(theme::red()),
-        "string": color(theme::green()),
-        "string.escape": color(theme::syntax_cyan()),
-        "string.regex": color(theme::syntax_cyan()),
-        "string.special": color(theme::syntax_cyan()),
-        "string.special.symbol": color(theme::syntax_cyan()),
-        "tag": color(theme::red()),
-        "text.literal": color(theme::green()),
-        "title": { "color": hex(theme::accent()), "font_weight": 700 },
-        "type": color(theme::yellow()),
-        "variable.special": color(theme::red()),
-    });
+    // The same colours as the review's, from the one table both use.
+    let syntax: serde_json::Map<String, serde_json::Value> = highlight::CAPTURES
+        .iter()
+        .map(|capture| {
+            let style = capture.look.style();
+            let mut entry = serde_json::Map::new();
+            if let Some(color) = style.color {
+                entry.insert("color".into(), hex(color).into());
+            }
+            if style.font_style == Some(gpui::FontStyle::Italic) {
+                entry.insert("font_style".into(), "italic".into());
+            }
+            if let Some(weight) = style.font_weight {
+                entry.insert("font_weight".into(), (weight.0 as u32).into());
+            }
+            (capture.editor.to_string(), entry.into())
+        })
+        .collect();
     serde_json::json!({
         "name": "Heatblast",
         "mode": "dark",
@@ -193,6 +183,9 @@ pub enum Disk {
     /// Changed on disk while there are edits here.
     Changed,
     Deleted,
+    /// It can't be read back: it's grown too big, isn't text anymore, or
+    /// can't be opened. Saving asks before replacing it.
+    Unreadable,
 }
 
 enum View {
@@ -210,15 +203,35 @@ pub struct FileEditor {
     /// The text as last read or saved, to tell whether it's been edited.
     saved: Option<Rope>,
     format: Format,
+    /// The file on disk as last read or saved, or as accepted with "Keep
+    /// mine", by a hash of its bytes. Saving over anything else asks first.
+    known: Option<u64>,
+    /// A newer file on disk that conflicts with the edits here.
+    conflict: Option<u64>,
+    /// The file's permissions when last read, for making it again if it's
+    /// deleted.
+    permissions: Option<fs::Permissions>,
     dirty: bool,
     disk: Disk,
+    /// Why the file can't be read back, while `disk` is `Unreadable`.
+    unreadable: Option<SharedString>,
     /// A save that failed, shown until the next one.
     error: Option<SharedString>,
     /// A check of the disk is under way; another was asked for meanwhile.
     checking: bool,
     check_again: bool,
+    /// "Use the file on disk" was asked for: the next good read replaces
+    /// the edits. Until then they're kept, and still count as edits.
+    take_disk: bool,
+    /// Saves started, so a read that began before one is known to be stale.
+    saves: u64,
+    /// Saves under way. The disk isn't read meanwhile.
+    saving_now: usize,
+    /// The last save started; the next one waits for it.
+    saving: Option<Shared<Task<bool>>>,
+    moving: bool,
     focus_handle: FocusHandle,
-    _changes: Option<Subscription>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<EditorEvent> for FileEditor {}
@@ -232,6 +245,18 @@ impl Focusable for FileEditor {
     }
 }
 
+/// What a save needs from the editor, taken when it starts.
+struct SaveJob {
+    path: PathBuf,
+    name: String,
+    text: Rope,
+    saved: Option<Rope>,
+    format: Format,
+    known: Option<u64>,
+    permissions: Option<fs::Permissions>,
+    window: AnyWindowHandle,
+}
+
 impl FileEditor {
     pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut editor = Self {
@@ -241,13 +266,22 @@ impl FileEditor {
             view: View::Loading,
             saved: None,
             format: Format::default(),
+            known: None,
+            conflict: None,
+            permissions: None,
             dirty: false,
             disk: Disk::Same,
+            unreadable: None,
             error: None,
             checking: false,
             check_again: false,
+            take_disk: false,
+            saves: 0,
+            saving_now: 0,
+            saving: None,
+            moving: false,
             focus_handle: cx.focus_handle(),
-            _changes: None,
+            _subscriptions: Vec::new(),
         };
         editor.check_disk(cx);
         editor
@@ -298,17 +332,18 @@ impl FileEditor {
 
     /// The file may have changed on disk: reads it again, in the background.
     pub fn check_disk(&mut self, cx: &mut Context<Self>) {
-        if self.checking {
+        if self.checking || self.saving_now > 0 || self.moving {
             self.check_again = true;
             return;
         }
         self.checking = true;
         let path = self.path.clone();
         let window = self.window;
+        let saves = self.saves;
         cx.spawn(async move |this, cx| {
             let read = cx.background_spawn(async move { read(&path) }).await;
             let _ = window.update(cx, |_, window, cx| {
-                this.update(cx, |this, cx| this.disk_read(read, window, cx))
+                this.update(cx, |this, cx| this.disk_read(read, saves, window, cx))
             });
         })
         .detach();
@@ -316,43 +351,56 @@ impl FileEditor {
 
     fn disk_read(
         &mut self,
-        read: Result<Option<Contents>, SharedString>,
+        read: Result<Option<OnDisk>, SharedString>,
+        saves: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.checking = false;
+        if saves != self.saves {
+            // A save started while this was read, so it may be the file from
+            // before the save.
+            self.check_disk(cx);
+            return;
+        }
         match (&self.view, read) {
             // A file that vanished while opening.
             (View::Loading, Ok(None)) => {
                 self.view = View::Unsupported("It doesn't exist anymore.".into());
             }
-            (View::Loading | View::Unsupported(_), Ok(Some(contents))) => {
-                self.show(contents, window, cx)
-            }
+            (View::Loading | View::Unsupported(_), Ok(Some(file))) => self.show(file, window, cx),
             (View::Loading | View::Unsupported(_), Err(reason)) => {
                 self.view = View::Unsupported(reason)
             }
             (View::Unsupported(_), Ok(None)) => {}
-            (View::Ready(_), Ok(None)) => self.disk = Disk::Deleted,
-            (View::Ready(state), Ok(Some(contents))) => {
-                let same = contents.format == self.format
-                    && self.saved.as_ref().is_some_and(|s| *s == contents.text);
-                if same {
+            (View::Ready(_), Ok(None)) => {
+                self.disk = Disk::Deleted;
+                self.take_disk = false;
+            }
+            (View::Ready(state), Ok(Some(file))) => {
+                let state = state.clone();
+                let take = std::mem::take(&mut self.take_disk);
+                if self.known == Some(file.hash) && !take {
                     self.disk = Disk::Same;
-                } else if !self.dirty {
-                    let state = state.clone();
-                    self.reload(&state, contents, window, cx);
+                    self.unreadable = None;
+                } else if take || !self.dirty {
+                    self.reload(&state, file, window, cx);
+                } else if *state.read(cx).text() == file.contents.text {
+                    // Changed on disk to what's here already.
+                    self.saved = Some(state.read(cx).text().clone());
+                    self.dirty = false;
+                    self.accept(&file);
                 } else {
                     self.disk = Disk::Changed;
+                    self.conflict = Some(file.hash);
                 }
             }
-            // Unreadable for now, such as halfway through being replaced:
-            // the next change will tell.
+            // It may come back, such as once a write that replaces it is
+            // done. Until then, saving asks first.
             (View::Ready(_), Err(reason)) => {
-                log::debug!(
-                    "couldn't reread {}: {reason}",
-                    crate::paths::display(&self.path)
-                )
+                self.disk = Disk::Unreadable;
+                self.unreadable = Some(reason);
+                self.take_disk = false;
             }
         }
         cx.emit(EditorEvent::Changed);
@@ -362,116 +410,288 @@ impl FileEditor {
         }
     }
 
-    fn show(&mut self, contents: Contents, window: &mut Window, cx: &mut Context<Self>) {
-        let language = Language::for_path(&self.path.to_string_lossy())
-            .map(Language::name)
-            .unwrap_or("text");
+    /// Takes `file` as what's on disk now.
+    fn accept(&mut self, file: &OnDisk) {
+        self.known = Some(file.hash);
+        self.format = file.contents.format.clone();
+        self.permissions = Some(file.permissions.clone());
+        self.conflict = None;
+        self.unreadable = None;
+        self.disk = Disk::Same;
+    }
+
+    fn show(&mut self, file: OnDisk, window: &mut Window, cx: &mut Context<Self>) {
+        let language = language_of(&self.path);
+        let text = file.contents.text.clone();
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(language)
-                .default_value(contents.text);
+                .default_value(text);
             // Code isn't wrapped, as in other editors.
             state.set_soft_wrap(false, window, cx);
             state
         });
-        self._changes = Some(cx.subscribe(&state, |this, state, event, cx| {
-            if let InputEvent::Change = event {
-                let dirty = this.saved.as_ref() != Some(state.read(cx).text());
-                if dirty != this.dirty {
-                    this.dirty = dirty;
-                    cx.emit(EditorEvent::Changed);
-                    cx.notify();
+        self._subscriptions = vec![
+            cx.subscribe(&state, |this, state, event, cx| {
+                if let InputEvent::Change = event {
+                    let dirty = this.saved.as_ref() != Some(state.read(cx).text());
+                    if dirty != this.dirty {
+                        this.dirty = dirty;
+                        cx.emit(EditorEvent::Changed);
+                        cx.notify();
+                    }
                 }
-            }
-        }));
+            }),
+            // The buffer holds `\n` line breaks only, whatever a paste or a
+            // drop brought in: the library's line ends after a `\r`, so one
+            // left in would split lines oddly, and saving would double it.
+            cx.subscribe_in(
+                &state,
+                window,
+                |_, state, event: &InputEditsEvent, window, cx| {
+                    let brought_crlf = event.edits().iter().any(|(edit, text)| {
+                        let start = text.floor_char_boundary(edit.start_byte.saturating_sub(1));
+                        let end = text.ceil_char_boundary((edit.new_end_byte + 1).min(text.len()));
+                        has_crlf(text.slice(start..end).bytes())
+                    });
+                    if brought_crlf {
+                        state.update(cx, |state, cx| plain_line_breaks(state, window, cx));
+                    }
+                },
+            ),
+        ];
         let focused = self.focus_handle.is_focused(window);
         self.saved = Some(state.read(cx).text().clone());
-        self.format = contents.format;
         self.dirty = false;
-        self.disk = Disk::Same;
+        self.accept(&file);
         if focused {
             state.read(cx).focus_handle(cx).focus(window, cx);
         }
         self.view = View::Ready(state);
     }
 
-    /// Takes the text on disk, keeping the cursor's line and column and the
+    /// Takes the text on disk, keeping each cursor's line and column and the
     /// scroll position, as an agent's edit shouldn't throw you elsewhere.
+    /// It's one edit, so Undo brings back what was there.
     fn reload(
         &mut self,
         state: &Entity<EditorState>,
-        contents: Contents,
+        file: OnDisk,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         state.update(cx, |state, cx| {
-            let old = state.text().to_string();
-            let (line, column) = line_and_column(&old, state.cursor());
+            let old = state.text();
+            let selections: Vec<_> = state
+                .selections()
+                .into_iter()
+                .map(|(range, reversed)| {
+                    (
+                        old.offset_to_point(range.start),
+                        old.offset_to_point(range.end),
+                        reversed,
+                    )
+                })
+                .collect();
             let scroll = state.scroll_offset();
-            let offset = offset_at(&contents.text, line, column);
-            state.set_value(contents.text, window, cx);
-            state.set_selected_range(offset..offset, cx);
+            state.replace_all(file.contents.text.clone(), window, cx);
+            let new = state.text();
+            let selections = selections
+                .into_iter()
+                .map(|(start, end, reversed)| {
+                    (offset_at(new, start)..offset_at(new, end), reversed)
+                })
+                .collect();
+            state.set_selections(selections, cx);
             state.set_scroll_offset(scroll, cx);
         });
         self.saved = Some(state.read(cx).text().clone());
-        self.format = contents.format;
         self.dirty = false;
-        self.disk = Disk::Same;
+        self.accept(&file);
     }
 
-    /// Writes the file, unless asked first because it changed on disk.
-    fn save_action(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
-        if self.disk != Disk::Changed {
-            self.save(cx);
-            return;
+    fn save_action(&mut self, _: &Save, _window: &mut Window, cx: &mut Context<Self>) {
+        self.save(cx).detach();
+    }
+
+    /// Saves the file, asking first if it changed on disk since it was read,
+    /// or can't be read back. Every save goes through here: Save, and the
+    /// close and quit prompts. The disk is checked when the save happens,
+    /// not only from the last file event, which may not have arrived yet.
+    /// Resolves to whether the file was written; if not, the editor says
+    /// why, or the user chose not to.
+    pub fn save(&mut self, cx: &mut Context<Self>) -> Task<bool> {
+        if self.moving {
+            self.error =
+                Some("The file is being moved. Save again once the move is finished.".into());
+            cx.notify();
+            return Task::ready(false);
         }
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("{} changed on disk", self.name()),
-            Some("Saving replaces what's on disk with your version."),
-            &["Save Anyway", "Cancel"],
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            if answer.await == Ok(0) {
-                let _ = this.update(cx, |this, cx| this.save(cx));
-            }
-        })
-        .detach();
+        if !matches!(self.view, View::Ready(_)) {
+            return Task::ready(true);
+        }
+        let before = self.saving.take();
+        let save = cx
+            .spawn(async move |this, cx| {
+                if let Some(before) = before {
+                    before.await;
+                }
+                Self::save_now(this, cx).await
+            })
+            .shared();
+        self.saving = Some(save.clone());
+        cx.spawn(async move |_, _| save.await)
     }
 
-    /// Writes the file now. Returns whether it worked; if not, the editor
-    /// says why.
-    pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
-        let View::Ready(state) = &self.view else {
-            return true;
+    async fn save_now(this: WeakEntity<Self>, cx: &mut AsyncApp) -> bool {
+        let Ok(Some(job)) = this.update(cx, |this, cx| this.start_save(cx)) else {
+            return false;
         };
-        let text = state.read(cx).text().clone();
-        match write(&self.path, &self.format.encode(&text.to_string())) {
-            Ok(()) => {
+        let result = Self::write_after_asking(&job, cx).await;
+        this.update(cx, |this, cx| this.finish_save(job.text, result, cx))
+            .unwrap_or(false)
+    }
+
+    fn start_save(&mut self, cx: &mut Context<Self>) -> Option<SaveJob> {
+        let View::Ready(state) = &self.view else {
+            return None;
+        };
+        self.saves += 1;
+        self.saving_now += 1;
+        Some(SaveJob {
+            path: self.path.clone(),
+            name: self.name(),
+            text: state.read(cx).text().clone(),
+            saved: self.saved.clone(),
+            format: self.format.clone(),
+            known: self.known,
+            permissions: self.permissions.clone(),
+            window: self.window,
+        })
+    }
+
+    /// Asks about the actual version written over, then checks it again
+    /// after staging. This covers edits made while the prompt was open.
+    async fn write_after_asking(job: &SaveJob, cx: &mut AsyncApp) -> Option<Result<(u64, Format)>> {
+        let path = job.path.clone();
+        let checked = cx
+            .background_spawn(async move {
+                let target = safe_write::resolve_link(&path)?;
+                let version = DiskVersion::read(&target);
+                anyhow::Ok((target, version))
+            })
+            .await;
+        let (target, version) = match checked {
+            Ok(checked) => checked,
+            Err(error) => return Some(Err(error)),
+        };
+        let problem = match &version {
+            DiskVersion::Missing => None,
+            DiskVersion::Contents(hash) if Some(*hash) == job.known => None,
+            DiskVersion::Contents(_) => Some((
+                format!("{} changed on disk", job.name),
+                "Saving replaces what's on disk with your version.".to_string(),
+            )),
+            DiskVersion::Unreadable { reason, .. } => Some((
+                format!("{} can't be read back", job.name),
+                format!("{reason} Saving replaces it with your version."),
+            )),
+        };
+        if let Some((title, detail)) = problem {
+            let answer = job
+                .window
+                .update(cx, |_, window, cx| {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        &title,
+                        Some(&detail),
+                        &["Save Anyway", "Cancel"],
+                        cx,
+                    )
+                })
+                .ok()?;
+            if answer.await != Ok(0) {
+                return None;
+            }
+        }
+        let (path, text, saved, format, permissions) = (
+            job.path.clone(),
+            job.text.clone(),
+            job.saved.clone(),
+            job.format.clone(),
+            job.permissions.clone(),
+        );
+        Some(cx.background_spawn(async move {
+            let text = text.to_string();
+            let saved = format.mixed.as_ref().and_then(|_| saved.map(|text| text.to_string()));
+            let (bytes, format) = format.encode_since(&text, saved.as_deref());
+            safe_write::write_checked(&target, &bytes, permissions.as_ref(), || {
+                anyhow::ensure!(
+                    safe_write::resolve_link(&path)? == target && DiskVersion::read(&target) == version,
+                    "The file changed again during the save. Save again to review the latest version."
+                );
+                Ok(())
+            })?;
+            Ok((hash(&bytes), format))
+        }).await)
+    }
+
+    fn finish_save(
+        &mut self,
+        text: Rope,
+        result: Option<Result<(u64, Format)>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.saving_now -= 1;
+        let saved = match result {
+            None => false,
+            Some(Ok((hash, format))) => {
+                // Typing during the save is still an edit.
+                self.dirty = match &self.view {
+                    View::Ready(state) => *state.read(cx).text() != text,
+                    _ => false,
+                };
                 self.saved = Some(text);
-                self.dirty = false;
+                self.known = Some(hash);
+                self.format = format;
+                self.conflict = None;
+                self.unreadable = None;
                 self.disk = Disk::Same;
                 self.error = None;
+                true
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 log::warn!(
                     "couldn't save {}: {error:#}",
                     crate::paths::display(&self.path)
                 );
                 self.error = Some(format!("Couldn't save: {error:#}").into());
+                self.check_again = true;
+                false
             }
-        }
+        };
         cx.emit(EditorEvent::Changed);
         cx.notify();
-        self.error.is_none()
+        if std::mem::take(&mut self.check_again) {
+            self.check_disk(cx);
+        }
+        saved
     }
 
-    /// Throws away the edits for what's on disk.
-    fn take_disk_version(&mut self, cx: &mut Context<Self>) {
-        self.dirty = false;
-        self.saved = None;
+    /// Throws away the edits for what's on disk, once it's read. If it
+    /// can't be, the edits stay, and still count as edits.
+    pub(crate) fn take_disk_version(&mut self, cx: &mut Context<Self>) {
+        self.take_disk = true;
         self.check_disk(cx);
+    }
+
+    /// Keeps the edits over the newer file on disk; saving then replaces it
+    /// without asking again.
+    fn keep_mine(&mut self, cx: &mut Context<Self>) {
+        self.known = self.conflict.take().or(self.known);
+        self.disk = Disk::Same;
+        cx.emit(EditorEvent::Changed);
+        cx.notify();
     }
 
     pub fn name(&self) -> String {
@@ -480,6 +700,79 @@ impl FileEditor {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| crate::paths::display(&self.path))
     }
+
+    pub fn can_move(&self) -> bool {
+        !self.moving
+            && self
+                .saving
+                .as_ref()
+                .is_none_or(|save| save.peek().is_some())
+    }
+
+    pub fn set_moving(&mut self, moving: bool, cx: &mut Context<Self>) {
+        self.moving = moving;
+        if !moving && std::mem::take(&mut self.check_again) {
+            self.check_disk(cx);
+        }
+    }
+
+    /// The file, or a folder above it, was renamed in Heatblast: the tab
+    /// follows it, edits and all, coloured for its new name.
+    pub fn moved_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.real_path = fs::canonicalize(&path).ok();
+        self.path = path;
+        self.saves += 1;
+        if let View::Ready(state) = &self.view {
+            let language = language_of(&self.path);
+            if state.read(cx).language_name() != language {
+                state.update(cx, |state, cx| state.set_highlighter(language, cx));
+            }
+        }
+        // A read of the old name may be under way; this one comes after.
+        self.check_disk(cx);
+        cx.emit(EditorEvent::Changed);
+        cx.notify();
+    }
+}
+
+/// The editor's name for the language `path` is in.
+fn language_of(path: &Path) -> &'static str {
+    Language::for_path(path)
+        .map(Language::name)
+        .unwrap_or("text")
+}
+
+/// Whether `bytes` hold a Windows line break.
+fn has_crlf(bytes: impl Iterator<Item = u8>) -> bool {
+    let mut previous = 0;
+    for byte in bytes {
+        if previous == b'\r' && byte == b'\n' {
+            return true;
+        }
+        previous = byte;
+    }
+    false
+}
+
+/// Turns every `\r\n` in the buffer into `\n`, as one edit, keeping the
+/// cursors and the scroll position.
+fn plain_line_breaks(state: &mut EditorState, window: &mut Window, cx: &mut Context<EditorState>) {
+    let text = state.text().to_string();
+    let breaks: Vec<usize> = text.match_indices("\r\n").map(|(ix, _)| ix).collect();
+    if breaks.is_empty() {
+        return;
+    }
+    // Each offset moves back by the `\r`s taken out before it.
+    let moved = |offset: usize| offset - breaks.partition_point(|&ix| ix < offset);
+    let selections = state
+        .selections()
+        .into_iter()
+        .map(|(range, reversed)| (moved(range.start)..moved(range.end), reversed))
+        .collect();
+    let scroll = state.scroll_offset();
+    state.replace_all(text.replace("\r\n", "\n"), window, cx);
+    state.set_selections(selections, cx);
+    state.set_scroll_offset(scroll, cx);
 }
 
 impl Render for FileEditor {
@@ -505,17 +798,24 @@ impl Render for FileEditor {
                         link_button("take-disk", "Use the file on disk")
                             .on_click(cx.listener(|this, _, _, cx| this.take_disk_version(cx))),
                     )
-                    .child(link_button("keep-mine", "Keep mine").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.disk = Disk::Same;
-                            cx.emit(EditorEvent::Changed);
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        link_button("keep-mine", "Keep mine")
+                            .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx))),
+                    ),
             ),
             Disk::Deleted => Some(
                 banner("This file was deleted. Saving puts it back.".into())
                     .text_color(theme::muted()),
+            ),
+            Disk::Unreadable => Some(
+                banner(
+                    format!(
+                        "This file can't be read back. {} Saving asks before replacing it.",
+                        self.unreadable.as_deref().unwrap_or_default()
+                    )
+                    .into(),
+                )
+                .text_color(theme::yellow()),
             ),
         };
         let error = self
@@ -582,26 +882,77 @@ fn link_button(id: &'static str, text: &'static str) -> gpui::Stateful<gpui::Div
 }
 
 /// How the file was written, so saving writes it back the same way.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Format {
-    /// Every line ended in `\r\n`. The editor works with `\n`.
+    /// The line ending for newly inserted lines.
     crlf: bool,
-    /// It started with a UTF-8 byte order mark.
     bom: bool,
+    /// Per-line endings are needed only if the disk has both styles.
+    mixed: Option<Arc<[bool]>>,
 }
 
 impl Format {
-    fn encode(self, text: &str) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(text.len() + 3);
+    #[cfg(test)]
+    fn encode(&self, text: &str) -> Vec<u8> {
+        self.encode_since(text, Some(text)).0
+    }
+
+    fn encode_since(&self, text: &str, saved: Option<&str>) -> (Vec<u8>, Self) {
+        let normalized: Cow<'_, str> = if text.contains("\r\n") {
+            text.replace("\r\n", "\n").into()
+        } else {
+            text.into()
+        };
+        let mut bytes = Vec::with_capacity(normalized.len() + 3);
         if self.bom {
             bytes.extend_from_slice("\u{feff}".as_bytes());
         }
-        if self.crlf {
-            bytes.extend_from_slice(text.replace('\n', "\r\n").as_bytes());
+        let (Some(old_endings), Some(saved)) = (&self.mixed, saved) else {
+            if self.crlf {
+                bytes.extend_from_slice(normalized.replace('\n', "\r\n").as_bytes());
+            } else {
+                bytes.extend_from_slice(normalized.as_bytes());
+            }
+            return (bytes, self.clone());
+        };
+        let mut endings = vec![self.crlf; normalized.bytes().filter(|&b| b == b'\n').count()];
+        // The endings are of the saved text's lines, but a mismatch can never
+        // be a crash: it falls back to matching lines, which checks each.
+        if saved == normalized && old_endings.len() == endings.len() {
+            endings.copy_from_slice(old_endings);
         } else {
-            bytes.extend_from_slice(text.as_bytes());
+            let diff = similar::TextDiff::configure()
+                .timeout(Duration::from_millis(75))
+                .diff_lines(saved, normalized.as_ref());
+            for operation in diff.ops() {
+                for (old, new) in operation.old_range().zip(operation.new_range()) {
+                    if let (Some(&style), Some(ending)) =
+                        (old_endings.get(old), endings.get_mut(new))
+                    {
+                        *ending = style;
+                    }
+                }
+            }
         }
-        bytes
+        for (ix, line) in normalized.split_inclusive('\n').enumerate() {
+            if let Some(content) = line.strip_suffix('\n') {
+                bytes.extend_from_slice(content.as_bytes());
+                bytes.extend_from_slice(if endings[ix] { b"\r\n" } else { b"\n" });
+            } else {
+                bytes.extend_from_slice(line.as_bytes());
+            }
+        }
+        let crlf = endings.iter().filter(|&&style| style).count();
+        let format = Self {
+            crlf: if endings.is_empty() {
+                self.crlf
+            } else {
+                crlf > endings.len() - crlf
+            },
+            bom: self.bom,
+            mixed: (crlf > 0 && crlf < endings.len()).then(|| endings.into()),
+        };
+        (bytes, format)
     }
 }
 
@@ -614,8 +965,7 @@ struct Contents {
 
 impl Contents {
     fn decode(bytes: Vec<u8>) -> Result<Self, SharedString> {
-        // Git's test for a binary file: a NUL byte near the start.
-        if bytes.iter().take(8000).any(|&b| b == 0) {
+        if text::looks_binary(&bytes) {
             return Err("It's a binary file.".into());
         }
         let mut text = String::from_utf8(bytes).map_err(|_| "It isn't UTF-8 text.")?;
@@ -623,108 +973,133 @@ impl Contents {
         if bom {
             text.drain(..'\u{feff}'.len_utf8());
         }
-        // Only a file that uses `\r\n` throughout is converted, so a file
-        // with mixed endings is written back exactly as it was.
-        let breaks = text.matches('\n').count();
-        let crlf = breaks > 0 && text.matches("\r\n").count() == breaks;
-        if crlf {
+        let endings: Vec<bool> = text
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+            .map(|line| line.ends_with("\r\n"))
+            .collect();
+        let crlf = endings.iter().filter(|&&style| style).count();
+        let lf = endings.len() - crlf;
+        if crlf > 0 {
             text = text.replace("\r\n", "\n");
         }
         Ok(Contents {
             text,
-            format: Format { crlf, bom },
+            format: Format {
+                crlf: crlf > lf,
+                bom,
+                mixed: (crlf > 0 && lf > 0).then(|| endings.into()),
+            },
         })
     }
 }
 
+/// A file as read from disk.
+#[derive(Debug)]
+struct OnDisk {
+    contents: Contents,
+    /// A hash of its bytes, to tell whether it's changed since.
+    hash: u64,
+    permissions: fs::Permissions,
+}
+
+fn hash(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[derive(PartialEq, Eq)]
+enum DiskVersion {
+    Missing,
+    Contents(u64),
+    Unreadable {
+        reason: SharedString,
+        metadata: Option<(u64, Option<SystemTime>)>,
+    },
+}
+
+impl DiskVersion {
+    fn read(path: &Path) -> Self {
+        match read_bytes(path) {
+            Ok(None) => Self::Missing,
+            Ok(Some((bytes, _))) => Self::Contents(hash(&bytes)),
+            Err(reason) => Self::Unreadable {
+                reason,
+                metadata: fs::symlink_metadata(path)
+                    .ok()
+                    .map(|m| (m.len(), m.modified().ok())),
+            },
+        }
+    }
+}
+
 /// The file's contents, or `None` if it isn't there.
-fn read(path: &Path) -> Result<Option<Contents>, SharedString> {
+fn read(path: &Path) -> Result<Option<OnDisk>, SharedString> {
+    let Some((bytes, metadata)) = read_bytes(path)? else {
+        return Ok(None);
+    };
+    let hash = hash(&bytes);
+    Ok(Some(OnDisk {
+        contents: Contents::decode(bytes)?,
+        hash,
+        permissions: metadata.permissions(),
+    }))
+}
+
+/// The bytes of the file at `path`, or `None` if there's none. Only a
+/// regular file is read, and only up to [`MAX_BYTES`]: a named pipe would
+/// hold the read until something wrote to it, and a file that grows while
+/// it's read stops at the limit.
+fn read_bytes(path: &Path) -> Result<Option<(Vec<u8>, fs::Metadata)>, SharedString> {
     let failed = |error: std::io::Error| SharedString::from(format!("Couldn't read it: {error}."));
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
+    let too_big = |len: u64| -> SharedString {
+        format!("At {:.1} MB, it's too big to edit here.", len as f64 / 1e6).into()
+    };
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        // Opening a named pipe waits for a writer unless it doesn't block.
+        // A regular file reads the same either way.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) if path.is_dir() => return Err("It's a folder.".into()),
         Err(error) => return Err(failed(error)),
     };
+    let metadata = file.metadata().map_err(failed)?;
     if metadata.is_dir() {
         return Err("It's a folder.".into());
     }
+    if !metadata.is_file() {
+        return Err("It isn't a regular file.".into());
+    }
     if metadata.len() > MAX_BYTES {
-        return Err(format!(
-            "At {:.1} MB, it's too big to edit here.",
-            metadata.len() as f64 / 1e6
-        )
-        .into());
+        return Err(too_big(metadata.len()));
     }
-    match fs::read(path) {
-        Ok(bytes) => Contents::decode(bytes).map(Some),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(failed(error)),
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(too_big(bytes.len() as u64));
     }
+    Ok(Some((bytes, metadata)))
 }
 
-/// Writes a file so that it's never left half-written: into a temporary
-/// file beside it, then renamed into place, keeping its permissions. A link
-/// is written through, so it stays a link.
-fn write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let target = match fs::canonicalize(path) {
-        Ok(target) => target,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // A link to a file that's gone writes where it points; a file
-            // that's gone is made again, with the usual permissions.
-            let target = match fs::read_link(path) {
-                Ok(to) => path.parent().map(|dir| dir.join(&to)).unwrap_or(to),
-                Err(_) => path.to_path_buf(),
-            };
-            return fs::write(&target, bytes)
-                .with_context(|| format!("couldn't write {}", crate::paths::display(&target)));
-        }
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("couldn't find {}", crate::paths::display(path)));
-        }
-    };
-    let dir = target.parent().context("the file has no folder")?;
-    let permissions = fs::metadata(&target)?.permissions();
-    let mut temp = tempfile::Builder::new()
-        .prefix(".heatblast-save-")
-        .tempfile_in(dir)
-        .with_context(|| format!("couldn't write in {}", crate::paths::display(dir)))?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    fs::set_permissions(temp.path(), permissions)?;
-    temp.persist(&target)
-        .map_err(|error| error.error)
-        .with_context(|| format!("couldn't replace {}", crate::paths::display(&target)))?;
-    Ok(())
-}
-
-/// The line and byte column of `offset`, counted from 0.
-fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
-    let mut offset = offset.min(text.len());
-    while !text.is_char_boundary(offset) {
-        offset -= 1;
+/// Where `point` falls in `text`: kept within its line and off the middle
+/// of a character, or the end when the text has fewer lines.
+fn offset_at(text: &Rope, point: Point) -> usize {
+    if point.row >= text.lines_len() {
+        return text.len();
     }
-    let before = &text[..offset];
-    let line_start = before.rfind('\n').map_or(0, |ix| ix + 1);
-    (before.matches('\n').count(), offset - line_start)
-}
-
-/// Where `line` and `column` fall in `text`, kept within the line, or the
-/// end when the text has fewer lines.
-fn offset_at(text: &str, line: usize, column: usize) -> usize {
-    let mut start = 0;
-    for _ in 0..line {
-        match text[start..].find('\n') {
-            Some(ix) => start += ix + 1,
-            None => return text.len(),
-        }
-    }
-    let end = text[start..].find('\n').map_or(text.len(), |ix| start + ix);
-    let mut offset = (start + column).min(end);
-    while !text.is_char_boundary(offset) {
-        offset -= 1;
-    }
-    offset
+    let start = text.line_start_offset(point.row);
+    let end = start + text.line_len(point.row);
+    text.floor_char_boundary((start + point.column).min(end))
 }
 
 #[cfg(test)]
@@ -753,7 +1128,6 @@ mod tests {
             &b"plain\nlines\n"[..],
             b"windows\r\nlines\r\n",
             b"\xef\xbb\xbfwith a byte order mark\r\n",
-            b"mixed\r\nendings\nstay\r\n",
             b"no newline at the end",
             b"",
         ] {
@@ -765,57 +1139,43 @@ mod tests {
         assert_eq!(crlf.text, "a\nb\n");
         // A line typed in a `\r\n` file gets `\r\n` too.
         assert_eq!(crlf.format.encode("a\nnew\nb\n"), b"a\r\nnew\r\nb\r\n");
+        // A pasted Windows line break is written once, not as `\r\r\n`.
+        assert_eq!(crlf.format.encode("a\r\nb\n"), b"a\r\nb\r\n");
+
+        // Mixed endings: the buffer holds LF, and existing lines retain their endings.
+        let mixed = Contents::decode(b"one\r\ntwo\nthree\r\n".to_vec()).unwrap();
+        assert_eq!(mixed.text, "one\ntwo\nthree\n");
+        assert_eq!(mixed.format.encode(&mixed.text), b"one\r\ntwo\nthree\r\n");
+        assert_eq!(
+            mixed
+                .format
+                .encode_since("one\nTWO\nthree\nextra\n", Some(&mixed.text))
+                .0,
+            b"one\r\nTWO\nthree\r\nextra\r\n"
+        );
+        // Endings that don't fit the text are never a crash.
+        let short = Format {
+            mixed: Some(Arc::from([true].as_slice())),
+            ..mixed.format.clone()
+        };
+        assert_eq!(
+            short.encode_since("a\nb\n", Some("a\nb\n")).0,
+            b"a\r\nb\r\n"
+        );
+        let mostly_lf = Contents::decode(b"one\ntwo\nthree\r\n".to_vec()).unwrap();
+        assert_eq!(
+            mostly_lf.format.encode(&mostly_lf.text),
+            b"one\ntwo\nthree\r\n"
+        );
 
         assert!(Contents::decode(b"PNG\0\0data".to_vec()).is_err());
         assert!(Contents::decode(b"caf\xe9".to_vec()).is_err());
     }
 
     #[test]
-    fn saving_keeps_links_and_permissions() {
-        let dir = tempfile::tempdir().unwrap();
-        let shared = dir.path().join("shared.env");
-        fs::write(&shared, "A=1\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&shared, fs::Permissions::from_mode(0o600)).unwrap();
-            let link = dir.path().join(".env");
-            std::os::unix::fs::symlink(&shared, &link).unwrap();
-            write(&link, b"A=2\n").unwrap();
-            assert!(
-                fs::symlink_metadata(&link)
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
-            assert_eq!(fs::read_to_string(&shared).unwrap(), "A=2\n");
-            let mode = fs::metadata(&shared).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        write(&shared, b"A=3\n").unwrap();
-        assert_eq!(fs::read_to_string(&shared).unwrap(), "A=3\n");
-        // No temporary files are left behind.
-        let names: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert!(
-            names
-                .iter()
-                .all(|n| !n.to_string_lossy().starts_with(".heatblast"))
-        );
-
-        // A file that was deleted is made again.
-        let gone = dir.path().join("gone.txt");
-        write(&gone, b"back\n").unwrap();
-        assert_eq!(fs::read_to_string(&gone).unwrap(), "back\n");
-        assert!(write(&dir.path().join("no/such/folder.txt"), b"x").is_err());
-    }
-
-    #[test]
     fn only_text_files_of_a_sane_size_open() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read(&dir.path().join("missing")), Ok(None));
+        assert!(read(&dir.path().join("missing")).unwrap().is_none());
         assert!(read(dir.path()).is_err());
         let big = dir.path().join("big.log");
         let file = fs::File::create(&big).unwrap();
@@ -823,22 +1183,31 @@ mod tests {
         assert!(read(&big).unwrap_err().contains("too big"));
         let text = dir.path().join("main.py");
         fs::write(&text, "print('hi')\n").unwrap();
-        assert_eq!(read(&text).unwrap().unwrap().text, "print('hi')\n");
+        assert_eq!(read(&text).unwrap().unwrap().contents.text, "print('hi')\n");
+        // A named pipe would hold the read until something wrote to it.
+        #[cfg(unix)]
+        {
+            let pipe = dir.path().join("pipe");
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            if made.is_ok_and(|status| status.success()) {
+                assert!(read(&pipe).unwrap_err().contains("regular file"));
+            }
+        }
     }
 
     #[test]
     fn the_cursor_keeps_its_line_and_column() {
-        let old = "one\ntwo\nthree\n";
-        let (line, column) = line_and_column(old, 6);
-        assert_eq!((line, column), (1, 2));
+        let rope = |text: &str| Rope::from(text);
+        let point = rope("one\ntwo\nthree\n").offset_to_point(6);
+        assert_eq!((point.row, point.column), (1, 2));
         // A line added above moves the text, but the cursor stays put.
-        assert_eq!(offset_at("zero\none\ntwo\n", line, column), 7);
+        assert_eq!(offset_at(&rope("zero\none\ntwo\n"), point), 7);
         // Kept within a shorter line, and within the text.
-        assert_eq!(offset_at("one\nt\n", 1, 2), 5);
-        assert_eq!(offset_at("one", 5, 0), 3);
+        assert_eq!(offset_at(&rope("one\nt\n"), Point::new(1, 2)), 5);
+        assert_eq!(offset_at(&rope("one"), Point::new(5, 0)), 3);
         // Never inside a character.
-        assert_eq!(offset_at("日本\n", 0, 2), 0);
-        assert_eq!(line_and_column("日本", 1), (0, 0));
+        assert_eq!(offset_at(&rope("日本\n"), Point::new(0, 2)), 0);
+        assert_eq!(rope("日本").offset_to_point(1), Point::new(0, 0));
     }
 
     #[test]

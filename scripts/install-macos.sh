@@ -21,6 +21,7 @@ case "${1:-}" in
     *) echo "usage: $0 [--no-open]" >&2; exit 2 ;;
 esac
 
+script="$PWD/scripts/install-macos.sh"
 dir=${HEATBLAST_INSTALL_DIR:-/Applications}
 dest="$dir/Heatblast.app"
 if [[ ! -d $dir || ! -w $dir ]]; then
@@ -28,25 +29,51 @@ if [[ ! -d $dir || ! -w $dir ]]; then
     exit 1
 fi
 
+# The kernel releases this lock even after an interruption. Keep its file
+# at a stable path; two processes must always lock the same inode.
+if [[ ${HEATBLAST_INSTALL_LOCKED:-} != "$dest" ]]; then
+    export HEATBLAST_INSTALL_LOCKED="$dest"
+    exec /usr/bin/lockf -k "$dir/.Heatblast.install.lock" /bin/bash "$script" "$@"
+fi
+
+# Each install stages in its own folder beside the app. If anything fails
+# after the old app is moved aside, it's put back. The next run can also
+# recover the previous version if this one is killed before its trap runs.
+old="$dir/.Heatblast.previous.app"
+if [[ -e $old ]]; then
+    if [[ -e $dest ]]; then
+        rm -rf "$old"
+    else
+        mv "$old" "$dest"
+    fi
+fi
+stage=$(mktemp -d "$dir/.Heatblast.install.XXXXXX")
+new="$stage/Heatblast.app"
+cleanup() {
+    if [[ ! -e $dest && -e $old ]]; then
+        if mv "$old" "$dest"; then
+            echo "The install failed; the previous Heatblast is back." >&2
+        else
+            echo "The previous Heatblast is still at $old." >&2
+        fi
+    fi
+    rm -rf "$stage"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # The release build, bundled and signed ad hoc for this Mac.
-scripts/bundle-macos.sh > /dev/null
-app=target/release/Heatblast.app
+HEATBLAST_BUNDLE_PATH="$new" scripts/bundle-macos.sh > /dev/null
 
 # Copy beside the old one, then swap, so there's never a half-copied app.
-new="$dir/.Heatblast.app.new"
-old="$dir/.Heatblast.app.old"
-trap 'rm -rf "$new" "$old"' EXIT
-rm -rf "$new" "$old"
-ditto "$app" "$new"
 if [[ -e $dest ]]; then mv "$dest" "$old"; fi
 mv "$new" "$dest"
+rm -rf "$old"
 
-# Tell Launch Services, so Spotlight and the Dock see the new version and
-# icon, and forget the build's own bundle, so there's one Heatblast to open.
+# Tell Launch Services, so Spotlight and the Dock see the new version and icon.
 lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 "$lsregister" -f "$dest" 2> /dev/null || true
-"$lsregister" -u "$app" 2> /dev/null || true
-rm -rf "$app"
 
 version=$(defaults read "$dest/Contents/Info.plist" CFBundleShortVersionString)
 commit=$(git rev-parse --short HEAD 2> /dev/null || echo "no commits")

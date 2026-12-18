@@ -500,17 +500,9 @@ enum Modal {
         worktree: PathBuf,
         search: Entity<FileSearch>,
     },
-    /// New File, New Folder or Rename: a path in the worktree to type.
-    Name {
-        worktree: PathBuf,
-        action: NameAction,
-        input: Entity<TextInput>,
-        error: Option<SharedString>,
-        busy: bool,
-    },
 }
 
-/// What the name dialog does with the path typed.
+/// What a name typed in the file tree makes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NameAction {
     New(NewEntry),
@@ -1154,15 +1146,28 @@ impl Workspace {
                 &tree,
                 window,
                 move |this, _, event, window, cx| match event {
-                    TreeEvent::Open(file) => this.open_file(&worktree, file, window, cx),
-                    TreeEvent::Failed(error) => this.show_error(error.clone()),
-                    TreeEvent::Create { kind, folder } => {
-                        this.ask_name(worktree.clone(), NameAction::New(*kind), folder, window, cx)
+                    TreeEvent::Open { path, focus } => {
+                        this.open_file(&worktree, path, window, cx);
+                        // Showing the tab gave it the keyboard; a single
+                        // click leaves it with the tree. No frame is drawn
+                        // in between, so the tree never hears it left.
+                        if !focus && let Some(tree) = this.tree_of(&worktree) {
+                            let tree = tree.read(cx).focus_handle(cx);
+                            window.focus(&tree, cx);
+                        }
                     }
-                    TreeEvent::Rename(path) => this.ask_name(
+                    TreeEvent::Failed(error) => this.show_error(error.clone()),
+                    TreeEvent::Create { kind, path } => this.apply_name(
                         worktree.clone(),
-                        NameAction::Rename(path.clone()),
-                        path,
+                        NameAction::New(*kind),
+                        path.clone(),
+                        window,
+                        cx,
+                    ),
+                    TreeEvent::Rename { from, to } => this.apply_name(
+                        worktree.clone(),
+                        NameAction::Rename(from.clone()),
+                        to.clone(),
                         window,
                         cx,
                     ),
@@ -2161,130 +2166,42 @@ impl Workspace {
         Some((worktree, tree))
     }
 
-    /// New File or New Folder from the FILES panel's buttons: where the
-    /// tree's menu would put it.
+    /// New File or New Folder from the FILES panel's buttons: a name
+    /// field where the tree's menu would put it.
     fn new_entry(&mut self, kind: NewEntry, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((worktree, tree)) = self.selected_tree() {
-            let folder = tree.read(cx).target_folder();
-            self.ask_name(worktree, NameAction::New(kind), &folder, window, cx);
+        if let Some((_, tree)) = self.selected_tree() {
+            tree.update(cx, |tree, cx| tree.start_new(kind, window, cx));
         }
     }
 
-    /// The name dialog. New File and New Folder start with the folder
-    /// they go in typed, so a name goes there, and erasing it goes to the
-    /// top; Rename starts with the path it has, its name picked but not the
-    /// extension, so typing replaces the name only.
-    fn ask_name(
+    /// Makes or renames what was typed in `worktree`'s tree, off the UI
+    /// thread, and tells the tree how it went: a problem is said under its
+    /// name field, which stays to fix it.
+    fn apply_name(
         &mut self,
         worktree: PathBuf,
         action: NameAction,
-        at: &Path,
+        path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Typed with `/`, which every system takes.
-        let mut text = at
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        let (placeholder, pick) = match &action {
-            NameAction::New(kind) => {
-                if !text.is_empty() {
-                    text.push('/');
-                }
-                let example = match kind {
-                    NewEntry::File => "src/notes.md",
-                    NewEntry::Folder => "docs/drafts",
-                };
-                (example, text.len()..text.len())
-            }
-            NameAction::Rename(path) => {
-                let start = text.rfind('/').map_or(0, |slash| slash + 1);
-                let is_dir = std::fs::metadata(worktree.join(path)).is_ok_and(|m| m.is_dir());
-                // `.env` is all name; `main.rs` keeps `.rs`.
-                let end = match text[start..].rfind('.') {
-                    Some(dot) if dot > 0 && !is_dir => start + dot,
-                    _ => text.len(),
-                };
-                ("", start..end)
-            }
-        };
-        let input = cx.new(|cx| {
-            let mut input = TextInput::new(placeholder, cx);
-            input.set_text(text, cx);
-            input.select(pick, cx);
-            input
-        });
-        cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
-            TextInputEvent::Submit => this.apply_name(window, cx),
-            TextInputEvent::Cancel => this.close_modal(window, cx),
-            TextInputEvent::Changed => {
-                if let Some(Modal::Name { error, .. }) = &mut this.modal {
-                    *error = None;
-                }
-                cx.notify();
-            }
-        })
-        .detach();
-        let focus = input.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
-        self.open_modal(Modal::Name {
-            worktree,
-            action,
-            input,
-            error: None,
-            busy: false,
-        });
-        cx.notify();
-    }
-
-    /// Makes or renames what the name dialog says, off the UI thread. A
-    /// problem is shown in the dialog, which stays open to fix it.
-    fn apply_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.modal_id;
-        let Some(Modal::Name {
-            worktree,
-            action,
-            input,
-            error,
-            busy,
-        }) = &mut self.modal
-        else {
-            return;
-        };
-        if *busy {
-            return;
-        }
-        let path = match file_ops::parse(input.read(cx).text()) {
-            Ok(path) => path,
-            Err(why) => {
-                *error = Some(why.into());
-                cx.notify();
-                return;
-            }
-        };
-        *busy = true;
-        *error = None;
-        let (worktree, action) = (worktree.clone(), action.clone());
         let moving = if let NameAction::Rename(from) = &action {
             self.editors_under(&worktree, from, cx)
         } else {
             Vec::new()
         };
         if moving.iter().any(|editor| !editor.read(cx).can_move()) {
-            if let Some(Modal::Name { error, busy, .. }) = self.modal_for(id) {
-                *error =
-                    Some("A file is being saved. Try the rename again when it finishes.".into());
-                *busy = false;
-            }
-            cx.notify();
+            self.name_failed(
+                &worktree,
+                "A file is being saved. Try the rename again when it finishes.".into(),
+                window,
+                cx,
+            );
             return;
         }
         for editor in &moving {
             editor.update(cx, |editor, cx| editor.set_moving(true, cx));
         }
-        cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let (root, target, task_action) = (worktree.clone(), path.clone(), action.clone());
             let result = cx
@@ -2300,16 +2217,8 @@ impl Workspace {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(()) => this.name_applied(&worktree, &action, &path, id, window, cx),
-                    Err(failure) => {
-                        if let Some(Modal::Name { error, busy, .. }) = this.modal_for(id) {
-                            *busy = false;
-                            *error = Some(format!("{failure:#}").into());
-                        } else {
-                            this.show_error(format!("{failure:#}"));
-                        }
-                        cx.notify();
-                    }
+                    Ok(()) => this.name_applied(&worktree, &action, &path, window, cx),
+                    Err(failure) => this.name_failed(&worktree, format!("{failure:#}"), window, cx),
                 }
                 for editor in moving {
                     editor.update(cx, |editor, cx| editor.set_moving(false, cx));
@@ -2319,33 +2228,49 @@ impl Workspace {
         .detach();
     }
 
-    /// After making or renaming `path`: the dialog closes, tabs follow a
-    /// rename, and the tree shows it selected. A new file opens in a tab,
-    /// ready to type in; anything else leaves the keyboard with the tree.
+    fn tree_of(&self, worktree: &Path) -> Option<Entity<FileTree>> {
+        let (tree, _) = self.sessions.get(worktree)?.tree.as_ref()?;
+        Some(tree.clone())
+    }
+
+    fn name_failed(
+        &mut self,
+        worktree: &Path,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.tree_of(worktree) {
+            Some(tree) => tree.update(cx, |tree, cx| tree.edit_finished(Err(error), window, cx)),
+            None => self.show_error(error),
+        }
+        cx.notify();
+    }
+
+    /// After making or renaming `path`: tabs follow a rename, and the tree
+    /// shows it selected. A new file opens in a tab, ready to type in;
+    /// anything else leaves the keyboard with the tree. If another
+    /// worktree is shown by then, a notice says it's done instead.
     fn name_applied(
         &mut self,
         worktree: &Path,
         action: &NameAction,
         path: &Path,
-        id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let same_dialog = self.modal_for(id).is_some();
-        let current = same_dialog && self.selected.as_deref() == Some(worktree);
-        if same_dialog {
-            self.close_modal(window, cx);
-        }
+        let current = self.selected.as_deref() == Some(worktree);
         if let NameAction::Rename(from) = action {
             self.follow_rename(worktree, from, path, cx);
         }
-        let tree = self
-            .sessions
-            .get(worktree)
-            .and_then(|s| s.tree.as_ref())
-            .map(|(tree, _)| tree.clone());
+        let tree = self.tree_of(worktree);
+        let focused = tree
+            .as_ref()
+            .is_some_and(|tree| tree.read(cx).contains_focus(window, cx));
         if let Some(tree) = &tree {
-            tree.update(cx, |tree, cx| tree.reveal(path, cx));
+            tree.update(cx, |tree, cx| {
+                tree.edit_finished(Ok(path.to_path_buf()), window, cx)
+            });
         }
         self.invalidate_file_list(worktree, cx);
         if !current {
@@ -2356,14 +2281,19 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // Only if the keyboard was still in the tree: a click away that
+        // made it may have gone to a terminal, which keeps it.
         match (action, tree) {
-            (NameAction::New(NewEntry::File), _) => self.open_file(worktree, path, window, cx),
-            (_, Some(tree)) if self.modal.is_none() => {
+            (NameAction::New(NewEntry::File), _) if self.modal.is_none() && focused => {
+                self.open_file(worktree, path, window, cx)
+            }
+            (_, Some(tree)) if self.modal.is_none() && focused => {
                 let focus = tree.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
             }
             _ => {}
         }
+        cx.notify();
     }
 
     fn editors_under(&self, worktree: &Path, path: &Path, cx: &App) -> Vec<Entity<FileEditor>> {
@@ -3471,19 +3401,6 @@ impl Workspace {
             .find(|w| w.entry.path == path)
     }
 
-    /// A worktree by its project too, as the header names it, since
-    /// worktrees of different projects can share a branch name.
-    fn place_name(&self, worktree: &Path) -> String {
-        let label = self.worktree_label(worktree);
-        match self
-            .project_of(worktree)
-            .and_then(|root| self.project(root))
-        {
-            Some(project) => format!("{} / {label}", project.name),
-            None => label,
-        }
-    }
-
     fn worktree_label(&self, path: &Path) -> String {
         match self.worktree(path) {
             Some(worktree) => worktree.entry.label(),
@@ -4339,73 +4256,100 @@ impl Workspace {
                         None,
                         Panel::History,
                         cx,
-                    ))
-                    .child(div().flex_1())
-                    // As in VS Code's explorer: they make it where the
-                    // tree's menu would, in the selected folder.
-                    .when(
-                        panel == Panel::Files && self.selected_tree().is_some(),
-                        |el| {
-                            el.child(
-                                icon_button("new-file", Icon::FilePlus, None)
-                                    .tooltip(|window, cx| {
-                                        gpui_component::tooltip::Tooltip::new("New File…")
-                                            .build(window, cx)
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.new_entry(NewEntry::File, window, cx)
-                                    })),
-                            )
-                            .child(
-                                icon_button("new-folder", Icon::FolderPlus, None)
-                                    .tooltip(|window, cx| {
-                                        gpui_component::tooltip::Tooltip::new("New Folder…")
-                                            .build(window, cx)
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.new_entry(NewEntry::Folder, window, cx)
-                                    })),
-                            )
-                        },
+                    )),
+            )
+            // The shown panel's own heading: its name, and the buttons that
+            // act on it, so the row above holds only the panels.
+            .child(
+                div()
+                    .h(px(28.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::muted())
+                            .child(match panel {
+                                Panel::Files => "FILES",
+                                Panel::Changes => "CHANGES",
+                                Panel::History => "HISTORY",
+                            }),
                     )
-                    // Pushing sends these changes, so it's where they're shown.
-                    .when_some(push_target, |el, path| {
-                        let pushing = self.pushing.contains(&path);
-                        el.child(
-                            icon_button_tinted(
-                                "push",
-                                Icon::ArrowUp,
-                                None,
-                                if pushing {
-                                    theme::faint()
-                                } else {
-                                    theme::muted()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            // As in VS Code's explorer: they make it where the
+                            // tree's menu would, in the selected folder.
+                            .when(
+                                panel == Panel::Files && self.selected_tree().is_some(),
+                                |el| {
+                                    el.child(
+                                        icon_button("new-file", Icon::FilePlus, None)
+                                            .tooltip(|window, cx| {
+                                                gpui_component::tooltip::Tooltip::new("New File")
+                                                    .build(window, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.new_entry(NewEntry::File, window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        icon_button("new-folder", Icon::FolderPlus, None)
+                                            .tooltip(|window, cx| {
+                                                gpui_component::tooltip::Tooltip::new("New Folder")
+                                                    .build(window, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.new_entry(NewEntry::Folder, window, cx)
+                                            })),
+                                    )
                                 },
                             )
-                            .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(if pushing {
-                                    "Pushing…"
-                                } else {
-                                    "Push to origin"
-                                })
-                                .build(window, cx)
+                            // Pushing sends these changes, so it's where they're shown.
+                            .when_some(push_target, |el, path| {
+                                let pushing = self.pushing.contains(&path);
+                                el.child(
+                                    icon_button_tinted(
+                                        "push",
+                                        Icon::ArrowUp,
+                                        None,
+                                        if pushing {
+                                            theme::faint()
+                                        } else {
+                                            theme::muted()
+                                        },
+                                    )
+                                    .tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(if pushing {
+                                            "Pushing…"
+                                        } else {
+                                            "Push to origin"
+                                        })
+                                        .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| this.push(path.clone(), cx),
+                                    )),
+                                )
                             })
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.push(path.clone(), cx)),
-                            ),
-                        )
-                    })
-                    .when(panel == Panel::Changes && self.selected.is_some(), |el| {
-                        el.child(
-                            icon_button("refresh-changes", Icon::RefreshCw, None).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(path) = this.selected.clone() {
-                                        this.load_diff(&path, cx);
-                                    }
-                                }),
-                            ),
-                        )
-                    }),
+                            .when(panel == Panel::Changes && self.selected.is_some(), |el| {
+                                el.child(
+                                    icon_button("refresh-changes", Icon::RefreshCw, None).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(path) = this.selected.clone() {
+                                                this.load_diff(&path, cx);
+                                            }
+                                        }),
+                                    ),
+                                )
+                            }),
+                    ),
             )
             .child(body)
     }
@@ -4956,7 +4900,11 @@ impl Workspace {
             )
             .child({
                 let path = path.clone();
-                button("reveal", REVEAL_LABEL)
+                // An icon, beside the sidebar toggle, with its name on hover.
+                icon_button("reveal", Icon::FolderOpen, None)
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new(REVEAL_LABEL).build(window, cx)
+                    })
                     .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&path)))
             })
             .child(self.sidebar_toggle(Edge::Right, cx));
@@ -5056,6 +5004,7 @@ impl Workspace {
             tabs.push(
                 div()
                     .id(("tab", ix))
+                    .debug_selector(|| format!("tab-{ix}"))
                     .group(group.clone())
                     .flex_none()
                     .max_w(px(240.))
@@ -5115,13 +5064,32 @@ impl Workspace {
                             .justify_center()
                             .rounded_sm()
                             .hover(|s| s.bg(theme::selected()))
-                            // Unsaved: a dot that turns into × on hover.
+                            // Unsaved: a dot that turns into × on hover. Both
+                            // are always laid out, one over the other, and
+                            // hover only changes which is visible. GPUI works
+                            // hover out separately to prepare and to paint, so
+                            // an × that hover showed could be painted
+                            // unprepared when the tab slides under the mouse,
+                            // which aborts the app.
                             .when(dirty, |el| {
-                                el.child(unsaved_dot().group_hover(group.clone(), |s| s.hidden()))
+                                let layer = || {
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                };
+                                el.relative()
                                     .child(
-                                        div()
-                                            .hidden()
-                                            .group_hover(group.clone(), |s| s.flex())
+                                        layer()
+                                            .group_hover(group.clone(), |s| s.invisible())
+                                            .child(unsaved_dot()),
+                                    )
+                                    .child(
+                                        layer()
+                                            .invisible()
+                                            .group_hover(group.clone(), |s| s.visible())
                                             .child(close_icon()),
                                     )
                             })
@@ -5858,79 +5826,6 @@ impl Workspace {
                             danger_button("remove-project", "Remove project from Heatblast")
                                 .on_click(cx.listener(move |this, _, window, cx| this.remove_project(&root, window, cx))),
                         ),
-                    )
-                    .into_any_element()
-            }
-            Some(Modal::Name {
-                worktree,
-                action,
-                input,
-                error,
-                busy,
-            }) => {
-                let (title, hint, go, going) = match action {
-                    NameAction::New(NewEntry::File) => (
-                        "New file".to_string(),
-                        "A path from the worktree's top folder. Folders that aren't there yet are made.",
-                        "Create",
-                        "Creating…",
-                    ),
-                    NameAction::New(NewEntry::Folder) => (
-                        "New folder".to_string(),
-                        "A path from the worktree's top folder. Folders that aren't there yet are made.",
-                        "Create",
-                        "Creating…",
-                    ),
-                    NameAction::Rename(path) => (
-                        format!(
-                            "Rename {}",
-                            path.file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default()
-                        ),
-                        "Change the folders as well to move it.",
-                        "Rename",
-                        "Renaming…",
-                    ),
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::faint())
-                            .truncate()
-                            .child(format!("In {}", self.place_name(worktree))),
-                    )
-                    .child(input.clone())
-                    .child(div().text_xs().text_color(theme::muted()).child(hint))
-                    .when_some(error.clone(), |el, e| {
-                        el.child(div().text_color(theme::red()).child(e))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(button("cancel", "Cancel").on_click(
-                                cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
-                            ))
-                            .child(
-                                button("apply-name", if *busy { going } else { go })
-                                    .bg(theme::selected())
-                                    .text_color(theme::text())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.apply_name(window, cx)
-                                    })),
-                            ),
                     )
                     .into_any_element()
             }

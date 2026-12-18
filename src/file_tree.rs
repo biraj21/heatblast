@@ -19,11 +19,19 @@
 //! attached for Heatblast; Paste takes that, or files copied in Finder or
 //! Explorer, and copies them into the selected folder (`paste.rs`).
 //!
-//! New File, New Folder, Rename and Delete are asked for here and done by
-//! the workspace, which owns the dialogs (`file_ops.rs` does the work).
+//! New File, New Folder and Rename are typed in place, as in VS Code and
+//! Zed: a row with a name field opens at the top of the folder, or the
+//! row's own name becomes one. Only the name is typed, so the folder it
+//! goes in can't be changed by accident; `a/b.md` still makes `a` inside
+//! it. What's wrong with a name (taken, `..`) is said in a row under it as
+//! it's typed. Enter makes it, Esc gives up, and clicking away makes it as
+//! well, unless it's empty or wrong. The tree only says what to make; the
+//! workspace does it (`file_ops.rs`), moves tabs along, and reports back
+//! with [`FileTree::edit_finished`].
+//!
 //! What's made goes in the selected folder, or the selected file's, or the
 //! top when nothing is selected; clicking empty space below the rows
-//! selects nothing.
+//! selects nothing. Delete asks the workspace, which owns the prompt.
 //!
 //! Ignore rules come from Git itself (`git::ignored`), so they match `git
 //! status` exactly. Symbolic links are shown and marked but never followed
@@ -37,9 +45,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, ClipboardEntry, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyBinding,
-    MouseButton, ScrollStrategy, SharedString, UniformListScrollHandle, Window, actions, div,
-    prelude::*, px, uniform_list,
+    App, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    KeyBinding, MouseButton, ScrollStrategy, SharedString, Subscription, UniformListScrollHandle,
+    Window, actions, div, prelude::*, px, uniform_list,
 };
 use gpui_component::menu::ContextMenuExt as _;
 use serde::{Deserialize, Serialize};
@@ -48,6 +56,7 @@ use crate::diff::FileStatus;
 use crate::file_icons;
 use crate::git;
 use crate::icons::Icon;
+use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 
 actions!(
@@ -74,7 +83,17 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("down", SelectNext, context),
         KeyBinding::new("left", Collapse, context),
         KeyBinding::new("right", Expand, context),
-        KeyBinding::new("enter", Activate, context),
+        // As in Finder and VS Code on a Mac, Enter renames and Cmd-Down
+        // opens; elsewhere, as in VS Code there, Enter opens.
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-down"
+            } else {
+                "enter"
+            },
+            Activate,
+            context,
+        ),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-c"
@@ -93,8 +112,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
             Paste,
             context,
         ),
-        // F2 as in VS Code on every system: Enter opens, here.
+        // F2 as in VS Code, on every system.
         KeyBinding::new("f2", Rename, context),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("enter", Rename, context),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-backspace"
@@ -175,20 +196,26 @@ pub enum Row {
     },
     /// A folder that couldn't be read, shown in its place.
     Error { depth: usize, message: SharedString },
+    /// The name field of a new file or folder, at the top of its folder.
+    /// A renamed entry keeps its own row, drawn as the field.
+    Edit { depth: usize },
+    /// What's wrong with the name being typed, under its field.
+    EditError { depth: usize, message: SharedString },
 }
 
 pub enum TreeEvent {
-    /// A file was clicked: open it in an editor.
-    Open(PathBuf),
+    /// A file was clicked: open it in an editor. A single click leaves the
+    /// keyboard in the tree, as in VS Code, so the file can still be
+    /// renamed or deleted from it; a double click or the keyboard gives it
+    /// to the editor (`focus`).
+    Open { path: PathBuf, focus: bool },
     /// Pasting failed, with what to tell the user.
     Failed(String),
-    /// New File or New Folder was asked for, to go in this folder (empty
-    /// for the top).
-    Create {
-        kind: NewEntry,
-        folder: PathBuf,
-    },
-    Rename(PathBuf),
+    /// A name was typed for a new file or folder: make it at `path`.
+    Create { kind: NewEntry, path: PathBuf },
+    /// A new name was typed: rename `from` to `to`.
+    Rename { from: PathBuf, to: PathBuf },
+    /// Delete was asked for: ask first, then move it to the Trash.
     Delete(PathBuf),
 }
 
@@ -197,6 +224,32 @@ pub enum TreeEvent {
 pub enum NewEntry {
     File,
     Folder,
+}
+
+/// A name being typed in the tree.
+struct Edit {
+    action: EditAction,
+    /// The folder the name goes in, relative; empty for the top.
+    folder: PathBuf,
+    input: Entity<TextInput>,
+    /// The text it started with: a rename left as it was does nothing.
+    /// Compared as text, since a name that isn't UTF-8 (possible on Linux)
+    /// is shown with � and would otherwise be renamed to that.
+    original: String,
+    /// What's wrong with the name as typed, said under it.
+    error: Option<SharedString>,
+    /// Sent to the workspace, which hasn't answered yet.
+    busy: bool,
+    /// To show it once, when it opens.
+    scroll_to: bool,
+    _subscriptions: [Subscription; 2],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EditAction {
+    New(NewEntry),
+    /// Renames this, relative to the worktree.
+    Rename(PathBuf),
 }
 
 pub struct FileTree {
@@ -219,6 +272,8 @@ pub struct FileTree {
     rows_stale: bool,
     /// What to select once its row appears: a file just pasted.
     select_when_shown: Option<PathBuf>,
+    /// A name being typed for New File, New Folder or Rename.
+    edit: Option<Edit>,
 }
 
 impl EventEmitter<TreeEvent> for FileTree {}
@@ -247,6 +302,7 @@ impl FileTree {
             stale: HashSet::new(),
             rows_stale: false,
             select_when_shown: None,
+            edit: None,
         };
         tree.read_folder(PathBuf::new(), cx);
         tree
@@ -422,7 +478,9 @@ impl FileTree {
         if !std::mem::take(&mut self.rows_stale) {
             return;
         }
-        self.rows = Rc::new(flatten(&self.folders, &self.expanded));
+        let mut rows = flatten(&self.folders, &self.expanded);
+        self.place_edit(&mut rows);
+        self.rows = Rc::new(rows);
         if let Some(wanted) = &self.select_when_shown
             && let Some(ix) = self
                 .rows
@@ -457,8 +515,9 @@ impl FileTree {
         cx.notify();
     }
 
-    /// What a click does: folders open and close, files open in an editor.
-    pub fn activate(&mut self, path: &Path, cx: &mut Context<Self>) {
+    /// What a click does: folders open and close, files open in an editor,
+    /// which takes the keyboard if `focus`.
+    pub fn activate(&mut self, path: &Path, focus: bool, cx: &mut Context<Self>) {
         let Some(entry) = self.entry(path).cloned() else {
             return;
         };
@@ -466,7 +525,10 @@ impl FileTree {
         if entry.kind.is_dir() {
             self.toggle(path, cx);
         } else {
-            cx.emit(TreeEvent::Open(path.to_path_buf()));
+            cx.emit(TreeEvent::Open {
+                path: path.to_path_buf(),
+                focus,
+            });
         }
         cx.notify();
     }
@@ -554,11 +616,287 @@ impl FileTree {
         cx.notify();
     }
 
-    /// Asks the workspace to do `ask` with the selected entry, if any.
-    fn ask_about_selected(&mut self, ask: fn(PathBuf) -> TreeEvent, cx: &mut Context<Self>) {
-        if let Some(selected) = self.selected.clone() {
-            cx.emit(ask(selected));
+    /// Whether the keyboard is in the tree, or its name field.
+    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle.contains_focused(window, cx)
+    }
+
+    /// New File or New Folder: a name field at the top of the folder
+    /// [`Self::target_folder`] picks, opened if it's closed.
+    pub fn start_new(&mut self, kind: NewEntry, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.target_folder();
+        for open in folder.ancestors() {
+            self.expanded.insert(open.to_path_buf());
         }
+        self.read_shown(&folder, cx);
+        self.start_edit(EditAction::New(kind), folder, "", 0..0, window, cx);
+    }
+
+    /// Rename: the selected entry's name becomes a field, with the name
+    /// picked but not the extension, so typing replaces the name only.
+    pub fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.selected.as_ref().and_then(|p| self.entry(p)).cloned() else {
+            return;
+        };
+        // `.env` is all name; `main.rs` keeps `.rs`.
+        let end = match entry.name.rfind('.') {
+            Some(dot) if dot > 0 && !entry.kind.is_dir() => dot,
+            _ => entry.name.len(),
+        };
+        let folder = entry
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        self.start_edit(
+            EditAction::Rename(entry.path),
+            folder,
+            &entry.name,
+            0..end,
+            window,
+            cx,
+        );
+    }
+
+    fn start_edit(
+        &mut self,
+        action: EditAction,
+        folder: PathBuf,
+        text: &str,
+        pick: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // One being made can't be given up: its answer is on the way.
+        if self.edit.as_ref().is_some_and(|edit| edit.busy) {
+            return;
+        }
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new("", cx).compact();
+            input.set_text(text, cx);
+            input.select(pick, cx);
+            input
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            TextInputEvent::Submit => this.commit(window, cx),
+            TextInputEvent::Cancel => {
+                this.cancel_edit(cx);
+                window.focus(&this.focus_handle, cx);
+            }
+            TextInputEvent::Changed => this.check_edit(cx),
+        });
+        // As in VS Code, clicking away keeps what was typed, if it'll do.
+        // Switching to another app isn't clicking away: GPUI says focus
+        // left then too, and the field has it again on coming back.
+        let blur = cx.on_blur(&focus, window, |this, window, cx| {
+            let Some(edit) = &this.edit else { return };
+            if edit.busy || !window.is_window_active() {
+                return;
+            }
+            if edit.error.is_some() || matches!(this.typed(cx), Ok(None)) {
+                this.cancel_edit(cx);
+            } else {
+                this.commit(window, cx);
+            }
+        });
+        self.edit = Some(Edit {
+            action,
+            folder,
+            input,
+            original: text.to_string(),
+            error: None,
+            busy: false,
+            scroll_to: true,
+            _subscriptions: [events, blur],
+        });
+        window.focus(&focus, cx);
+        self.rows_stale = true;
+        cx.notify();
+    }
+
+    fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        if self.edit.take().is_some() {
+            self.rows_stale = true;
+            cx.notify();
+        }
+    }
+
+    /// The path the name typed gives, relative to the worktree: `None`
+    /// when nothing's typed, or a rename keeps the name it has.
+    fn typed(&self, cx: &App) -> Result<Option<PathBuf>, SharedString> {
+        let Some(edit) = &self.edit else {
+            return Ok(None);
+        };
+        let text = edit.input.read(cx).text();
+        let unchanged = matches!(edit.action, EditAction::Rename(_)) && text == edit.original;
+        if text.trim().is_empty() || unchanged {
+            return Ok(None);
+        }
+        let name = crate::file_ops::parse(text).map_err(SharedString::from)?;
+        let path = edit.folder.join(&name);
+        if let EditAction::Rename(from) = &edit.action
+            && *from == path
+        {
+            return Ok(None);
+        }
+        // What the folder holds says, without asking the disk, whether the
+        // name is taken; the workspace's make or rename checks again.
+        let first = name.components().next().map(|c| c.as_os_str());
+        let existing = match self.folders.get(&edit.folder) {
+            Some(Folder::Loaded(entries)) => entries
+                .iter()
+                .find(|e| Some(e.path.file_name().unwrap_or_default()) == first),
+            _ => None,
+        };
+        match existing {
+            Some(entry) if name.components().count() == 1 => {
+                Err(format!("{} already exists here.", entry.name).into())
+            }
+            Some(entry) if !entry.kind.is_dir() => {
+                Err(format!("{} is a file, so nothing can go in it.", entry.name).into())
+            }
+            _ => Ok(Some(path)),
+        }
+    }
+
+    /// Says, as it's typed, what's wrong with the name.
+    fn check_edit(&mut self, cx: &mut Context<Self>) {
+        let error = self.typed(cx).err();
+        let Some(edit) = &mut self.edit else { return };
+        if edit.error != error {
+            edit.input
+                .update(cx, |input, cx| input.set_invalid(error.is_some(), cx));
+            edit.error = error;
+            self.rows_stale = true;
+        }
+        cx.notify();
+    }
+
+    /// Enter: asks the workspace to make or rename it. Nothing typed, or a
+    /// rename to the same name, just closes the field.
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.as_ref().is_none_or(|edit| edit.busy) {
+            return;
+        }
+        let path = match self.typed(cx) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                self.cancel_edit(cx);
+                window.focus(&self.focus_handle, cx);
+                return;
+            }
+            Err(_) => return,
+        };
+        let Some(edit) = &mut self.edit else { return };
+        edit.busy = true;
+        cx.emit(match &edit.action {
+            EditAction::New(kind) => TreeEvent::Create { kind: *kind, path },
+            EditAction::Rename(from) => TreeEvent::Rename {
+                from: from.clone(),
+                to: path,
+            },
+        });
+        cx.notify();
+    }
+
+    /// The workspace's answer to [`TreeEvent::Create`] or
+    /// [`TreeEvent::Rename`]: what it made, shown selected, or why it
+    /// couldn't, said under the field to fix it. If the field was clicked
+    /// away from, there's none to fix: the reason goes to the workspace.
+    pub fn edit_finished(
+        &mut self,
+        result: Result<PathBuf, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(path) => {
+                self.cancel_edit(cx);
+                self.reveal(&path, cx);
+            }
+            Err(error) => {
+                let focused = self
+                    .edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.input.read(cx).focus_handle(cx).is_focused(window));
+                match &mut self.edit {
+                    Some(edit) if focused => {
+                        edit.busy = false;
+                        edit.input
+                            .update(cx, |input, cx| input.set_invalid(true, cx));
+                        edit.error = Some(error.into());
+                        self.rows_stale = true;
+                        cx.notify();
+                    }
+                    _ => {
+                        self.cancel_edit(cx);
+                        cx.emit(TreeEvent::Failed(error));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Puts the name field's rows among `rows`: a new entry's at the top
+    /// of its folder, a rename's error under the row renamed. A field whose
+    /// folder or entry has gone goes too.
+    fn place_edit(&mut self, rows: &mut Vec<Row>) {
+        let Some(edit) = &mut self.edit else { return };
+        let at = match &edit.action {
+            EditAction::New(_) if edit.folder.as_os_str().is_empty() => Some((0, 0)),
+            EditAction::New(_) => rows
+                .iter()
+                .position(|row| row_path(row) == Some(&edit.folder))
+                .map(|ix| (ix + 1, row_depth(&rows[ix]) + 1)),
+            EditAction::Rename(from) => rows
+                .iter()
+                .position(|row| row_path(row) == Some(from))
+                .map(|ix| (ix, row_depth(&rows[ix]))),
+        };
+        let Some((mut ix, depth)) = at else {
+            if !edit.busy {
+                self.edit = None;
+            }
+            return;
+        };
+        if matches!(edit.action, EditAction::New(_)) {
+            rows.insert(ix, Row::Edit { depth });
+        }
+        if std::mem::take(&mut edit.scroll_to) {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+        if let Some(message) = &edit.error {
+            ix += 1;
+            rows.insert(
+                ix,
+                Row::EditError {
+                    depth,
+                    message: message.clone(),
+                },
+            );
+        }
+    }
+
+    /// The name field's row: the icon of what's typed, and the field.
+    fn render_edit(&self, ix: usize, depth: usize, cx: &App) -> gpui::AnyElement {
+        let Some(edit) = &self.edit else {
+            return div().into_any_element();
+        };
+        let folder = match &edit.action {
+            EditAction::New(kind) => *kind == NewEntry::Folder,
+            EditAction::Rename(path) => self.entry(path).is_some_and(|e| e.kind.is_dir()),
+        };
+        let typed = edit.folder.join(edit.input.read(cx).text().trim());
+        tree_row(("tree-edit", ix), depth)
+            .child(tree_chevron(folder.then_some(false)))
+            .child(if folder {
+                file_icons::folder_icon(&typed, false)
+            } else {
+                file_icons::file_icon(&typed)
+            })
+            .child(edit.input.clone())
+            .into_any_element()
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -656,15 +994,29 @@ impl FileTree {
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
         let focused = self.focus_handle.is_focused(window);
+        let renaming = self.edit.as_ref().and_then(|edit| match &edit.action {
+            EditAction::Rename(path) => Some(path),
+            EditAction::New(_) => None,
+        });
         range
             .filter_map(|ix| self.rows.get(ix).map(|row| (ix, row)))
             .map(|(ix, row)| {
-                let depth = match row {
-                    Row::Entry { depth, .. } | Row::Error { depth, .. } => *depth,
-                };
+                let depth = row_depth(row);
                 let base = tree_row(("tree-row", ix), depth);
                 match row {
                     Row::Error { message, .. } => base
+                        .text_color(theme::red())
+                        .text_xs()
+                        .child(div().truncate().child(message.clone()))
+                        .into_any_element(),
+                    Row::Edit { .. } => self.render_edit(ix, depth, cx),
+                    Row::Entry { entry, .. } if renaming == Some(&entry.path) => {
+                        self.render_edit(ix, depth, cx)
+                    }
+                    // In line with the field's text: past the chevron and
+                    // icon, and the field's own border and padding.
+                    Row::EditError { message, .. } => base
+                        .pl(px(10. + depth as f32 * 12. + 40.))
                         .text_color(theme::red())
                         .text_xs()
                         .child(div().truncate().child(message.clone()))
@@ -682,67 +1034,73 @@ impl FileTree {
                         let path = entry.path.clone();
                         let full = self.root.join(&entry.path);
                         let name: SharedString = entry.name.clone().into();
-                        base.cursor_pointer()
-                            .when(selected, |el| {
-                                el.bg(if focused {
-                                    theme::selected()
-                                } else {
-                                    theme::hover()
-                                })
+                        let selector = entry.path.clone();
+                        base.debug_selector(move || {
+                            format!("tree-row-{}", selector.to_string_lossy())
+                        })
+                        .cursor_pointer()
+                        .when(selected, |el| {
+                            el.bg(if focused {
+                                theme::selected()
+                            } else {
+                                theme::hover()
                             })
-                            .when(!selected, |el| el.hover(|s| s.bg(theme::hover())))
-                            .child(tree_chevron(entry.kind.is_dir().then_some(*expanded)))
-                            .child(
-                                if entry.kind.is_dir() {
-                                    file_icons::folder_icon(&entry.path, *expanded)
-                                } else {
-                                    file_icons::file_icon(&entry.path)
-                                }
-                                // Ignored files are dimmed, icon and all, as in VS Code.
-                                .when(entry.ignored, |icon| icon.opacity(0.5)),
-                            )
-                            .child(
+                        })
+                        .when(!selected, |el| el.hover(|s| s.bg(theme::hover())))
+                        .child(tree_chevron(entry.kind.is_dir().then_some(*expanded)))
+                        .child(
+                            if entry.kind.is_dir() {
+                                file_icons::folder_icon(&entry.path, *expanded)
+                            } else {
+                                file_icons::file_icon(&entry.path)
+                            }
+                            // Ignored files are dimmed, icon and all, as in VS Code.
+                            .when(entry.ignored, |icon| icon.opacity(0.5)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(color)
+                                .child(name.clone()),
+                        )
+                        .when(matches!(entry.kind, Kind::Link { .. }), |el| {
+                            el.child(Icon::Link.sized(px(12.), theme::faint()))
+                        })
+                        .when_some(status.filter(|_| entry.kind != Kind::Dir), |el, status| {
+                            el.child(div().flex_1()).child(
                                 div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(color)
-                                    .child(name.clone()),
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(status_color(status))
+                                    .child(status.letter()),
                             )
-                            .when(matches!(entry.kind, Kind::Link { .. }), |el| {
-                                el.child(Icon::Link.sized(px(12.), theme::faint()))
+                        })
+                        .on_mouse_down(MouseButton::Left, {
+                            let path = entry.path.clone();
+                            cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.focus_handle, cx);
+                                this.selected = Some(path.clone());
+                                cx.notify();
                             })
-                            .when_some(status.filter(|_| entry.kind != Kind::Dir), |el, status| {
-                                el.child(div().flex_1()).child(
-                                    div()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(status_color(status))
-                                        .child(status.letter()),
-                                )
+                        })
+                        // A right click picks the row the menu acts on.
+                        .on_mouse_down(MouseButton::Right, {
+                            let path = entry.path.clone();
+                            cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.focus_handle, cx);
+                                this.select_when_shown = None;
+                                this.selected = Some(path.clone());
+                                cx.notify();
                             })
-                            .on_mouse_down(MouseButton::Left, {
-                                let path = entry.path.clone();
-                                cx.listener(move |this, _, window, cx| {
-                                    window.focus(&this.focus_handle, cx);
-                                    this.selected = Some(path.clone());
-                                    cx.notify();
-                                })
-                            })
-                            // A right click picks the row the menu acts on.
-                            .on_mouse_down(MouseButton::Right, {
-                                let path = entry.path.clone();
-                                cx.listener(move |this, _, window, cx| {
-                                    window.focus(&this.focus_handle, cx);
-                                    this.select_when_shown = None;
-                                    this.selected = Some(path.clone());
-                                    cx.notify();
-                                })
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| this.activate(&path, cx)))
-                            .on_drag(DraggedFile(full), move |_, _, _, cx| {
-                                cx.new(|_| DragLabel(name.clone()))
-                            })
-                            .into_any_element()
+                        })
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                            this.activate(&path, event.click_count() > 1, cx)
+                        }))
+                        .on_drag(DraggedFile(full), move |_, _, _, cx| {
+                            cx.new(|_| DragLabel(name.clone()))
+                        })
+                        .into_any_element()
                     }
                 }
             })
@@ -759,6 +1117,62 @@ impl FileTree {
             .map(|row| match row {
                 Row::Entry { depth, entry, .. } => format!("{}{}", "  ".repeat(*depth), entry.name),
                 Row::Error { depth, message } => format!("{}{message}", "  ".repeat(*depth)),
+                Row::Edit { .. } | Row::EditError { .. } => unreachable!(),
+            })
+            .collect()
+    }
+
+    /// The name field, if one's open: its text, what's picked in it, and
+    /// what's wrong with it.
+    pub fn editing(&self, cx: &App) -> Option<(String, String, Option<String>)> {
+        let edit = self.edit.as_ref()?;
+        let input = edit.input.read(cx);
+        Some((
+            input.text().to_string(),
+            input.selected_text().to_string(),
+            edit.error.as_ref().map(|e| e.to_string()),
+        ))
+    }
+
+    /// Types `text` into the name field, as if it were typed.
+    pub fn type_in_field(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(edit) = &self.edit {
+            edit.input.update(cx, |input, cx| input.set_text(text, cx));
+            self.check_edit(cx);
+        }
+    }
+
+    pub fn cancel_field(&mut self, cx: &mut Context<Self>) {
+        self.cancel_edit(cx);
+    }
+
+    /// The rows as drawn, name field and all, as `outline` gives them;
+    /// the field shows as `[text]`.
+    pub fn drawn(&mut self, cx: &App) -> Vec<String> {
+        self.rows_stale = true;
+        self.sync_rows();
+        self.rows
+            .iter()
+            .map(|row| {
+                let (depth, text) = match row {
+                    Row::Entry { depth, entry, .. } => match &self.edit {
+                        Some(Edit {
+                            action: EditAction::Rename(path),
+                            input,
+                            ..
+                        }) if *path == entry.path => {
+                            (*depth, format!("[{}]", input.read(cx).text()))
+                        }
+                        _ => (*depth, entry.name.clone()),
+                    },
+                    Row::Error { depth, message } => (*depth, message.to_string()),
+                    Row::Edit { depth } => (
+                        *depth,
+                        format!("[{}]", self.edit.as_ref().unwrap().input.read(cx).text()),
+                    ),
+                    Row::EditError { depth, message } => (*depth, format!("! {message}")),
+                };
+                format!("{}{text}", "  ".repeat(depth))
             })
             .collect()
     }
@@ -786,7 +1200,13 @@ impl Render for FileTree {
         self.sync_rows();
         div()
             .id("file-tree")
-            .key_context("FileTree")
+            // While a name is typed, the tree's keys (arrows, F2, Delete)
+            // are the field's, not the tree's.
+            .key_context(if self.edit.is_some() {
+                "FileTreeEditing"
+            } else {
+                "FileTree"
+            })
             .track_focus(&self.focus_handle)
             .size_full()
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(true, cx)))
@@ -795,40 +1215,33 @@ impl Render for FileTree {
             .on_action(cx.listener(|this, _: &Expand, _, cx| this.expand(cx)))
             .on_action(cx.listener(|this, _: &Activate, _, cx| {
                 if let Some(path) = this.selected.clone() {
-                    this.activate(&path, cx);
+                    this.activate(&path, true, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
-            .on_action(cx.listener(|this, _: &NewFile, _, cx| {
-                let folder = this.target_folder();
-                cx.emit(TreeEvent::Create {
-                    kind: NewEntry::File,
-                    folder,
-                });
+            .on_action(cx.listener(|this, _: &NewFile, window, cx| {
+                this.start_new(NewEntry::File, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &NewFolder, _, cx| {
-                let folder = this.target_folder();
-                cx.emit(TreeEvent::Create {
-                    kind: NewEntry::Folder,
-                    folder,
-                });
+            .on_action(cx.listener(|this, _: &NewFolder, window, cx| {
+                this.start_new(NewEntry::Folder, window, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &Rename, _, cx| {
-                    this.ask_about_selected(TreeEvent::Rename, cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|this, _: &Delete, _, cx| {
-                    this.ask_about_selected(TreeEvent::Delete, cx)
-                }),
-            )
+            .on_action(cx.listener(|this, _: &Rename, window, cx| this.start_rename(window, cx)))
+            .on_action(cx.listener(|this, _: &Delete, _, cx| {
+                if let Some(selected) = this.selected.clone() {
+                    cx.emit(TreeEvent::Delete(selected));
+                }
+            }))
             // Any press here selects nothing first; a row's own handler,
             // which runs after, selects it. So a press on the empty space
             // below the rows leaves nothing selected, and New File goes at
             // the top.
+            // While a name is typed, a click away from it makes it, and
+            // the selection is left for when that's done.
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                if this.edit.is_some() {
+                    return;
+                }
                 this.selected = None;
                 this.select_when_shown = None;
                 cx.notify();
@@ -856,13 +1269,13 @@ impl Render for FileTree {
                         .read_from_clipboard()
                         .is_some_and(|item| !clipboard_files(&item).is_empty());
                     menu.action_context(focus.clone())
-                        .menu("New File…", Box::new(NewFile))
-                        .menu("New Folder…", Box::new(NewFolder))
+                        .menu("New File", Box::new(NewFile))
+                        .menu("New Folder", Box::new(NewFolder))
                         .separator()
                         .menu_with_enable("Copy", Box::new(Copy), selected)
                         .menu_with_enable("Paste", Box::new(Paste), files)
                         .separator()
-                        .menu_with_enable("Rename…", Box::new(Rename), selected)
+                        .menu_with_enable("Rename", Box::new(Rename), selected)
                         .menu_with_enable(
                             format!("Move to {}", crate::file_ops::TRASH),
                             Box::new(Delete),
@@ -906,7 +1319,16 @@ pub fn status_color(status: FileStatus) -> gpui::Hsla {
 fn row_path(row: &Row) -> Option<&PathBuf> {
     match row {
         Row::Entry { entry, .. } => Some(&entry.path),
-        Row::Error { .. } => None,
+        Row::Error { .. } | Row::Edit { .. } | Row::EditError { .. } => None,
+    }
+}
+
+fn row_depth(row: &Row) -> usize {
+    match row {
+        Row::Entry { depth, .. }
+        | Row::Error { depth, .. }
+        | Row::Edit { depth }
+        | Row::EditError { depth, .. } => *depth,
     }
 }
 
@@ -1187,6 +1609,7 @@ mod tests {
             .map(|row| match row {
                 Row::Entry { depth, entry, .. } => (*depth, entry.path.display().to_string()),
                 Row::Error { depth, message } => (*depth, message.to_string()),
+                Row::Edit { .. } | Row::EditError { .. } => unreachable!(),
             })
             .collect();
         let expected: Vec<(usize, String)> = [

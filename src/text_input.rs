@@ -346,6 +346,11 @@ pub struct TextInput {
     last_line: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     selecting: bool,
+    /// Sized to sit in a tree row, in the font around it, rather than as
+    /// a dialog's field.
+    compact: bool,
+    /// What's typed won't do: the border says so.
+    invalid: bool,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -367,6 +372,21 @@ impl TextInput {
             last_line: None,
             last_bounds: None,
             selecting: false,
+            compact: false,
+            invalid: false,
+        }
+    }
+
+    /// A field for a tree row, such as a file's name being typed in place.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    pub fn set_invalid(&mut self, invalid: bool, cx: &mut Context<Self>) {
+        if self.invalid != invalid {
+            self.invalid = invalid;
+            cx.notify();
         }
     }
 
@@ -586,19 +606,27 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .flex()
             .items_center()
-            .h(px(32.))
-            .px_2()
-            .rounded_md()
             .border_1()
-            .border_color(if focused {
+            .border_color(if self.invalid {
+                theme::red()
+            } else if focused {
                 theme::accent()
             } else {
                 theme::border()
             })
             .bg(theme::terminal_bg())
-            .font_family(theme::MONO_FONT)
-            .text_sm()
             .text_color(theme::text())
+            .map(|el| {
+                if self.compact {
+                    el.flex_1().min_w_0().h(px(20.)).px_1().rounded_sm()
+                } else {
+                    el.h(px(32.))
+                        .px_2()
+                        .rounded_md()
+                        .font_family(theme::MONO_FONT)
+                        .text_sm()
+                }
+            })
             .child(TextElement { input: cx.entity() })
     }
 }

@@ -718,8 +718,8 @@ async fn the_file_tree_shows_the_worktree_as_it_changes(cx: &mut TestAppContext)
     assert!(!tree.read_with(&cx, |t, _| t.is_ignored("src")));
 
     // Clicking a folder opens it; ignored folders open too, dimmed inside.
-    tree.update(&mut cx, |t, cx| t.activate(Path::new("src"), cx));
-    tree.update(&mut cx, |t, cx| t.activate(Path::new("target"), cx));
+    tree.update(&mut cx, |t, cx| t.activate(Path::new("src"), false, cx));
+    tree.update(&mut cx, |t, cx| t.activate(Path::new("target"), false, cx));
     wait_for(&mut cx, "the folders to open", |cx| {
         outline(cx)
             == [
@@ -763,9 +763,15 @@ async fn the_file_tree_shows_the_worktree_as_it_changes(cx: &mut TestAppContext)
     );
 
     // Clicking a file opens it in a tab; clicking it again shows that tab.
-    tree.update(&mut cx, |t, cx| t.activate(Path::new("src/main.rs"), cx));
-    tree.update(&mut cx, |t, cx| t.activate(Path::new("README.md"), cx));
-    tree.update(&mut cx, |t, cx| t.activate(Path::new("src/main.rs"), cx));
+    tree.update(&mut cx, |t, cx| {
+        t.activate(Path::new("src/main.rs"), false, cx)
+    });
+    tree.update(&mut cx, |t, cx| {
+        t.activate(Path::new("README.md"), false, cx)
+    });
+    tree.update(&mut cx, |t, cx| {
+        t.activate(Path::new("src/main.rs"), false, cx)
+    });
     cx.run_until_parked();
     assert_eq!(tab_kinds(&workspace, &worktree, &mut cx), "EE");
     workspace.read_with(&cx, |w, cx| {
@@ -1283,6 +1289,57 @@ async fn go_to_file_finds_and_opens_files_in_the_selected_worktree(cx: &mut Test
     });
 }
 
+/// GPUI works out hover once to prepare a frame and again to paint it, with
+/// the mouse's hit test redone in between. A tab sliding under a still mouse
+/// is hovered in one and not the other, so hover may only make things on a
+/// tab visible or invisible: one it showed would be painted unprepared, and
+/// that aborts the app.
+#[gpui::test]
+async fn tabs_sliding_under_the_mouse_never_crash(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let env = "a-much-longer-name.env";
+    for name in ["a", "b", env] {
+        fs::write(root.join(name), "x\n").unwrap();
+    }
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(root.clone(), window, cx);
+        w.open_file(&root, Path::new("a"), window, cx);
+        w.open_file(&root, Path::new(env), window, cx);
+    });
+    let editor = workspace.read_with(&cx, |w, _| {
+        w.sessions[&root].editors().nth(1).unwrap().clone()
+    });
+    wait_for(&mut cx, "the editable file", |cx| {
+        editor.read_with(cx, |e, _| e.state().is_some())
+    });
+    cx.simulate_input("unsaved ");
+    wait_for(&mut cx, "the edit", |cx| {
+        editor.read_with(cx, |e, _| e.is_dirty())
+    });
+
+    // The first tab shown, and the unsaved one after it under the mouse.
+    workspace.update_in(&mut cx, |w, window, cx| w.activate(&root, 0, window, cx));
+    cx.run_until_parked();
+    let tab = cx.debug_bounds("tab-1").expect("the unsaved tab");
+    let mouse = gpui::point(tab.right() - gpui::px(4.), tab.center().y);
+    cx.simulate_mouse_move(mouse, None, gpui::Modifiers::none());
+    cx.run_until_parked();
+
+    // A tab opened after the shown one slides the unsaved tab right, and it
+    // is still under the mouse.
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.open_file(&root, Path::new("b"), window, cx)
+    });
+    cx.run_until_parked();
+    let moved = cx.debug_bounds("tab-2").expect("the unsaved tab, moved");
+    assert!(
+        moved.left() > tab.left() && moved.contains(&mouse),
+        "{moved:?}"
+    );
+}
+
 #[gpui::test]
 async fn a_close_save_keeps_edits_made_after_the_snapshot(cx: &mut TestAppContext) {
     let (dir, root) = repo();
@@ -1332,6 +1389,8 @@ async fn files_are_made_renamed_and_trashed_from_the_tree(cx: &mut TestAppContex
     run_git(&root, &["add", "."]);
     run_git(&root, &["commit", "-qm", "code"]);
     let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    // Focus leaving the name field counts only in the active window.
+    cx.update(|window, _| window.activate_window());
     let workspace = window.root(&mut cx).unwrap();
     workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
     wait_for(&mut cx, "load", |cx| {
@@ -1354,20 +1413,9 @@ async fn files_are_made_renamed_and_trashed_from_the_tree(cx: &mut TestAppContex
             tree.read_with(cx, |t, _| t.selected() == Some(Path::new(path)))
         }
     };
-    // The name dialog, as text typed, what's picked in it, and its error.
-    let dialog = |cx: &mut VisualTestContext| {
-        workspace.read_with(cx, |w, cx| match &w.modal {
-            Some(Modal::Name { input, error, .. }) => {
-                let input = input.read(cx);
-                Some((
-                    input.text().to_string(),
-                    input.selected_text().to_string(),
-                    error.as_ref().map(|e| e.to_string()),
-                ))
-            }
-            _ => None,
-        })
-    };
+    // The name field, as text typed, what's picked in it, and its error.
+    let field = |cx: &mut VisualTestContext| tree.read_with(cx, |t, cx| t.editing(cx));
+    let drawn = |cx: &mut VisualTestContext| tree.update(cx, |t, cx| t.drawn(cx));
     let editor_paths = |cx: &mut VisualTestContext| -> Vec<PathBuf> {
         workspace.read_with(cx, |w, cx| {
             w.sessions[&main]
@@ -1384,62 +1432,107 @@ async fn files_are_made_renamed_and_trashed_from_the_tree(cx: &mut TestAppContex
         tree.read_with(cx, |t, _| t.outline().contains(&"src".to_string()))
     });
 
-    // New File with a folder selected starts in it, and opens what it made.
+    // New File with a closed folder selected opens it, with an empty field
+    // at its top: only the name is typed. The new file opens in a tab.
     focus_tree(&mut cx);
     tree.update(&mut cx, |t, _| t.select(Some("src")));
     cx.dispatch_action(NewFile);
-    assert_eq!(dialog(&mut cx), Some(("src/".into(), String::new(), None)));
+    assert_eq!(field(&mut cx), Some((String::new(), String::new(), None)));
+    wait_for(&mut cx, "src to open", |cx| {
+        drawn(cx).contains(&"  main.rs".into())
+    });
+    assert_eq!(drawn(&mut cx)[..2], ["src", "  []"]);
+    assert!(workspace.read_with(&cx, |w, _| w.modal.is_none()));
     cx.simulate_input("lib.rs");
     cx.simulate_keystrokes("enter");
     wait_for(&mut cx, "the new file", shown("src/lib.rs"));
-    assert!(dialog(&mut cx).is_none());
+    assert!(field(&mut cx).is_none());
     assert!(main.join("src/lib.rs").is_file());
     assert_eq!(editor_paths(&mut cx), [main.join("src/lib.rs")]);
 
-    // A name that's taken, or a path out of the worktree, is said in the
-    // dialog, which stays to fix it.
+    // A taken name is said under the field as it's typed, and Enter does
+    // nothing until it's fixed; Esc gives up.
     focus_tree(&mut cx);
     tree.update(&mut cx, |t, _| t.select(Some("src")));
     cx.dispatch_action(NewFile);
     cx.simulate_input("main.rs");
+    assert_eq!(
+        field(&mut cx).and_then(|(_, _, e)| e).as_deref(),
+        Some("main.rs already exists here.")
+    );
+    assert!(drawn(&mut cx).contains(&"  ! main.rs already exists here.".into()));
     cx.simulate_keystrokes("enter");
-    wait_for(&mut cx, "the error", |cx| {
-        dialog(cx).is_some_and(|(_, _, e)| e.is_some_and(|e| e.contains("already exists")))
-    });
+    cx.run_until_parked();
+    assert!(field(&mut cx).is_some());
     assert_eq!(
         fs::read_to_string(main.join("src/main.rs")).unwrap(),
         "fn main() {}\n"
     );
     cx.simulate_keystrokes("escape");
-    focus_tree(&mut cx);
+    assert!(field(&mut cx).is_none());
+    assert!(!drawn(&mut cx).iter().any(|row| row.contains('[')));
+
+    // So is `..`, which would leave the folder.
     tree.update(&mut cx, |t, _| t.select(None));
     cx.dispatch_action(NewFile);
     cx.simulate_input("../outside.txt");
+    assert!(field(&mut cx).is_some_and(|(_, _, e)| e.is_some_and(|e| e.contains("`..`"))));
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    assert!(dialog(&mut cx).is_some_and(|(_, _, e)| e.is_some_and(|e| e.contains("inside"))));
     assert!(!dir.path().join("outside.txt").exists());
     cx.simulate_keystrokes("escape");
 
-    // New Folder with nothing selected starts at the top, and makes the
-    // folders a path needs.
-    focus_tree(&mut cx);
+    // What only the disk can say, that a name differing in case is taken
+    // on a disk that ignores case, is said under the field too.
+    if cfg!(target_os = "macos") {
+        tree.update(&mut cx, |t, _| t.select(Some("src")));
+        cx.dispatch_action(NewFile);
+        cx.simulate_input("MAIN.rs");
+        assert_eq!(field(&mut cx).and_then(|(_, _, e)| e), None);
+        cx.simulate_keystrokes("enter");
+        wait_for(&mut cx, "the disk's answer", |cx| {
+            field(cx).is_some_and(|(_, _, e)| e.is_some_and(|e| e.contains("already exists")))
+        });
+        cx.simulate_keystrokes("escape");
+    }
+
+    // Clicking away from an empty field gives up; from a name, makes it,
+    // folders and all, without opening anything.
     tree.update(&mut cx, |t, _| t.select(None));
     cx.dispatch_action(NewFolder);
-    assert_eq!(dialog(&mut cx), Some((String::new(), String::new(), None)));
+    assert_eq!(drawn(&mut cx)[0], "[]");
+    // Focus leaving is told from one drawn frame to the next, and the
+    // field is always drawn before it can be clicked away from.
+    cx.run_until_parked();
+    focus_tree(&mut cx);
+    cx.run_until_parked();
+    assert!(field(&mut cx).is_none());
+    cx.dispatch_action(NewFolder);
     cx.simulate_input("docs/drafts");
-    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    // Switching to another app and back isn't clicking away.
+    cx.deactivate_window();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert_eq!(
+        field(&mut cx).map(|(text, ..)| text).as_deref(),
+        Some("docs/drafts")
+    );
+    assert!(!main.join("docs").exists());
+    focus_tree(&mut cx);
     wait_for(&mut cx, "the new folder", shown("docs/drafts"));
     assert!(main.join("docs/drafts").is_dir());
+    assert_eq!(editor_paths(&mut cx), [main.join("src/lib.rs")]);
 
-    // Rename picks the name but not the extension; the open tab follows.
+    // Rename turns the row into a field with the name picked but not the
+    // extension; the open tab follows.
     let rename = "f2";
     tree.update(&mut cx, |t, _| t.select(Some("src/lib.rs")));
     cx.simulate_keystrokes(rename);
-    assert_eq!(
-        dialog(&mut cx),
-        Some(("src/lib.rs".into(), "lib".into(), None))
-    );
+    assert_eq!(field(&mut cx), Some(("lib.rs".into(), "lib".into(), None)));
+    assert!(drawn(&mut cx).contains(&"  [lib.rs]".into()));
     cx.simulate_input("core");
     cx.simulate_keystrokes("enter");
     wait_for(&mut cx, "the renamed file", shown("src/core.rs"));
@@ -1454,8 +1547,8 @@ async fn files_are_made_renamed_and_trashed_from_the_tree(cx: &mut TestAppContex
     tree.update(&mut cx, |t, _| t.select(Some("src/terminal")));
     cx.simulate_keystrokes(rename);
     assert_eq!(
-        dialog(&mut cx),
-        Some(("src/terminal".into(), "terminal".into(), None))
+        field(&mut cx),
+        Some(("terminal".into(), "terminal".into(), None))
     );
     cx.simulate_input("term");
     cx.simulate_keystrokes("enter");
@@ -1469,6 +1562,59 @@ async fn files_are_made_renamed_and_trashed_from_the_tree(cx: &mut TestAppContex
         "mod keys;\n"
     );
 
+    // A click opens a file and leaves the keyboard in the tree, so it can
+    // be renamed (Enter on a Mac, F2 everywhere) or deleted from there.
+    let tree_focused = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| tree.read(cx).contains_focus(window, cx))
+    };
+    let shown_tab = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, cx| match w.sessions[&main].active_item() {
+            Some(Item::Editor(editor)) => Some(editor.read(cx).path().to_path_buf()),
+            _ => None,
+        })
+    };
+    cx.run_until_parked();
+    let row = cx
+        .debug_bounds("tree-row-src/core.rs")
+        .expect("the file's row")
+        .center();
+    workspace.update_in(&mut cx, |w, window, cx| w.activate(&main, 1, window, cx));
+    cx.simulate_click(row, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(shown_tab(&mut cx), Some(main.join("src/core.rs")));
+    assert!(tree_focused(&mut cx));
+    assert!(shown("src/core.rs")(&mut cx));
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "enter"
+    } else {
+        "f2"
+    });
+    assert_eq!(
+        field(&mut cx),
+        Some(("core.rs".into(), "core".into(), None))
+    );
+    cx.simulate_keystrokes("escape");
+    assert!(tree_focused(&mut cx) && shown("src/core.rs")(&mut cx));
+
+    // A double click gives the keyboard to the editor.
+    cx.simulate_click(row, gpui::Modifiers::none());
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: row,
+        modifiers: gpui::Modifiers::none(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: row,
+        modifiers: gpui::Modifiers::none(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+    });
+    cx.run_until_parked();
+    assert_eq!(shown_tab(&mut cx), Some(main.join("src/core.rs")));
+    assert!(!tree_focused(&mut cx));
+
     // Delete asks first; Cancel keeps it. Moving it to the Trash closes its
     // tab, which held no edits.
     let delete = if cfg!(target_os = "macos") {
@@ -1476,6 +1622,7 @@ async fn files_are_made_renamed_and_trashed_from_the_tree(cx: &mut TestAppContex
     } else {
         "delete"
     };
+    focus_tree(&mut cx);
     tree.update(&mut cx, |t, _| t.select(Some("src/core.rs")));
     cx.simulate_keystrokes(delete);
     cx.simulate_prompt_answer("Cancel");
@@ -2111,32 +2258,36 @@ fn screenshots() {
         assert_eq!(tree.read(cx).target_folder(), PathBuf::new());
     });
 
-    // New File in `src`, with a path typed; then Rename, the name picked.
+    // New File in `src`, typed in place; a taken name, said under it;
+    // then Rename, the name picked.
+    for (typed, shot) in [("retry.ts", "1-new-file"), ("sync.ts", "1-new-file-taken")] {
+        let sync = editor_sync.clone();
+        update(&mut cx, &mut |w, window, cx| {
+            let tree = w.sessions[&sync].tree.as_ref().unwrap().0.clone();
+            tree.update(cx, |t, cx| {
+                t.select(Some("src"));
+                t.start_new(NewEntry::File, window, cx);
+                t.type_in_field(typed, cx);
+            });
+        });
+        wait(&mut cx, 300);
+        shoot(&mut cx, shot);
+    }
     let sync = editor_sync.clone();
     update(&mut cx, &mut |w, window, cx| {
         let tree = w.sessions[&sync].tree.as_ref().unwrap().0.clone();
-        tree.update(cx, |t, _| t.select(Some("src")));
-        w.new_entry(NewEntry::File, window, cx);
-        if let Some(Modal::Name { input, .. }) = &w.modal {
-            input.update(cx, |i, cx| i.set_text("src/utils/retry.ts", cx));
-        }
-    });
-    wait(&mut cx, 300);
-    shoot(&mut cx, "1-new-file");
-    let sync = editor_sync.clone();
-    update(&mut cx, &mut |w, window, cx| {
-        w.close_modal(window, cx);
-        w.ask_name(
-            sync.clone(),
-            NameAction::Rename("src/sync.ts".into()),
-            Path::new("src/sync.ts"),
-            window,
-            cx,
-        );
+        tree.update(cx, |t, cx| {
+            t.select(Some("src/sync.ts"));
+            t.start_rename(window, cx);
+        });
     });
     wait(&mut cx, 300);
     shoot(&mut cx, "1-rename");
-    update(&mut cx, &mut |w, window, cx| w.close_modal(window, cx));
+    let sync = editor_sync.clone();
+    update(&mut cx, &mut |w, _, cx| {
+        let tree = w.sessions[&sync].tree.as_ref().unwrap().0.clone();
+        tree.update(cx, |t, cx| t.cancel_field(cx));
+    });
     wait(&mut cx, 200);
 
     update(&mut cx, &mut |w, window, cx| {
@@ -2169,6 +2320,12 @@ fn screenshots() {
     });
     wait(&mut cx, 400);
     shoot(&mut cx, "2-editor");
+    // Over the unsaved tab, its dot turns into ×.
+    mouse_to(&mut cx, 570., 85.);
+    wait(&mut cx, 200);
+    shoot(&mut cx, "2-editor-unsaved-hover");
+    mouse_to(&mut cx, 700., 600.);
+    wait(&mut cx, 200);
     for (file, shot) in [
         ("seed.py", "2-editor-python"),
         ("CLAUDE.md", "2-editor-markdown"),

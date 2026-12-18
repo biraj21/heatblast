@@ -1,1 +1,7 @@
 /target
+
+__pycache__
+
+*.local
+
+*.env

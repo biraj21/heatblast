@@ -39,6 +39,7 @@ icons! {
     EllipsisVertical => "ellipsis-vertical",
     FilePlus => "file-plus",
     Files => "files",
+    FolderOpen => "folder-open",
     FolderPlus => "folder-plus",
     GitBranch => "git-branch",
     // Lucide's `history`, renamed.

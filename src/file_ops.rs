@@ -1,9 +1,9 @@
 //! Making, renaming and deleting files from the FILES panel.
 //!
-//! - What's typed is a path inside the worktree, such as `src/notes.md`,
-//!   checked by [`parse`] before anything is touched: it can't leave the
-//!   worktree or go into `.git`. Folders it names that aren't there yet
-//!   are made.
+//! - What's typed is a name in the folder it's typed in, or a path below
+//!   it such as `drafts/notes.md`, checked by [`parse`] before anything is
+//!   touched: it can't go up out of that folder or into `.git`. Folders it
+//!   names that aren't there yet are made.
 //! - Nothing that exists is ever replaced. A new file or folder is made
 //!   only if its name is free, and a rename fails rather than overwrite,
 //!   in one step where the system can ([`crate::copy::rename_new`]). A
@@ -27,7 +27,8 @@ pub const TRASH: &str = if cfg!(windows) {
     "Trash"
 };
 
-/// What's typed in a name field, as a path inside the worktree.
+/// A name typed in the file tree, as a path below the folder it's typed
+/// in: `a/b.md` makes `a` there too, but `..` can't leave it.
 pub fn parse(typed: &str) -> Result<PathBuf, &'static str> {
     let mut path = PathBuf::new();
     for component in Path::new(typed.trim()).components() {
@@ -37,9 +38,9 @@ pub fn parse(typed: &str) -> Result<PathBuf, &'static str> {
             }
             Component::Normal(name) => path.push(name),
             Component::CurDir => {}
-            Component::ParentDir => return Err("Keep it inside the worktree: no `..`."),
+            Component::ParentDir => return Err("A name can't go up a folder with `..`."),
             Component::RootDir | Component::Prefix(_) => {
-                return Err("Type a path inside the worktree, such as src/notes.md.");
+                return Err("A name can't start with `/`.");
             }
         }
     }

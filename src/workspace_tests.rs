@@ -1,0 +1,1750 @@
+//! Drives the real workspace the way a person would: add a project, share a
+//! file, create a worktree, type into its terminal, review its changes.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+
+use super::*;
+use crate::git::tests::{git as run_git, repo};
+
+fn open(
+    cx: &mut TestAppContext,
+    config_path: PathBuf,
+) -> (WindowHandle<Workspace>, VisualTestContext) {
+    cx.executor().allow_parking();
+    cx.update(crate::init);
+    let window = cx.add_window(move |window, cx| Workspace::new(config_path, window, cx));
+    let cx = VisualTestContext::from_window(window.into(), cx);
+    (window, cx)
+}
+
+/// Lets background work (Git, the PTY thread, file events) finish, polling
+/// real time. The app's timers run on the test's clock, which moves on as
+/// much as real time does, so the file watcher's settling delay passes. In
+/// the 20 seconds allowed the clock never reaches the 30-second poll, so
+/// nothing here passes because of the poll.
+fn wait_for(
+    cx: &mut VisualTestContext,
+    what: &str,
+    mut done: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let started = Instant::now();
+    let step = Duration::from_millis(25);
+    loop {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(step);
+        cx.executor().advance_clock(step);
+    }
+}
+
+fn selected_terminals(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Vec<Entity<TerminalView>> {
+    workspace.read_with(cx, |w, _| {
+        w.selected
+            .as_ref()
+            .and_then(|s| w.sessions.get(s))
+            .map(|s| s.terminals().cloned().collect())
+            .unwrap_or_default()
+    })
+}
+
+/// The worktree's tabs, one letter each: Terminal, Editor, Changes.
+fn tab_kinds(workspace: &Entity<Workspace>, worktree: &Path, cx: &mut VisualTestContext) -> String {
+    workspace.read_with(cx, |w, _| {
+        w.sessions[worktree]
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Terminal { .. } => 'T',
+                Item::Editor(_) => 'E',
+                Item::Changes => 'C',
+            })
+            .collect()
+    })
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.canonicalize().ok() == b.canonicalize().ok()
+}
+
+#[gpui::test]
+async fn new_worktree_starts_where_chosen(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    run_git(&root, &["switch", "-qc", "dev"]);
+    fs::write(root.join("dev.txt"), "x").unwrap();
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-qm", "dev"]);
+    run_git(&root, &["switch", "-q", "main"]);
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "the project to load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+
+    // The base branch is filled in; the branch list comes from Git.
+    cx.dispatch_action(NewWorktree);
+    wait_for(&mut cx, "the branches", |cx| {
+        workspace.read_with(cx, |w, _| {
+            matches!(&w.modal, Some(Modal::NewWorktree { branches, .. }) if branches.len() == 2)
+        })
+    });
+    let chosen = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, cx| match &w.modal {
+            Some(Modal::NewWorktree { start, .. }) => start.read(cx).selected_value().cloned(),
+            _ => panic!("the dialog closed"),
+        })
+    };
+    assert_eq!(chosen(&mut cx).as_deref(), Some("main"));
+
+    // Pick dev in the dropdown, as a click on it does, then name the branch.
+    workspace.update_in(&mut cx, |w, window, cx| {
+        if let Some(Modal::NewWorktree { start, .. }) = &w.modal {
+            start.update(cx, |start, cx| {
+                start.set_selected_value(&"dev".to_string(), window, cx)
+            });
+        }
+    });
+    assert_eq!(chosen(&mut cx).as_deref(), Some("dev"));
+    cx.simulate_keystrokes("f e a t / y enter");
+    wait_for(&mut cx, "the worktree", |cx| {
+        workspace.read_with(cx, |w, _| {
+            w.modal.is_none()
+                && w.selected
+                    .as_ref()
+                    .is_some_and(|s| s.ends_with("worktrees/app/feat-y"))
+        })
+    });
+    let worktree = workspace.read_with(&cx, |w, _| w.selected.clone().unwrap());
+    let head = |dir: &Path, rev: &str| git::run(dir, &["rev-parse", rev]).unwrap();
+    assert_eq!(head(&worktree, "HEAD"), head(&root, "dev"));
+}
+
+#[test]
+fn tells_existing_branches_from_new_ones() {
+    let branch = |name: &str, remote| git::Branch {
+        name: name.into(),
+        remote,
+    };
+    let branches = [
+        branch("main", false),
+        branch("feat/login", false),
+        branch("origin/fix/auth", true),
+    ];
+    assert!(branch_exists(&branches, "feat/login"));
+    assert!(branch_exists(&branches, "fix/auth"), "on origin only");
+    assert!(!branch_exists(&branches, "origin"));
+    assert!(!branch_exists(&branches, "feat/new"));
+}
+
+#[gpui::test]
+async fn full_worktree_flow(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::write(root.join(".env"), "PORT=3000\n").unwrap();
+    let config_path = dir.path().join("config.json");
+    let (window, mut cx) = open(cx, config_path.clone());
+    let workspace = window.root(&mut cx).unwrap();
+
+    // Adding a project lists its worktrees and remembers it.
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "the project to load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    workspace.read_with(&cx, |w, _| {
+        assert_eq!(w.projects[0].worktrees.len(), 1);
+        assert_eq!(w.projects[0].base.as_deref(), Some("main"));
+    });
+    assert_eq!(Config::load(&config_path).unwrap().projects[0].path, root);
+
+    // Share .env, typed into the settings dialog.
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.open_settings(root.clone(), window, cx)
+    });
+    cx.simulate_keystrokes(". e n v enter");
+    workspace.read_with(&cx, |w, _| {
+        let files = &w.config.project(&root).unwrap().shared_files;
+        assert_eq!(
+            files.len(),
+            1,
+            "{:?}",
+            w.modal.as_ref().map(|_| "modal open")
+        );
+        assert_eq!(files[0].path, ".env");
+    });
+    cx.simulate_keystrokes("escape");
+    assert!(workspace.read_with(&cx, |w, _| w.modal.is_none()));
+
+    // A new worktree: typed branch name, shared file linked, terminal opened.
+    cx.dispatch_action(NewWorktree);
+    cx.simulate_keystrokes("f e a t / x enter");
+    wait_for(&mut cx, "the worktree and its terminal", |cx| {
+        workspace.read_with(cx, |w, _| {
+            w.modal.is_none()
+                && w.selected
+                    .as_ref()
+                    .is_some_and(|s| s.ends_with("worktrees/app/feat-x"))
+        }) && selected_terminals(&workspace, cx).len() == 1
+    });
+    let worktree = workspace.read_with(&cx, |w, _| w.selected.clone().unwrap());
+    assert_eq!(
+        fs::read_to_string(worktree.join(".env")).unwrap(),
+        "PORT=3000\n"
+    );
+    if cfg!(unix) {
+        assert!(
+            fs::symlink_metadata(worktree.join(".env"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+    wait_for(&mut cx, "the sidebar to list it", |cx| {
+        workspace.read_with(cx, |w, _| {
+            w.projects[0].worktrees.iter().any(|t| {
+                same_path(&t.entry.path, &worktree) && t.entry.branch.as_deref() == Some("feat/x")
+            })
+        })
+    });
+
+    // No longer sharing .env offers to remove the link made for it, which
+    // removes only the link.
+    if cfg!(unix) {
+        workspace.update_in(&mut cx, |w, window, cx| {
+            w.open_settings(root.clone(), window, cx)
+        });
+        workspace.update(&mut cx, |w, cx| w.remove_shared_file(&root, ".env", cx));
+        wait_for(&mut cx, "the offer to remove links", |cx| {
+            workspace.read_with(cx, |w, _| {
+                matches!(&w.modal, Some(Modal::Settings { unlink: Some((path, links)), .. })
+                    if path == ".env" && links.len() == 1)
+            })
+        });
+        workspace.update(&mut cx, |w, cx| w.remove_links(&root, cx));
+        wait_for(&mut cx, "the links to go", |cx| {
+            workspace.read_with(cx, |w, _| {
+                matches!(&w.modal, Some(Modal::Settings { note: Some(note), .. })
+                    if note.contains("Removed 1 link to .env"))
+            })
+        });
+        assert!(fs::symlink_metadata(worktree.join(".env")).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join(".env")).unwrap(),
+            "PORT=3000\n"
+        );
+        cx.simulate_keystrokes("escape");
+    }
+
+    // Keys typed in the window reach the shell, which runs in the worktree.
+    let terminal = selected_terminals(&workspace, &mut cx).remove(0);
+    cx.simulate_keystrokes("p w d enter");
+    wait_for(&mut cx, "pwd to print the worktree", |cx| {
+        let screen = terminal.read_with(cx, |t, _| t.screen_text());
+        screen
+            .lines()
+            .any(|line| line.ends_with("worktrees/app/feat-x"))
+    });
+
+    // A second terminal, then switching between them.
+    cx.dispatch_action(NewTerminal);
+    assert_eq!(selected_terminals(&workspace, &mut cx).len(), 2);
+    cx.dispatch_action(PreviousTab);
+    assert_eq!(
+        workspace.read_with(&cx, |w, _| w.sessions[&worktree].active),
+        0
+    );
+
+    // Changes shows new files and edits since the branch split from main.
+    fs::write(worktree.join("notes.txt"), "one\ntwo\n").unwrap();
+    fs::write(worktree.join("README.md"), "hello\nagain\n").unwrap();
+    cx.dispatch_action(ShowChanges);
+    wait_for(&mut cx, "the diff", |cx| {
+        workspace.read_with(cx, |w, _| {
+            let diff = &w.sessions[&worktree].diff;
+            diff.loaded && diff.files.len() == 2
+        })
+    });
+    workspace.read_with(&cx, |w, _| {
+        let diff = &w.sessions[&worktree].diff;
+        let paths: Vec<_> = diff.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["notes.txt", "README.md"]);
+        assert_eq!(diff.file_rows.len(), 2);
+        assert!(matches!(diff.rows[0], Row::File(0)));
+    });
+
+    // Changes opened as a tab beside the terminal that was shown.
+    assert_eq!(tab_kinds(&workspace, &worktree, &mut cx), "TCT");
+
+    // Closing idle terminals needs no confirmation. A login shell that's
+    // still starting up counts as running a program, so wait for both to
+    // settle; on a busy machine that takes a moment.
+    wait_for(&mut cx, "the shells to be idle", |cx| {
+        selected_terminals(&workspace, cx)
+            .iter()
+            .all(|t| t.read_with(cx, |t, _| !t.has_running_process()))
+    });
+    cx.dispatch_action(ActivateTab(0));
+    cx.dispatch_action(CloseTab);
+    cx.dispatch_action(ActivateTab(usize::MAX));
+    cx.dispatch_action(CloseTab);
+    wait_for(&mut cx, "the terminals to close", |cx| {
+        selected_terminals(&workspace, cx).is_empty()
+    });
+
+    // Deleting, as the worktree's menu does, asks first, then refuses to
+    // lose uncommitted work silently.
+    cx.dispatch_action(DeleteWorktree {
+        path: worktree.clone(),
+    });
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Delete");
+    wait_for(&mut cx, "the dirty-worktree warning", |cx| {
+        cx.has_pending_prompt()
+    });
+    cx.simulate_prompt_answer("Delete Anyway");
+    wait_for(&mut cx, "the worktree to go", |cx| {
+        !worktree.exists() && workspace.read_with(cx, |w, _| w.projects[0].worktrees.len() == 1)
+    });
+    // The shared original is untouched.
+    assert_eq!(
+        fs::read_to_string(root.join(".env")).unwrap(),
+        "PORT=3000\n"
+    );
+    assert!(workspace.read_with(&cx, |w, _| w.selected.is_none()));
+}
+
+#[gpui::test]
+async fn notices_worktrees_made_outside_the_app(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+
+    // An agent runs `git worktree add` itself.
+    let outside = root.parent().unwrap().join("by-agent");
+    run_git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "agent/try",
+            outside.to_str().unwrap(),
+        ],
+    );
+    // Noticed through the file watcher, with no refresh asked for.
+    wait_for(&mut cx, "the new worktree", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].worktrees.len() == 2)
+    });
+
+    // Picking any worktree of the repo adds the same project, not a second one.
+    let main = git::main_worktree(&outside).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(main, cx));
+    assert_eq!(workspace.read_with(&cx, |w, _| w.projects.len()), 1);
+}
+
+#[gpui::test]
+async fn changes_show_up_without_polling_and_ignored_ones_cost_nothing(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::write(root.join(".gitignore"), "target/\n").unwrap();
+    run_git(&root, &["commit", "-qam", "ignore target"]);
+    fs::create_dir(root.join("target")).unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    let changes = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| {
+            w.projects[0].worktrees.first().and_then(|t| t.changes())
+        })
+    };
+    wait_for(&mut cx, "load", |cx| changes(cx) == Some(0));
+
+    // An agent writes a file: the count follows within moments.
+    fs::write(root.join("notes.txt"), "x").unwrap();
+    wait_for(&mut cx, "the new file", |cx| changes(cx) == Some(1));
+    let loads = workspace.read_with(&cx, |w, _| w.worktree_loads);
+
+    // A build writing into an ignored folder: Git is asked once whether it
+    // matters, and the changes aren't read again.
+    for i in 0..50 {
+        fs::write(root.join(format!("target/out{i}.o")), "x").unwrap();
+    }
+    wait_for(&mut cx, "the ignored folder to be learned", |cx| {
+        workspace.read_with(cx, |w, _| {
+            w.ignored_dirs
+                .get(&w.projects[0].worktrees[0].entry.path)
+                .is_some_and(|dirs| dirs.contains(Path::new("target")))
+        })
+    });
+    fs::write(root.join("target/more.o"), "x").unwrap();
+    for _ in 0..24 {
+        std::thread::sleep(Duration::from_millis(25));
+        cx.executor().advance_clock(Duration::from_millis(25));
+        cx.run_until_parked();
+    }
+    assert_eq!(workspace.read_with(&cx, |w, _| w.worktree_loads), loads);
+    assert_eq!(changes(&mut cx), Some(1));
+
+    // A commit moves HEAD, which is noticed in `.git`.
+    run_git(&root, &["add", "notes.txt"]);
+    run_git(&root, &["commit", "-qm", "notes"]);
+    let head = git::resolve(&root, "HEAD");
+    wait_for(&mut cx, "the commit", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].worktrees[0].entry.head == head)
+    });
+}
+
+#[gpui::test]
+async fn the_review_catches_up_with_what_happened_while_hidden(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::write(root.join("README.md"), "hello\nmore\n").unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let worktree = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    let added = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| {
+            let diff = &w.sessions.get(&worktree)?.diff;
+            (diff.loaded && !diff.loading)
+                .then(|| diff.files.iter().map(|f| f.additions).sum::<usize>())
+        })
+    };
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(worktree.clone(), window, cx);
+        w.show_panel(Panel::Changes, window, cx);
+    });
+    wait_for(&mut cx, "the review", |cx| added(cx) == Some(1));
+
+    // Out of sight behind FILES while an agent writes more.
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.show_panel(Panel::Files, window, cx)
+    });
+    let loads = workspace.read_with(&cx, |w, _| w.worktree_loads);
+    fs::write(root.join("README.md"), "hello\nmore\nand more\n").unwrap();
+    wait_for(&mut cx, "the write to be noticed", |cx| {
+        workspace.read_with(cx, |w, _| w.worktree_loads > loads)
+    });
+
+    // Back to CHANGES: it shows what happened, with no refresh.
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.show_panel(Panel::Changes, window, cx)
+    });
+    wait_for(&mut cx, "the review to catch up", |cx| added(cx) == Some(2));
+}
+
+#[gpui::test]
+async fn changes_show_as_a_tree_whose_folders_open_and_close(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::create_dir_all(root.join("src/ui")).unwrap();
+    fs::write(root.join("src/ui/button.rs"), "x\n").unwrap();
+    fs::write(root.join("src/lib.rs"), "x\n").unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let worktree = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(worktree.clone(), window, cx);
+        w.show_panel(Panel::Changes, window, cx);
+    });
+    let rows = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| {
+            let diff = &w.sessions.get(&worktree)?.diff;
+            diff.loaded.then(|| diff.tree.len())
+        })
+    };
+    // src/, ui/, button.rs, lib.rs
+    wait_for(&mut cx, "the tree", |cx| rows(cx) == Some(4));
+
+    workspace.update(&mut cx, |w, cx| {
+        w.toggle_change_folder(&worktree, "src".into(), cx)
+    });
+    assert_eq!(rows(&mut cx), Some(1));
+
+    // Asking to see a file inside a closed folder opens the folders above it.
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.open_changes(&worktree, Some("src/ui/button.rs".into()), window, cx)
+    });
+    wait_for(&mut cx, "the folders to open", |cx| rows(cx) == Some(4));
+}
+
+#[gpui::test]
+async fn big_files_wait_behind_show_diff(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let big: String = (0..3000).map(|i| format!("generated {i}\n")).collect();
+    fs::write(root.join("big.lock"), big).unwrap();
+    fs::write(root.join("small.txt"), "a\n").unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let worktree = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(worktree.clone(), window, cx);
+        w.open_changes(&worktree, None, window, cx);
+    });
+    let rows = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| {
+            let diff = &w.sessions[&worktree].diff;
+            diff.loaded.then(|| {
+                diff.rows
+                    .iter()
+                    .map(|row| match row {
+                        Row::File(_) => 'F',
+                        Row::Note(_) => 'N',
+                        Row::Hunk(..) => 'H',
+                        Row::Line(..) => 'L',
+                        Row::Hidden(_) => 'X',
+                    })
+                    .collect::<String>()
+            })
+        })
+    };
+    wait_for(&mut cx, "the diff", |cx| rows(cx).is_some());
+    // The big file is counted but not drawn; the small one is.
+    assert_eq!(rows(&mut cx).as_deref(), Some("FNFHL"));
+    workspace.read_with(&cx, |w, _| {
+        let file = &w.sessions[&worktree].diff.files[0];
+        assert!(file.collapsed);
+        assert_eq!(file.additions, 3000);
+    });
+
+    workspace.update(&mut cx, |w, cx| {
+        w.expand_file(&worktree, "big.lock".into(), cx)
+    });
+    wait_for(&mut cx, "the big file", |cx| {
+        rows(cx).is_some_and(|rows| rows.len() > 3000)
+    });
+    let rows = rows(&mut cx).unwrap();
+    assert!(rows.starts_with("FHLLL") && rows.ends_with("FHL"));
+}
+
+#[gpui::test]
+async fn files_copy_and_paste_between_worktrees(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-qm", "src"]);
+    let feat = git::tests::worktree_path(&root, "feat");
+    git::add_worktree(&root, &feat, "feat", Some("main")).unwrap();
+    let outside = dir.path().join("downloads/notes.txt");
+    fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    fs::write(&outside, "from Finder").unwrap();
+
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].worktrees.len() == 2)
+    });
+    let paths: Vec<PathBuf> = workspace.read_with(&cx, |w, _| {
+        w.projects[0]
+            .worktrees
+            .iter()
+            .map(|t| t.entry.path.clone())
+            .collect()
+    });
+    let (main, feat) = (paths[0].clone(), paths[1].clone());
+    let tree_of = |path: &Path, cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |w, window, cx| {
+            w.select(path.to_path_buf(), window, cx);
+            w.show_panel(Panel::Files, window, cx);
+            let tree = w.sessions[path].tree.as_ref().unwrap().0.clone();
+            window.focus(&tree.read(cx).focus_handle(cx), cx);
+            tree
+        })
+    };
+    let (copy, paste) = if cfg!(target_os = "macos") {
+        ("cmd-c", "cmd-v")
+    } else {
+        ("ctrl-c", "ctrl-v")
+    };
+
+    // Copy in one worktree: the path, as text too.
+    let tree = tree_of(&main, &mut cx);
+    tree.update(&mut cx, |t, _| t.select(Some("src/main.rs")));
+    cx.simulate_keystrokes(copy);
+    let text = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(text, Some(main.join("src/main.rs").display().to_string()));
+
+    // Paste into a folder of another: a name that's taken gets " copy",
+    // and the new file is shown and selected.
+    let tree = tree_of(&feat, &mut cx);
+    wait_for(&mut cx, "the tree", |cx| {
+        tree.read_with(cx, |t, _| t.outline().contains(&"src".to_string()))
+    });
+    tree.update(&mut cx, |t, _| t.select(Some("src")));
+    cx.simulate_keystrokes(paste);
+    wait_for(&mut cx, "the pasted file", |cx| {
+        tree.read_with(cx, |t, _| {
+            t.selected() == Some(Path::new("src/main copy.rs"))
+        })
+    });
+    assert_eq!(
+        fs::read_to_string(feat.join("src/main copy.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+
+    // Files copied in Finder paste too; with nothing selected, at the top.
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem {
+            entries: vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                [outside.clone()].into_iter().collect(),
+            ))],
+        })
+    });
+    tree.update(&mut cx, |t, _| t.select(None));
+    cx.simulate_keystrokes(paste);
+    wait_for(&mut cx, "the file from Finder", |cx| {
+        tree.read_with(cx, |t, _| t.selected() == Some(Path::new("notes.txt")))
+    });
+    assert_eq!(
+        fs::read_to_string(feat.join("notes.txt")).unwrap(),
+        "from Finder"
+    );
+
+    // A folder can't go inside itself; that's said, not attempted.
+    tree.update(&mut cx, |t, _| t.select(Some("src")));
+    cx.simulate_keystrokes(&format!("{copy} {paste}"));
+    wait_for(&mut cx, "the error", |cx| {
+        workspace.read_with(cx, |w, _| {
+            w.notice
+                .as_ref()
+                .is_some_and(|n| n.is_error && n.text.contains("into itself"))
+        })
+    });
+    assert!(!feat.join("src/src").exists());
+}
+
+#[gpui::test]
+async fn the_file_tree_shows_the_worktree_as_it_changes(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(root.join(".gitignore"), "target/\n").unwrap();
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-qm", "src"]);
+    fs::create_dir_all(root.join("target/debug")).unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let worktree = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(worktree.clone(), window, cx);
+        w.show_panel(Panel::Files, window, cx);
+    });
+    let tree = workspace.read_with(&cx, |w, _| {
+        w.sessions[&worktree].tree.as_ref().unwrap().0.clone()
+    });
+    let outline = |cx: &mut VisualTestContext| tree.read_with(cx, |t, _| t.outline());
+    wait_for(&mut cx, "the top folder", |cx| {
+        outline(cx) == ["src", "target", ".gitignore", "README.md"]
+    });
+    assert!(tree.read_with(&cx, |t, _| t.is_ignored("target")));
+    assert!(!tree.read_with(&cx, |t, _| t.is_ignored("src")));
+
+    // Clicking a folder opens it; ignored folders open too, dimmed inside.
+    tree.update(&mut cx, |t, cx| t.activate(Path::new("src"), cx));
+    tree.update(&mut cx, |t, cx| t.activate(Path::new("target"), cx));
+    wait_for(&mut cx, "the folders to open", |cx| {
+        outline(cx)
+            == [
+                "src",
+                "  main.rs",
+                "target",
+                "  debug",
+                ".gitignore",
+                "README.md",
+            ]
+    });
+    assert!(tree.read_with(&cx, |t, _| t.is_ignored("target/debug")));
+
+    // The keyboard: up and down move; left goes to the folder a file is in,
+    // then closes it; right opens it. The last click selected `target`.
+    workspace.update_in(&mut cx, |_, window, cx| {
+        window.focus(&tree.read(cx).focus_handle(cx), cx)
+    });
+    cx.simulate_keystrokes("down up up left");
+    assert_eq!(
+        tree.read_with(&cx, |t, _| t.selected().map(Path::to_path_buf)),
+        Some("src".into())
+    );
+    cx.simulate_keystrokes("left");
+    assert_eq!(outline(&mut cx)[..2], ["src", "target"]);
+    cx.simulate_keystrokes("right");
+    wait_for(&mut cx, "src to open again", |cx| {
+        outline(cx)[1] == "  main.rs"
+    });
+
+    // An agent writes a file: it shows up, coloured as new, and so does its
+    // folder.
+    fs::write(root.join("src/new.rs"), "").unwrap();
+    wait_for(&mut cx, "the new file", |cx| {
+        outline(cx).iter().any(|row| row == "  new.rs")
+            && tree.read_with(cx, |t, _| t.status("src/new.rs")) == Some(FileStatus::Untracked)
+    });
+    assert_eq!(
+        tree.read_with(&cx, |t, _| t.status("src")),
+        Some(FileStatus::Untracked)
+    );
+
+    // Clicking a file opens it in a tab; clicking it again shows that tab.
+    tree.update(&mut cx, |t, cx| t.activate(Path::new("src/main.rs"), cx));
+    tree.update(&mut cx, |t, cx| t.activate(Path::new("README.md"), cx));
+    tree.update(&mut cx, |t, cx| t.activate(Path::new("src/main.rs"), cx));
+    cx.run_until_parked();
+    assert_eq!(tab_kinds(&workspace, &worktree, &mut cx), "EE");
+    workspace.read_with(&cx, |w, cx| {
+        let session = &w.sessions[&worktree];
+        let Some(Item::Editor(editor)) = session.active_item() else {
+            panic!("an editor should be shown");
+        };
+        assert_eq!(editor.read(cx).path(), worktree.join("src/main.rs"));
+    });
+    let saved = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        Config::load(&dir.path().join("config.json"))
+            .unwrap()
+            .layout
+            .panel
+    };
+    assert_eq!(saved(&mut cx), Panel::Files);
+
+    // A file in the Changes panel opens the diff, at that file, in a tab.
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.show_panel(Panel::Changes, window, cx);
+        w.open_changes(&worktree, Some("src/new.rs".into()), window, cx);
+    });
+    wait_for(&mut cx, "the diff at the file", |cx| {
+        workspace.read_with(cx, |w, _| {
+            let session = &w.sessions[&worktree];
+            session.showing_changes() && session.diff.loaded && session.diff.reveal.is_none()
+        })
+    });
+    assert_eq!(tab_kinds(&workspace, &worktree, &mut cx), "ECE");
+    assert_eq!(saved(&mut cx), Panel::Changes);
+}
+
+#[gpui::test]
+async fn files_open_in_tabs_and_follow_agents(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::write(root.join("app.py"), "print('hi')\n").unwrap();
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-qm", "app"]);
+    fs::write(root.join(".env"), "PORT=3000\n").unwrap();
+    let wt = git::tests::worktree_path(&root, "feat");
+    git::add_worktree(&root, &wt, "feat", Some("main")).unwrap();
+    let wt = git::listed_path(&root, &wt);
+    // Shared the way Link mode shares it.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join(".env"), wt.join(".env")).unwrap();
+
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| {
+            w.projects[0].loaded && w.projects[0].worktrees.len() == 2
+        })
+    });
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(wt.clone(), window, cx);
+        w.open_file(&wt, Path::new("app.py"), window, cx);
+    });
+    let editor = workspace.read_with(&cx, |w, _| match w.sessions[&wt].active_item() {
+        Some(Item::Editor(editor)) => editor.clone(),
+        _ => panic!("the file should open in a tab"),
+    });
+    let text = |cx: &mut VisualTestContext| editor.read_with(cx, |e, cx| e.text(cx));
+    wait_for(&mut cx, "the file to load", |cx| {
+        text(cx).as_deref() == Some("print('hi')\n")
+    });
+    let state = editor.read_with(&cx, |e, _| e.state().unwrap());
+    assert_eq!(state.read_with(&cx, |s, _| s.language_name()), "python");
+
+    // An agent edits the file while it's open and untouched: it reloads.
+    fs::write(wt.join("app.py"), "print('hi')\nprint('agent')\n").unwrap();
+    wait_for(&mut cx, "the agent's edit", |cx| {
+        text(cx).as_deref() == Some("print('hi')\nprint('agent')\n")
+    });
+
+    // Typing makes it edited; another change on disk then doesn't
+    // overwrite the typing, and says so.
+    cx.update(|window, cx| {
+        state.update(cx, |s, cx| {
+            s.set_selected_range(0..0, cx);
+            s.focus(window, cx);
+        })
+    });
+    cx.simulate_input("# mine\n");
+    assert_eq!(
+        text(&mut cx).as_deref(),
+        Some("# mine\nprint('hi')\nprint('agent')\n")
+    );
+    assert!(editor.read_with(&cx, |e, _| e.is_dirty()));
+    fs::write(wt.join("app.py"), "print('agent again')\n").unwrap();
+    wait_for(&mut cx, "the conflict", |cx| {
+        editor.read_with(cx, |e, _| e.disk()) == Disk::Changed
+    });
+    assert!(text(&mut cx).unwrap().starts_with("# mine"));
+
+    // Saving asks first, then writes this version.
+    cx.dispatch_action(crate::editor::Save);
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Save Anyway");
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read_to_string(wt.join("app.py")).unwrap(),
+        "# mine\nprint('hi')\nprint('agent')\n"
+    );
+    assert!(!editor.read_with(&cx, |e, _| e.is_dirty()));
+    assert_eq!(editor.read_with(&cx, |e, _| e.disk()), Disk::Same);
+
+    // Closing a tab with edits asks; "Don't Save" closes it as it is.
+    cx.simulate_input("x");
+    assert!(editor.read_with(&cx, |e, _| e.is_dirty()));
+    cx.dispatch_action(CloseTab);
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Don't Save");
+    cx.run_until_parked();
+    assert_eq!(tab_kinds(&workspace, &wt, &mut cx), "");
+    assert!(
+        fs::read_to_string(wt.join("app.py"))
+            .unwrap()
+            .starts_with("# mine\n")
+    );
+
+    // A shared `.env`, linked from the main worktree, follows changes made
+    // through the main worktree, and saving keeps it a link.
+    #[cfg(unix)]
+    {
+        workspace.update_in(&mut cx, |w, window, cx| {
+            w.open_file(&wt, Path::new(".env"), window, cx)
+        });
+        let env = workspace.read_with(&cx, |w, _| match w.sessions[&wt].active_item() {
+            Some(Item::Editor(editor)) => editor.clone(),
+            _ => panic!("the file should open in a tab"),
+        });
+        let env_text = |cx: &mut VisualTestContext| env.read_with(cx, |e, cx| e.text(cx));
+        wait_for(&mut cx, ".env to load", |cx| {
+            env_text(cx).as_deref() == Some("PORT=3000\n")
+        });
+        fs::write(root.join(".env"), "PORT=4000\n").unwrap();
+        wait_for(&mut cx, "the change through the main worktree", |cx| {
+            env_text(cx).as_deref() == Some("PORT=4000\n")
+        });
+        let env_state = env.read_with(&cx, |e, _| e.state().unwrap());
+        cx.update(|window, cx| {
+            env_state.update(cx, |s, cx| {
+                s.set_selected_range(0..0, cx);
+                s.focus(window, cx);
+            })
+        });
+        cx.simulate_input("DEBUG=1\n");
+        cx.dispatch_action(crate::editor::Save);
+        cx.run_until_parked();
+        assert!(
+            fs::symlink_metadata(wt.join(".env"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".env")).unwrap(),
+            "DEBUG=1\nPORT=4000\n"
+        );
+    }
+
+    // A binary file opens a tab that says it can't be edited here.
+    fs::write(wt.join("logo.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.open_file(&wt, Path::new("logo.png"), window, cx)
+    });
+    let binary = workspace.read_with(&cx, |w, _| match w.sessions[&wt].active_item() {
+        Some(Item::Editor(editor)) => editor.clone(),
+        _ => panic!("the file should open in a tab"),
+    });
+    wait_for(&mut cx, "the binary file to be refused", |cx| {
+        binary.read_with(cx, |e, _| e.unsupported()).is_some()
+    });
+    cx.dispatch_action(CloseTab);
+    cx.run_until_parked();
+
+    // Quitting with unsaved edits asks, and Cancel keeps everything open.
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.open_file(&wt, Path::new("app.py"), window, cx)
+    });
+    let reopened = workspace.read_with(&cx, |w, _| match w.sessions[&wt].active_item() {
+        Some(Item::Editor(editor)) => editor.clone(),
+        _ => panic!("the file should open in a tab"),
+    });
+    wait_for(&mut cx, "app.py to load again", |cx| {
+        reopened.read_with(cx, |e, _| e.state()).is_some()
+    });
+    let state = reopened.read_with(&cx, |e, _| e.state().unwrap());
+    cx.update(|window, cx| state.update(cx, |s, cx| s.focus(window, cx)));
+    cx.simulate_input("y");
+    assert!(reopened.read_with(&cx, |e, _| e.is_dirty()));
+    let quit = workspace.update_in(&mut cx, |w, window, cx| w.confirm_quit(window, cx));
+    assert!(!quit);
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert!(!workspace.read_with(&cx, |w, _| w.quit_confirmed));
+}
+
+#[test]
+fn tabs_move_and_close_like_other_editors() {
+    // Indices only, so one kind of tab stands for any.
+    let mut session = Session::new();
+    for _ in 0..4 {
+        session.items.push(Item::Changes);
+    }
+    session.active = 1;
+    // Dragging the shown tab keeps it shown.
+    session.move_item(1, 3);
+    assert_eq!(session.active, 3);
+    // Moving another past it shifts it.
+    session.move_item(0, 3);
+    assert_eq!(session.active, 2);
+    session.move_item(3, 0);
+    assert_eq!(session.active, 3);
+    // Out of range does nothing.
+    session.move_item(9, 0);
+    assert_eq!(session.active, 3);
+
+    // Closing the shown tab shows the next one, or the new last.
+    session.active = 1;
+    session.remove(1);
+    assert_eq!((session.items.len(), session.active), (3, 1));
+    session.active = 2;
+    session.remove(2);
+    assert_eq!((session.items.len(), session.active), (2, 1));
+    // Closing one to its left keeps the same tab shown.
+    session.remove(0);
+    assert_eq!((session.items.len(), session.active), (1, 0));
+    session.remove(0);
+    assert!(session.items.is_empty());
+    // A new tab goes after the shown one.
+    session.items = vec![Item::Changes, Item::Changes];
+    session.active = 0;
+    assert_eq!(session.insert(Item::Changes), 1);
+}
+
+#[gpui::test]
+async fn sidebars_close_give_their_room_and_are_remembered(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let config_path = dir.path().join("config.json");
+    let (window, mut cx) = open(cx, config_path.clone());
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let worktree = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(worktree.clone(), window, cx);
+        w.open_terminal(&worktree, window, cx);
+    });
+    let terminal = selected_terminals(&workspace, &mut cx).remove(0);
+    let columns = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        terminal.read_with(cx, |t, _| t.grid_size().0)
+    };
+    let open_cols = columns(&mut cx);
+    assert!(open_cols > 2);
+
+    cx.dispatch_action(ToggleLeftSidebar);
+    cx.dispatch_action(ToggleRightSidebar);
+    let layout = workspace.read_with(&cx, |w, _| w.config.layout);
+    assert!(!layout.left.open && !layout.right.open);
+    // The terminal takes the room, about 500 pixels' worth of columns.
+    let closed_cols = columns(&mut cx);
+    assert!(closed_cols > open_cols + 40, "{open_cols} → {closed_cols}");
+    assert_eq!(Config::load(&config_path).unwrap().layout, layout);
+
+    cx.dispatch_action(ToggleLeftSidebar);
+    assert!(workspace.read_with(&cx, |w, _| w.config.layout.left.open));
+    assert!(Config::load(&config_path).unwrap().layout.left.open);
+}
+
+#[test]
+fn bare_locked_and_vanished_worktrees_load_without_errors() {
+    let (dir, repo) = repo();
+    // A bare repository with worktrees made from it, a common setup for
+    // working in worktrees only.
+    let bare = dir.path().join("bare.git");
+    run_git(
+        dir.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            repo.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    let work = dir.path().join("work");
+    run_git(
+        &bare,
+        &["worktree", "add", "-q", work.to_str().unwrap(), "main"],
+    );
+    assert_eq!(
+        git::main_worktree(&work).unwrap(),
+        bare.canonicalize().unwrap()
+    );
+    let state = load_project(&bare, None).unwrap();
+    assert_eq!(state.base.as_deref(), Some("main"));
+    let paths: Vec<_> = state
+        .worktrees
+        .iter()
+        .map(|w| w.path.canonicalize().unwrap())
+        .collect();
+    assert_eq!(paths, [work.canonicalize().unwrap()]);
+    fs::write(work.join("new.txt"), "x").unwrap();
+    let loaded = load_worktree(&work, state.base.clone(), None);
+    assert_eq!(loaded.files.unwrap().unwrap().len(), 1);
+
+    // Locked, and deleted by hand.
+    let locked = git::tests::worktree_path(&repo, "locked");
+    git::add_worktree(&repo, &locked, "locked", Some("main")).unwrap();
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "on a USB disk",
+            locked.to_str().unwrap(),
+        ],
+    );
+    let gone = git::tests::worktree_path(&repo, "gone");
+    git::add_worktree(&repo, &gone, "gone", Some("main")).unwrap();
+    fs::remove_dir_all(&gone).unwrap();
+    let state = load_project(&repo, None).unwrap();
+    let find = |name: &str| {
+        state
+            .worktrees
+            .iter()
+            .find(|w| w.branch.as_deref() == Some(name))
+            .unwrap()
+    };
+    assert!(find("locked").locked && !find("locked").prunable);
+    assert!(find("gone").prunable);
+    // Asking about a vanished one is an error with Git's own words, not a
+    // crash.
+    let error = load_worktree(&find("gone").path, Some("main".into()), None)
+        .files
+        .unwrap()
+        .unwrap_err();
+    assert!(!format!("{error:#}").is_empty());
+    // And it can still be removed.
+    git::remove_worktree(&repo, &find("gone").path, false).unwrap();
+    assert_eq!(load_project(&repo, None).unwrap().worktrees.len(), 2);
+}
+
+#[test]
+fn sidebars_keep_within_limits_and_leave_the_centre_room() {
+    assert_eq!(sidebar_width(300., 1600., Some(240.)), 300.);
+    assert_eq!(sidebar_width(20., 1600., None), Sidebar::MIN_WIDTH);
+    assert_eq!(sidebar_width(5000., 3000., None), Sidebar::MAX_WIDTH);
+    // 1000 wide with the other at 240: the centre keeps 320.
+    assert_eq!(sidebar_width(900., 1000., Some(240.)), 440.);
+    // Too small a window for both: the minimum still holds.
+    assert_eq!(sidebar_width(900., 600., Some(240.)), Sidebar::MIN_WIDTH);
+}
+
+#[gpui::test]
+async fn a_broken_config_is_reported_and_never_overwritten(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    fs::write(&config_path, "{ not json").unwrap();
+    let (window, mut cx) = open(cx, config_path.clone());
+    let workspace = window.root(&mut cx).unwrap();
+    assert!(workspace.read_with(&cx, |w, _| w.notice.as_ref().is_some_and(|n| n.is_error)));
+
+    let (_repo_dir, root) = repo();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root, cx));
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), "{ not json");
+}
+
+/// Renders the real UI offscreen with GPUI's Metal renderer and saves PNGs,
+/// for checking how it looks. Run with:
+/// `cargo test screenshots -- --ignored`, output in `target/screenshots`.
+#[test]
+#[ignore = "writes screenshots"]
+#[cfg(target_os = "macos")]
+fn screenshots() {
+    use gpui::{AppContext as _, HeadlessAppContext, size};
+    use std::sync::Arc;
+
+    let out = std::env::var_os("HEATBLAST_SCREENSHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/screenshots"));
+    fs::create_dir_all(&out).unwrap();
+
+    let (dir, root) = repo();
+    let demo = dir.path().join("demo-app");
+    fs::rename(&root, &demo).unwrap();
+    let root = demo.canonicalize().unwrap();
+    fs::write(root.join(".env"), "PORT=3000\n").unwrap();
+    fs::write(
+        root.join("CLAUDE.md"),
+        "# Demo app\n\nRun **every** test with `npm test`, and read the *sync* notes.\n\n## Links\n\n- [Design](docs/design.md)\n- <https://example.com>\n\n```ts\nconst port = 3000;\n```\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("seed.py"),
+        "import os\n\n\nclass Seeder:\n    \"\"\"Fills the database.\"\"\"\n\n    def run(self, count: int = 10) -> None:\n        port = os.environ.get(\"PORT\", \"3000\")\n        for i in range(count):\n            print(f\"row {i} on {port}\\n\")  # escaped\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/sync.ts"),
+        "export function sync(a: number) {\n  return a;\n}\n",
+    )
+    .unwrap();
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-qm", "sync"]);
+
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+        Arc::new(crate::icons::Assets),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx.update(crate::init);
+    let config_path = dir.path().join("config.json");
+    let window = cx
+        .open_window(size(px(1280.), px(800.)), move |window, cx| {
+            cx.new(|cx| Workspace::new(config_path, window, cx))
+        })
+        .unwrap();
+
+    let wait = |cx: &mut HeadlessAppContext, ms: u64| {
+        let until = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < until {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let update =
+        |cx: &mut HeadlessAppContext,
+         f: &mut dyn FnMut(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
+            cx.update(|app| {
+                window
+                    .update(app, |w, window, cx| f(w, window, cx))
+                    .unwrap()
+            });
+        };
+    let mouse_to = |cx: &mut HeadlessAppContext, x: f32, y: f32| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: gpui::point(px(x), px(y)),
+                    pressed_button: None,
+                    modifiers: gpui::Modifiers::none(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+    };
+    let click = |cx: &mut HeadlessAppContext, x: f32, y: f32, button: gpui::MouseButton| {
+        let position = gpui::point(px(x), px(y));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button,
+                    position,
+                    modifiers: gpui::Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button,
+                    position,
+                    modifiers: gpui::Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+    };
+    let shoot = |cx: &mut HeadlessAppContext, name: &str| {
+        cx.update_window(window.into(), |_, window, _| window.refresh())
+            .unwrap();
+        cx.run_until_parked();
+        let image = cx.capture_screenshot(window.into()).unwrap();
+        image.save(out.join(format!("{name}.png"))).unwrap();
+    };
+
+    update(&mut cx, &mut |w, _, cx| {
+        w.insert_project(root.clone(), cx);
+        w.config
+            .project_mut(&root)
+            .unwrap()
+            .shared_files
+            .push(SharedFile {
+                path: ".env".into(),
+                mode: ShareMode::Link,
+            });
+    });
+    wait(&mut cx, 300);
+    let mut paths = Vec::new();
+    for branch in ["feat/editor-sync", "feat/agent-tools", "fix/auth"] {
+        let path = git::tests::worktree_path(&root, branch);
+        git::add_worktree(&root, &path, branch, Some("main")).unwrap();
+        paths.push(git::listed_path(&root, &path));
+    }
+    fs::write(paths[0].join("src/sync.ts"), "export function sync(a: number, b: number) {\n  // Merge both sides.\n  return a + b;\n}\n").unwrap();
+    fs::write(
+        paths[0].join("src/merge.ts"),
+        "export const merge = () => {};\n",
+    )
+    .unwrap();
+    // A name long enough to need truncating in the changes list.
+    fs::create_dir_all(paths[0].join("src/components/notifications")).unwrap();
+    fs::write(
+        paths[0].join("src/components/notifications/NotificationPreferencesPanel.test.tsx"),
+        "it('saves', () => {});\n",
+    )
+    .unwrap();
+    fs::write(paths[2].join("auth.ts"), "x\n").unwrap();
+    update(&mut cx, &mut |w, _, cx| w.refresh_all(cx));
+    wait(&mut cx, 600);
+
+    let editor_sync = paths[0].clone();
+    update(&mut cx, &mut |w, window, cx| {
+        w.select(editor_sync.clone(), window, cx);
+        w.open_terminal(&editor_sync, window, cx);
+        w.open_terminal(&editor_sync, window, cx);
+    });
+    wait(&mut cx, 1500);
+    let terminals: Vec<_> = cx.update(|app| {
+        window.read(app).unwrap().sessions[&editor_sync]
+            .terminals()
+            .cloned()
+            .collect()
+    });
+    let script = |text: &str| format!("clear; {text}\r");
+    cx.update(|app| {
+        terminals[0].read(app).type_text(&script(
+            r"printf '\033[1;35m✻ Claude\033[0m  Implement editor sync\n\n  Reading source files…\n  Updating src/sync.ts\n  \033[32m✓ 2 files modified\033[0m\n\n\033[2m  Running tests…\033[0m\n'; ls -la --color=always src 2>/dev/null || ls -G src",
+        ));
+        terminals[1].read(app).type_text(&script(
+            r"printf '\033[1;36m● Codex\033[0m  Review sync implementation\n\n  Inspecting changes…\n  Checking race conditions\n  \033[32m✓ Analysis complete\033[0m\n\n'; printf '\033[41m red \033[42m green \033[44m blue \033[0m 日本語 ╭─╮ ⏺ emoji: 🚀\n'",
+        ));
+    });
+    wait(&mut cx, 1500);
+    shoot(&mut cx, "1-terminals");
+
+    // A terminal elsewhere that rang while you were here: its dot.
+    let fix_auth = paths[2].clone();
+    update(&mut cx, &mut |w, window, cx| {
+        w.open_terminal(&fix_auth, window, cx);
+        w.select(editor_sync.clone(), window, cx);
+    });
+    wait(&mut cx, 2500);
+    update(&mut cx, &mut |w, _, cx| {
+        w.sessions.get_mut(&fix_auth).unwrap().bell = true;
+        cx.notify();
+    });
+    wait(&mut cx, 100);
+
+    // Hovering a project shows its settings button.
+    mouse_to(&mut cx, 120., 68.);
+    wait(&mut cx, 200);
+    shoot(&mut cx, "1-project-hover");
+    // A worktree's options: on hover, and its menu.
+    mouse_to(&mut cx, 120., 132.);
+    wait(&mut cx, 100);
+    shoot(&mut cx, "1-worktree-hover");
+    mouse_to(&mut cx, 243., 132.);
+    wait(&mut cx, 100);
+    click(&mut cx, 243., 132., gpui::MouseButton::Left);
+    shoot(&mut cx, "1-worktree-menu");
+    cx.advance_clock(Duration::from_millis(500));
+    shoot(&mut cx, "1-worktree-menu");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx);
+    })
+    .unwrap();
+    mouse_to(&mut cx, 700., 600.);
+
+    // A worktree name that fits has no tooltip. At the narrowest sidebar
+    // the long ones are cut off, and only those show their whole name.
+    let cut = |cx: &mut HeadlessAppContext| {
+        cx.update(|app| {
+            let w = window.read(app).unwrap();
+            let main = crate::paths::display(&w.projects[0].worktrees[0].entry.path);
+            let cut: Vec<String> = w
+                .cut_labels
+                .borrow()
+                .iter()
+                .map(|k| k.to_string())
+                .collect();
+            (cut, main)
+        })
+    };
+    assert!(
+        cut(&mut cx).0.is_empty(),
+        "every name fits: {:?}",
+        cut(&mut cx).0
+    );
+    update(&mut cx, &mut |w, _, cx| {
+        w.config.layout.left.width = crate::config::Sidebar::MIN_WIDTH;
+        cx.notify();
+    });
+    wait(&mut cx, 200);
+    let (names, main) = cut(&mut cx);
+    assert!(!names.is_empty() && !names.contains(&main), "{names:?}");
+    eprintln!("PROBE hover starts");
+    // A tooltip waits half a second, then fades in, on the app's clock.
+    mouse_to(&mut cx, 90., 162.);
+    wait(&mut cx, 100);
+    for _ in 0..4 {
+        cx.advance_clock(Duration::from_millis(300));
+        wait(&mut cx, 100);
+    }
+    shoot(&mut cx, "1-worktree-name-tooltip");
+    eprintln!("PROBE hover shot taken");
+    mouse_to(&mut cx, 90., 125.);
+    wait(&mut cx, 100);
+    for _ in 0..4 {
+        cx.advance_clock(Duration::from_millis(300));
+        wait(&mut cx, 100);
+    }
+    shoot(&mut cx, "1-worktree-name-fits");
+    update(&mut cx, &mut |w, _, cx| {
+        w.config.layout.left.width = crate::config::Layout::default().left.width;
+        cx.notify();
+    });
+    mouse_to(&mut cx, 700., 600.);
+    wait(&mut cx, 200);
+
+    // The files panel, with `src` open, where an edit and a new file are.
+    update(&mut cx, &mut |w, window, cx| {
+        w.show_panel(Panel::Files, window, cx)
+    });
+    let sync = editor_sync.clone();
+    update(&mut cx, &mut |w, _, cx| {
+        if let Some((tree, _)) = &w.sessions[&sync].tree {
+            tree.update(cx, |t, cx| t.toggle(Path::new("src"), cx));
+        }
+    });
+    wait(&mut cx, 800);
+    shoot(&mut cx, "1-files");
+
+    // Right-clicking a file: its menu, with Copy and Paste.
+    mouse_to(&mut cx, 1040., 102.);
+    click(&mut cx, 1040., 102., gpui::MouseButton::Right);
+    wait(&mut cx, 300);
+    shoot(&mut cx, "1-files-menu");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx);
+    })
+    .unwrap();
+    mouse_to(&mut cx, 700., 600.);
+    wait(&mut cx, 200);
+
+    update(&mut cx, &mut |w, window, cx| {
+        w.toggle_sidebar(Edge::Left, window, cx);
+        w.toggle_sidebar(Edge::Right, window, cx);
+    });
+    wait(&mut cx, 600);
+    shoot(&mut cx, "1-sidebars-closed");
+    update(&mut cx, &mut |w, window, cx| {
+        w.toggle_sidebar(Edge::Left, window, cx);
+        w.toggle_sidebar(Edge::Right, window, cx);
+    });
+    wait(&mut cx, 300);
+
+    // A file open from the tree, with an edit not saved yet.
+    update(&mut cx, &mut |w, window, cx| {
+        w.open_file(&sync, Path::new("src/sync.ts"), window, cx)
+    });
+    wait(&mut cx, 600);
+    update(&mut cx, &mut |w, window, cx| {
+        if let Some(Item::Editor(editor)) = w.sessions[&sync].active_item()
+            && let Some(state) = editor.read(cx).state()
+        {
+            state.update(cx, |state, cx| {
+                use gpui::EntityInputHandler as _;
+                state.set_selected_range(0..0, cx);
+                state.replace_text_in_range(None, "// Called on every keystroke.\n", window, cx);
+            });
+        }
+    });
+    wait(&mut cx, 400);
+    shoot(&mut cx, "2-editor");
+    for (file, shot) in [
+        ("seed.py", "2-editor-python"),
+        ("CLAUDE.md", "2-editor-markdown"),
+    ] {
+        update(&mut cx, &mut |w, window, cx| {
+            w.open_file(&sync, Path::new(file), window, cx)
+        });
+        wait(&mut cx, 600);
+        shoot(&mut cx, shot);
+    }
+
+    // The editor's search bar draws gpui-component's own icons, which only
+    // appear if Heatblast's asset source serves them.
+    update(&mut cx, &mut |_, window, cx| {
+        window.dispatch_action(Box::new(gpui_component::input::Search), cx)
+    });
+    wait(&mut cx, 300);
+    shoot(&mut cx, "2-editor-search");
+
+    update(&mut cx, &mut |w, window, cx| {
+        w.show_panel(Panel::Changes, window, cx);
+        w.open_changes(&sync, Some("src/sync.ts".into()), window, cx);
+    });
+    wait(&mut cx, 800);
+    shoot(&mut cx, "2-changes");
+
+    update(&mut cx, &mut |w, window, cx| {
+        w.open_settings(root.clone(), window, cx);
+    });
+    wait(&mut cx, 200);
+    shoot(&mut cx, "3-settings");
+
+    let linked = paths.clone();
+    update(&mut cx, &mut |w, _, cx| {
+        if let Some(Modal::Settings { unlink, .. }) = &mut w.modal {
+            *unlink = Some((".env".into(), linked.clone()));
+        }
+        cx.notify();
+    });
+    wait(&mut cx, 100);
+    shoot(&mut cx, "3-settings-unlink");
+
+    update(&mut cx, &mut |w, window, cx| {
+        w.close_modal(window, cx);
+        w.open_new_worktree(root.clone(), window, cx);
+        if let Some(Modal::NewWorktree { input, .. }) = &w.modal {
+            input.update(cx, |input, cx| input.set_text("feat/review-ui", cx));
+        }
+    });
+    wait(&mut cx, 200);
+    shoot(&mut cx, "4-new-worktree");
+    // The start branch's dropdown, open.
+    mouse_to(&mut cx, 636., 467.);
+    wait(&mut cx, 100);
+    click(&mut cx, 636., 467., gpui::MouseButton::Left);
+    // Popups fade in on the app's clock, which here moves only when told.
+    shoot(&mut cx, "4-new-worktree-branches");
+    cx.advance_clock(Duration::from_millis(500));
+    shoot(&mut cx, "4-new-worktree-branches");
+
+    update(&mut cx, &mut |w, window, cx| {
+        w.close_modal(window, cx);
+        w.selected = None;
+        cx.notify();
+    });
+    wait(&mut cx, 200);
+    shoot(&mut cx, "5-nothing-selected");
+}
+
+/// Times refreshing a big project: the list of worktrees, then each
+/// worktree's changes, one after another and through the app's queue's
+/// parallelism. Point `HEATBLAST_BENCH_REPO` at one.
+#[test]
+#[ignore = "measures; needs HEATBLAST_BENCH_REPO"]
+fn bench_refresh() {
+    let Some(repo) = std::env::var_os("HEATBLAST_BENCH_REPO").map(PathBuf::from) else {
+        return;
+    };
+    let median = |mut times: Vec<Duration>| {
+        times.sort();
+        times[times.len() / 2].as_secs_f64() * 1000.
+    };
+    let state = load_project(&repo, None).unwrap();
+    let paths: Vec<PathBuf> = state.worktrees.iter().map(|w| w.path.clone()).collect();
+    let (mut list, mut one, mut serial, mut parallel, mut ignored) =
+        (vec![], vec![], vec![], vec![], vec![]);
+    for _ in 0..5 {
+        let started = Instant::now();
+        load_project(&repo, None).unwrap();
+        list.push(started.elapsed());
+
+        let started = Instant::now();
+        load_worktree(&paths[1], state.base.clone(), None);
+        one.push(started.elapsed());
+
+        let started = Instant::now();
+        for path in &paths {
+            load_worktree(path, state.base.clone(), None);
+        }
+        serial.push(started.elapsed());
+
+        let started = Instant::now();
+        let limit = crate::refresh::default_limit();
+        std::thread::scope(|scope| {
+            for chunk in paths.chunks(paths.len().div_ceil(limit)) {
+                let base = state.base.clone();
+                scope.spawn(move || {
+                    for path in chunk {
+                        load_worktree(path, base.clone(), None);
+                    }
+                });
+            }
+        });
+        parallel.push(started.elapsed());
+
+        // A build writing into an ignored folder.
+        let started = Instant::now();
+        let changed = (0..200)
+            .map(|i| PathBuf::from(format!("node_modules/dep{i}/lib/x1.js")))
+            .collect();
+        let result = load_worktree(&paths[1], state.base.clone(), Some(changed));
+        assert!(result.files.is_none());
+        ignored.push(started.elapsed());
+    }
+    println!(
+        "{} worktrees: list {:.0} ms; one worktree {:.0} ms; all, one at a time {:.0} ms; \
+         all, {} at a time {:.0} ms; 200 ignored paths {:.0} ms",
+        paths.len(),
+        median(list),
+        median(one),
+        median(serial),
+        crate::refresh::default_limit(),
+        median(parallel),
+        median(ignored),
+    );
+}
+
+/// Times the Changes view on a worktree with a huge diff: reading it, laying
+/// it out, and drawing frames while scrolling. Point `HEATBLAST_BENCH_DIFF`
+/// at a worktree with many changes.
+// Draws offscreen with the Mac's text system, like `screenshots`.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "measures; needs HEATBLAST_BENCH_DIFF"]
+fn bench_huge_diff() {
+    use gpui::{AppContext as _, HeadlessAppContext, size};
+    use std::sync::Arc;
+
+    let Some(repo) = std::env::var_os("HEATBLAST_BENCH_DIFF").map(PathBuf::from) else {
+        return;
+    };
+    let rss = || {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+            / 1024
+    };
+    let ms = |d: Duration| d.as_secs_f64() * 1000.;
+    let before = rss();
+    let started = Instant::now();
+    let files = diff::collect(&repo, None, &Default::default(), diff::Limits::DEFAULT).unwrap();
+    let collect = started.elapsed();
+    let lines: usize = files
+        .iter()
+        .flat_map(|f| &f.hunks)
+        .map(|h| h.lines.len())
+        .sum();
+    println!(
+        "collect: {:.0} ms, {} files, {} lines kept, {} MB more memory",
+        ms(collect),
+        files.len(),
+        lines,
+        rss().saturating_sub(before)
+    );
+    drop(files);
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+        Arc::new(crate::icons::Assets),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    let window = cx
+        .open_window(size(px(1600.), px(1000.)), move |window, cx| {
+            cx.new(|cx| Workspace::new(config_path, window, cx))
+        })
+        .unwrap();
+    let update =
+        |cx: &mut HeadlessAppContext,
+         f: &mut dyn FnMut(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
+            cx.update(|app| {
+                window
+                    .update(app, |w, window, cx| f(w, window, cx))
+                    .unwrap()
+            });
+        };
+    let draw = |cx: &mut HeadlessAppContext| {
+        let started = Instant::now();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        started.elapsed()
+    };
+    let root = repo.clone();
+    update(&mut cx, &mut |w, _, cx| w.insert_project(root.clone(), cx));
+    let until_loaded = Instant::now();
+    loop {
+        cx.run_until_parked();
+        if cx.update(|app| window.read(app).unwrap().projects[0].loaded) {
+            break;
+        }
+        assert!(until_loaded.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let worktree = cx.update(|app| {
+        window.read(app).unwrap().projects[0].worktrees[0]
+            .entry
+            .path
+            .clone()
+    });
+    let before = rss();
+    let started = Instant::now();
+    update(&mut cx, &mut |w, window, cx| {
+        w.select(worktree.clone(), window, cx);
+        w.open_changes(&worktree, None, window, cx);
+    });
+    // The longest frame while the diff loads, which is how long the app
+    // would freeze.
+    let mut longest = Duration::ZERO;
+    loop {
+        cx.run_until_parked();
+        longest = longest.max(draw(&mut cx));
+        let loaded = cx.update(|app| {
+            window
+                .read(app)
+                .unwrap()
+                .sessions
+                .get(&worktree)
+                .is_some_and(|s| s.diff.loaded)
+        });
+        if loaded {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(120));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let shown = started.elapsed();
+    let rows = cx.update(|app| {
+        window.read(app).unwrap().sessions[&worktree]
+            .diff
+            .rows
+            .len()
+    });
+    println!(
+        "shown in {:.0} ms, longest frame {:.0} ms, {} rows, {} MB more memory",
+        ms(shown),
+        ms(longest),
+        rows,
+        rss().saturating_sub(before)
+    );
+
+    // Syntax colours follow in the background.
+    let started = Instant::now();
+    loop {
+        cx.run_until_parked();
+        let coloured = cx.update(|app| {
+            let diff = &window.read(app).unwrap().sessions[&worktree].diff;
+            diff.files.is_empty() || !diff.colors.is_empty()
+        });
+        if coloured {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(120));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let files = cx.update(|app| {
+        window.read(app).unwrap().sessions[&worktree]
+            .diff
+            .files
+            .clone()
+    });
+    let cache = Default::default();
+    let cold = Instant::now();
+    let colors = diff::syntax_colors(&worktree, &files, &cache);
+    let cold = cold.elapsed();
+    let warm = Instant::now();
+    diff::syntax_colors(&worktree, &files, &cache);
+    println!(
+        "colours: on screen {:.0} ms after the diff; {} files coloured in {:.0} ms, {:.0} ms from the cache",
+        ms(started.elapsed()),
+        colors.iter().filter(|c| c.is_some()).count(),
+        ms(cold),
+        ms(warm.elapsed())
+    );
+
+    let mut frames = Vec::new();
+    for i in 0..200 {
+        let row = rows * i / 200;
+        update(&mut cx, &mut |w, _, _| {
+            w.sessions[&worktree]
+                .diff
+                .scroll
+                .scroll_to_item_strict(row, ScrollStrategy::Top)
+        });
+        frames.push(draw(&mut cx));
+    }
+    // The file list scrolls too.
+    let files = cx.update(|app| {
+        window.read(app).unwrap().sessions[&worktree]
+            .diff
+            .files
+            .len()
+    });
+    for i in 0..100 {
+        update(&mut cx, &mut |w, _, _| {
+            w.sessions[&worktree]
+                .diff
+                .files_scroll
+                .scroll_to_item_strict(files * i / 100, ScrollStrategy::Top)
+        });
+        frames.push(draw(&mut cx));
+    }
+    frames.sort();
+    println!(
+        "scrolling: frame median {:.2} ms, p99 {:.2} ms, worst {:.2} ms",
+        ms(frames[frames.len() / 2]),
+        ms(frames[frames.len() * 99 / 100]),
+        ms(frames[frames.len() - 1])
+    );
+}

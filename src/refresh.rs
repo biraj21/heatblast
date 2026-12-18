@@ -1,0 +1,144 @@
+//! Keeping Git work bounded: what to refresh, how many at once, and never
+//! the same thing twice at the same time.
+//!
+//! Refreshes are requested from many places (file events, the slow poll,
+//! the user), often in bursts. The queue folds repeats together: a job
+//! already waiting isn't added again, and one requested while it runs is run
+//! once more afterwards, since what it read may already be stale.
+
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Job {
+    /// Re-read a project's list of worktrees and its base branch.
+    Project(PathBuf),
+    /// Re-read which files a worktree changed.
+    Worktree(PathBuf),
+}
+
+pub struct Queue {
+    waiting: VecDeque<Job>,
+    running: HashSet<Job>,
+    again: HashSet<Job>,
+    limit: usize,
+}
+
+impl Queue {
+    /// At most `limit` jobs run at once.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            waiting: VecDeque::new(),
+            running: HashSet::new(),
+            again: HashSet::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    pub fn request(&mut self, job: Job) {
+        if self.running.contains(&job) {
+            self.again.insert(job);
+        } else if !self.waiting.contains(&job) {
+            // A project's list decides which worktrees need work, so it goes
+            // first.
+            match job {
+                Job::Project(_) => self.waiting.push_front(job),
+                Job::Worktree(_) => self.waiting.push_back(job),
+            }
+        }
+    }
+
+    /// The next job to start, if one may start now.
+    pub fn next(&mut self) -> Option<Job> {
+        if self.running.len() >= self.limit {
+            return None;
+        }
+        let job = self.waiting.pop_front()?;
+        self.running.insert(job.clone());
+        Some(job)
+    }
+
+    pub fn finished(&mut self, job: &Job) {
+        self.running.remove(job);
+        if self.again.remove(job) {
+            self.request(job.clone());
+        }
+    }
+
+    /// Forgets a job that no longer makes sense, such as a removed worktree.
+    pub fn cancel(&mut self, job: &Job) {
+        self.waiting.retain(|j| j != job);
+        self.again.remove(job);
+    }
+
+    #[cfg(test)]
+    pub fn is_idle(&self) -> bool {
+        self.waiting.is_empty() && self.running.is_empty()
+    }
+}
+
+/// How many refreshes run at once. Each runs a few Git processes that are
+/// mostly waiting on the disk, so a handful in parallel is a good use of a
+/// machine, while more would just compete with the agents for it.
+pub fn default_limit() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get() / 2)
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(name: &str) -> Job {
+        Job::Worktree(PathBuf::from(name))
+    }
+
+    #[test]
+    fn runs_a_bounded_number_at_once() {
+        let mut queue = Queue::new(2);
+        for name in ["a", "b", "c"] {
+            queue.request(w(name));
+        }
+        assert_eq!(queue.next(), Some(w("a")));
+        assert_eq!(queue.next(), Some(w("b")));
+        assert_eq!(queue.next(), None, "two are running");
+        queue.finished(&w("a"));
+        assert_eq!(queue.next(), Some(w("c")));
+        queue.finished(&w("b"));
+        queue.finished(&w("c"));
+        assert!(queue.is_idle());
+    }
+
+    #[test]
+    fn never_runs_one_job_twice_at_once() {
+        let mut queue = Queue::new(4);
+        queue.request(w("a"));
+        queue.request(w("a"));
+        assert_eq!(queue.next(), Some(w("a")));
+        assert_eq!(queue.next(), None, "a repeat while waiting is folded in");
+        // Asked for while running: runs once more afterwards, not alongside.
+        queue.request(w("a"));
+        queue.request(w("a"));
+        assert_eq!(queue.next(), None);
+        queue.finished(&w("a"));
+        assert_eq!(queue.next(), Some(w("a")));
+        queue.finished(&w("a"));
+        assert_eq!(queue.next(), None);
+    }
+
+    #[test]
+    fn projects_go_first_and_cancelled_jobs_go_away() {
+        let mut queue = Queue::new(1);
+        queue.request(w("a"));
+        queue.request(Job::Project("p".into()));
+        queue.request(w("b"));
+        queue.cancel(&w("b"));
+        assert_eq!(queue.next(), Some(Job::Project("p".into())));
+        queue.finished(&Job::Project("p".into()));
+        assert_eq!(queue.next(), Some(w("a")));
+        queue.finished(&w("a"));
+        assert_eq!(queue.next(), None);
+    }
+}

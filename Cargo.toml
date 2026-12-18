@@ -1,0 +1,67 @@
+[package]
+name = "heatblast"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# For Macs without the Metal Toolchain: compile shaders at launch, not at build time.
+runtime_shaders = ["gpui_platform/runtime_shaders"]
+
+[dependencies]
+alphanumeric-sort = "1.5.8"
+alacritty_terminal = "0.26.0"
+anyhow = "1.0.105"
+dirs = "7.0.0"
+futures = "0.3.34"
+gpui = "0.3.0"
+# The code editor. Zed's own editor is GPL, so this, built on the same GPUI.
+gpui-component = { version = "1.0.0", default-features = false, features = ["gpui-pre", "tree-sitter"] }
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+jiff = "0.2.46"
+log = "0.4.29"
+notify = "9.0.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+shlex = "2.0.1"
+similar = { version = "3.3.0", features = ["unicode"] }
+# Saving a file: write a temporary file beside it, then rename it into place.
+tempfile = "3.27.0"
+tree-sitter = "0.27.3"
+tree-sitter-bash = "0.25.1"
+tree-sitter-css = "0.25.0"
+tree-sitter-go = "0.25.0"
+tree-sitter-highlight = "0.27.3"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-json = "0.24.8"
+tree-sitter-md = "0.5.4"
+tree-sitter-python = "0.25.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-toml-ng = "0.7.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-yaml = "0.7.2"
+unicode-segmentation = "1.14.0"
+unicode-width = "0.2.3"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_platform_apple = { version = "=0.3.0", features = ["font-kit", "test-support"] }
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
+gpui_platform = { version = "0.3.0", features = ["test-support", "font-kit"] }
+
+# Releases are built rarely and run for days, so build time is traded for a
+# faster, smaller app:
+# - `lto = true` (fat) optimises across every crate, GPUI and the grammars
+#   included, not one crate at a time.
+# - `codegen-units = 1` lets the optimiser see each crate whole.
+# - `panic = "abort"`: a panic is a bug, and unwinding would leave the app
+#   half alive: a PTY or watcher thread gone, a terminal frozen, a refresh
+#   that never finishes. The panic hook writes the panic and a backtrace to
+#   the log first (see `logging.rs`), then the app exits.
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

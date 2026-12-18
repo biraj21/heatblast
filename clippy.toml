@@ -1,0 +1,5 @@
+# A path shown to people goes through paths::display, so every label and
+# message names paths the same way.
+disallowed-methods = [
+    { path = "std::path::Path::display", reason = "show paths with crate::paths::display" },
+]

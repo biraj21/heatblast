@@ -1,0 +1,481 @@
+//! Syntax colours for the diff view and the editor, from tree-sitter and each
+//! grammar's own highlight query. Whole files are highlighted, never the diff's fragments,
+//! so a line inside a multi-line string or comment is coloured as what it
+//! is. The result is kept per line, with a hash of each line's text, so the
+//! diff only uses colours for lines that really match.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
+use std::sync::OnceLock;
+
+use gpui::{FontStyle, FontWeight, HighlightStyle};
+use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
+
+use crate::theme;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    Rust,
+    TypeScript,
+    Tsx,
+    JavaScript,
+    Python,
+    Go,
+    Json,
+    Toml,
+    Yaml,
+    Markdown,
+    MarkdownInline,
+    Shell,
+    Css,
+}
+
+const LANGUAGES: usize = 13;
+
+/// File extensions, and the names code fences and injections use.
+const NAMES_BY_LANGUAGE: &[(&str, Language)] = &[
+    ("rs", Language::Rust),
+    ("rust", Language::Rust),
+    ("ts", Language::TypeScript),
+    ("mts", Language::TypeScript),
+    ("cts", Language::TypeScript),
+    ("typescript", Language::TypeScript),
+    ("tsx", Language::Tsx),
+    ("js", Language::JavaScript),
+    ("jsx", Language::JavaScript),
+    ("mjs", Language::JavaScript),
+    ("cjs", Language::JavaScript),
+    ("javascript", Language::JavaScript),
+    ("py", Language::Python),
+    ("pyi", Language::Python),
+    ("python", Language::Python),
+    ("go", Language::Go),
+    ("golang", Language::Go),
+    ("json", Language::Json),
+    ("jsonc", Language::Json),
+    ("toml", Language::Toml),
+    ("yaml", Language::Yaml),
+    ("yml", Language::Yaml),
+    ("md", Language::Markdown),
+    ("markdown", Language::Markdown),
+    ("markdown_inline", Language::MarkdownInline),
+    ("sh", Language::Shell),
+    ("bash", Language::Shell),
+    ("zsh", Language::Shell),
+    ("shell", Language::Shell),
+    ("console", Language::Shell),
+    ("css", Language::Css),
+];
+
+impl Language {
+    /// By file name, as editors do.
+    pub fn for_path(path: &str) -> Option<Self> {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        match name {
+            "Cargo.lock" | "Pipfile" | "poetry.lock" | "uv.lock" => return Some(Language::Toml),
+            ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile" | ".envrc" => {
+                return Some(Language::Shell);
+            }
+            _ => {}
+        }
+        // `.env`, `.env.local`, `prod.env`: `KEY=value` lines and `#`
+        // comments, which read as shell.
+        if name == ".env" || name.starts_with(".env.") || name.ends_with(".env") {
+            return Some(Language::Shell);
+        }
+        let extension = name.rsplit_once('.')?.1.to_ascii_lowercase();
+        Self::for_name(&extension)
+    }
+
+    /// By the names code fences and injections use: `rust`, `ts`, `sh`.
+    fn for_name(name: &str) -> Option<Self> {
+        let name = name.to_ascii_lowercase();
+        NAMES_BY_LANGUAGE
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, language)| *language)
+    }
+
+    /// Every name and file extension the language goes by.
+    pub fn aliases(self) -> impl Iterator<Item = &'static str> {
+        NAMES_BY_LANGUAGE
+            .iter()
+            .filter(move |(_, language)| *language == self)
+            .map(|(name, _)| *name)
+    }
+
+    /// Every language, for registering them all with the editor.
+    pub const ALL: [Language; LANGUAGES] = [
+        Language::Rust,
+        Language::TypeScript,
+        Language::Tsx,
+        Language::JavaScript,
+        Language::Python,
+        Language::Go,
+        Language::Json,
+        Language::Toml,
+        Language::Yaml,
+        Language::Markdown,
+        Language::MarkdownInline,
+        Language::Shell,
+        Language::Css,
+    ];
+
+    /// The name the editor knows the language by. Injections, such as a
+    /// fenced code block in Markdown, name languages the same way.
+    pub fn name(self) -> &'static str {
+        match self {
+            Language::Rust => "rust",
+            Language::TypeScript => "typescript",
+            Language::Tsx => "tsx",
+            Language::JavaScript => "javascript",
+            Language::Python => "python",
+            Language::Go => "go",
+            Language::Json => "json",
+            Language::Toml => "toml",
+            Language::Yaml => "yaml",
+            Language::Markdown => "markdown",
+            Language::MarkdownInline => "markdown_inline",
+            Language::Shell => "bash",
+            Language::Css => "css",
+        }
+    }
+
+    /// The grammar, its highlight query and its injection query.
+    pub fn grammar(self) -> (tree_sitter::Language, String, &'static str) {
+        let typescript_highlights = || {
+            // TypeScript's query adds to JavaScript's.
+            format!(
+                "{}\n{}",
+                tree_sitter_typescript::HIGHLIGHTS_QUERY,
+                tree_sitter_javascript::HIGHLIGHT_QUERY
+            )
+        };
+        match self {
+            Language::Rust => (
+                tree_sitter_rust::LANGUAGE.into(),
+                tree_sitter_rust::HIGHLIGHTS_QUERY.into(),
+                tree_sitter_rust::INJECTIONS_QUERY,
+            ),
+            Language::TypeScript => (
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                typescript_highlights(),
+                tree_sitter_javascript::INJECTIONS_QUERY,
+            ),
+            Language::Tsx => (
+                tree_sitter_typescript::LANGUAGE_TSX.into(),
+                format!(
+                    "{}\n{}",
+                    typescript_highlights(),
+                    tree_sitter_javascript::JSX_HIGHLIGHT_QUERY
+                ),
+                tree_sitter_javascript::INJECTIONS_QUERY,
+            ),
+            Language::JavaScript => (
+                tree_sitter_javascript::LANGUAGE.into(),
+                format!(
+                    "{}\n{}",
+                    tree_sitter_javascript::HIGHLIGHT_QUERY,
+                    tree_sitter_javascript::JSX_HIGHLIGHT_QUERY
+                ),
+                tree_sitter_javascript::INJECTIONS_QUERY,
+            ),
+            Language::Python => (
+                tree_sitter_python::LANGUAGE.into(),
+                tree_sitter_python::HIGHLIGHTS_QUERY.into(),
+                "",
+            ),
+            Language::Go => (
+                tree_sitter_go::LANGUAGE.into(),
+                tree_sitter_go::HIGHLIGHTS_QUERY.into(),
+                "",
+            ),
+            Language::Json => (
+                tree_sitter_json::LANGUAGE.into(),
+                tree_sitter_json::HIGHLIGHTS_QUERY.into(),
+                "",
+            ),
+            Language::Toml => (
+                tree_sitter_toml_ng::LANGUAGE.into(),
+                tree_sitter_toml_ng::HIGHLIGHTS_QUERY.into(),
+                "",
+            ),
+            Language::Yaml => (
+                tree_sitter_yaml::LANGUAGE.into(),
+                tree_sitter_yaml::HIGHLIGHTS_QUERY.into(),
+                "",
+            ),
+            Language::Markdown => (
+                tree_sitter_md::LANGUAGE.into(),
+                tree_sitter_md::HIGHLIGHT_QUERY_BLOCK.into(),
+                tree_sitter_md::INJECTION_QUERY_BLOCK,
+            ),
+            Language::MarkdownInline => (
+                tree_sitter_md::INLINE_LANGUAGE.into(),
+                tree_sitter_md::HIGHLIGHT_QUERY_INLINE.into(),
+                tree_sitter_md::INJECTION_QUERY_INLINE,
+            ),
+            Language::Shell => (
+                tree_sitter_bash::LANGUAGE.into(),
+                tree_sitter_bash::HIGHLIGHT_QUERY.into(),
+                "",
+            ),
+            Language::Css => (
+                tree_sitter_css::LANGUAGE.into(),
+                tree_sitter_css::HIGHLIGHTS_QUERY.into(),
+                "",
+            ),
+        }
+    }
+
+    /// The grammar and its queries, compiled once, on first use.
+    fn config(self) -> Option<&'static HighlightConfiguration> {
+        static CONFIGS: [OnceLock<Option<HighlightConfiguration>>; LANGUAGES] =
+            [const { OnceLock::new() }; LANGUAGES];
+        CONFIGS[self as usize]
+            .get_or_init(|| {
+                let (language, highlights, injections) = self.grammar();
+                let mut config = HighlightConfiguration::new(
+                    language,
+                    format!("{self:?}"),
+                    &highlights,
+                    injections,
+                    "",
+                )
+                .map_err(|error| log::warn!("{self:?} highlighting is off: {error}"))
+                .ok()?;
+                config.configure(&NAMES);
+                Some(config)
+            })
+            .as_ref()
+    }
+}
+
+/// The capture names coloured, as the grammars' queries spell them. A
+/// longer name such as `function.method` takes the colour of `function`.
+const NAMES: [&str; 22] = [
+    "attribute",
+    "comment",
+    "constant",
+    "boolean",
+    "number",
+    "constructor",
+    "type",
+    "escape",
+    "string.special",
+    "string",
+    "function",
+    "keyword",
+    "operator",
+    "label",
+    "property",
+    "tag",
+    "variable.builtin",
+    "text.title",
+    "text.literal",
+    "text.uri",
+    "text.emphasis",
+    "text.strong",
+];
+
+#[cfg(test)]
+pub fn name(ix: u8) -> &'static str {
+    NAMES[ix as usize]
+}
+
+/// How a capture from [`NAMES`] is drawn.
+pub fn style(ix: u8) -> HighlightStyle {
+    let color = |c| HighlightStyle {
+        color: Some(c),
+        ..Default::default()
+    };
+    match NAMES.get(ix as usize).copied().unwrap_or("") {
+        "comment" => HighlightStyle {
+            color: Some(theme::syntax_comment()),
+            font_style: Some(FontStyle::Italic),
+            ..Default::default()
+        },
+        "keyword" => color(theme::syntax_keyword()),
+        "string" | "text.literal" => color(theme::green()),
+        "escape" | "string.special" | "operator" | "text.uri" => color(theme::syntax_cyan()),
+        "function" => color(theme::accent()),
+        "type" | "constructor" => color(theme::yellow()),
+        "constant" | "boolean" | "number" => color(theme::syntax_number()),
+        "attribute" | "property" | "tag" | "label" | "variable.builtin" => color(theme::red()),
+        "text.title" => HighlightStyle {
+            color: Some(theme::accent()),
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        },
+        "text.emphasis" => HighlightStyle {
+            font_style: Some(FontStyle::Italic),
+            ..Default::default()
+        },
+        "text.strong" => HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        },
+        _ => HighlightStyle::default(),
+    }
+}
+
+/// Coloured pieces of one line: byte ranges within it, and what they are.
+pub type Spans = Vec<(Range<u32>, u8)>;
+
+/// A whole file's colours, line by line.
+pub struct FileColors {
+    lines: Vec<Spans>,
+    hashes: Vec<u64>,
+}
+
+impl FileColors {
+    /// The colours of line `number` (from 1), if `text` is what that line
+    /// held when it was highlighted.
+    pub fn line(&self, number: u32, text: &str) -> Option<&Spans> {
+        let ix = number.checked_sub(1)? as usize;
+        (self.hashes.get(ix) == Some(&hash(text))).then(|| &self.lines[ix])
+    }
+}
+
+fn hash(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Highlights a whole file. `None` for a language that couldn't be set up
+/// or text the parser gave up on.
+pub fn highlight(language: Language, text: &str) -> Option<FileColors> {
+    let config = language.config()?;
+    let mut highlighter = Highlighter::new();
+    let events = highlighter
+        .highlight(config, text.as_bytes(), None, None, |name| {
+            Language::for_name(name).and_then(Language::config)
+        })
+        .ok()?;
+
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(ix, _)| ix + 1))
+        .collect();
+    let mut lines: Vec<Spans> = vec![Vec::new(); starts.len()];
+    let mut stack: Vec<u8> = Vec::new();
+    for event in events {
+        match event.ok()? {
+            HighlightEvent::HighlightStart(h) => stack.push(h.0 as u8),
+            HighlightEvent::HighlightEnd => {
+                stack.pop();
+            }
+            HighlightEvent::Source { start, end } => {
+                let Some(&style) = stack.last() else {
+                    continue;
+                };
+                // Split the piece at line ends.
+                let mut line = starts.partition_point(|&s| s <= start) - 1;
+                let mut from = start;
+                while from < end {
+                    let line_start = starts[line];
+                    let line_end = starts
+                        .get(line + 1)
+                        .map(|next| next - 1)
+                        .unwrap_or(text.len());
+                    let to = end.min(line_end);
+                    if to > from {
+                        lines[line]
+                            .push(((from - line_start) as u32..(to - line_start) as u32, style));
+                    }
+                    from = line_end + 1;
+                    line += 1;
+                    if line >= starts.len() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let hashes = starts
+        .iter()
+        .enumerate()
+        .map(|(ix, &start)| {
+            let end = starts
+                .get(ix + 1)
+                .map(|next| next - 1)
+                .unwrap_or(text.len());
+            hash(&text[start..end])
+        })
+        .collect();
+    Some(FileColors { lines, hashes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(colors: &FileColors, number: u32, text: &str) -> Vec<(String, &'static str)> {
+        colors
+            .line(number, text)
+            .unwrap()
+            .iter()
+            .map(|(range, ix)| {
+                (
+                    text[range.start as usize..range.end as usize].to_string(),
+                    NAMES[*ix as usize],
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_language_compiles_its_queries() {
+        for language in [
+            Language::Rust,
+            Language::TypeScript,
+            Language::Tsx,
+            Language::JavaScript,
+            Language::Python,
+            Language::Go,
+            Language::Json,
+            Language::Toml,
+            Language::Yaml,
+            Language::Markdown,
+            Language::MarkdownInline,
+            Language::Shell,
+            Language::Css,
+        ] {
+            assert!(language.config().is_some(), "{language:?}");
+        }
+    }
+
+    #[test]
+    fn whole_files_colour_lines_inside_comments_and_strings() {
+        let text = "fn main() {\n    /* a comment\n    still a comment */\n    let s = \"one\n two\";\n}\n";
+        let colors = highlight(Language::Rust, text).unwrap();
+        assert!(names(&colors, 1, "fn main() {").contains(&("fn".into(), "keyword")));
+        // Alone, this line would look like code.
+        assert_eq!(
+            names(&colors, 3, "    still a comment */"),
+            [("    still a comment */".into(), "comment")]
+        );
+        assert_eq!(names(&colors, 5, " two\";"), [(" two\"".into(), "string")]);
+        // A line that doesn't match what was highlighted gets nothing.
+        assert!(colors.line(3, "something else").is_none());
+        assert!(colors.line(99, "").is_none());
+    }
+
+    #[test]
+    fn languages_come_from_file_names() {
+        assert_eq!(Language::for_path("src/main.rs"), Some(Language::Rust));
+        assert_eq!(Language::for_path("web/App.TSX"), Some(Language::Tsx));
+        assert_eq!(Language::for_path("Cargo.lock"), Some(Language::Toml));
+        assert_eq!(Language::for_path("ci/deploy.yml"), Some(Language::Yaml));
+        assert_eq!(Language::for_path("Makefile"), None);
+        assert_eq!(Language::for_path("notes.txt"), None);
+    }
+
+    #[test]
+    fn code_in_markdown_is_coloured_as_its_language() {
+        let text = "# Title\n\n```rust\nlet x = 1;\n```\n";
+        let colors = highlight(Language::Markdown, text).unwrap();
+        assert!(names(&colors, 1, "# Title").contains(&("Title".into(), "text.title")));
+        assert!(names(&colors, 4, "let x = 1;").contains(&("let".into(), "keyword")));
+    }
+}

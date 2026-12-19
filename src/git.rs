@@ -631,9 +631,15 @@ pub fn default_worktree_path(home: &Path, repo: &Path, branch: &str) -> PathBuf 
 pub struct Branch {
     /// As Git shortens it: `main`, or `origin/main` for a remote one.
     pub name: String,
-    /// For a remote branch, the remote and the branch's name there:
-    /// `("origin", "main")`.
+    /// The full ref: `refs/heads/main`, `refs/remotes/origin/main`.
+    pub full: String,
+    /// For a remote branch, the remote and the rest of its name:
+    /// `("origin", "main")`. Usually the branch's name on the remote too,
+    /// but the remote's fetch refspecs decide that; see [`fetch_into`].
     pub upstream: Option<(String, String)>,
+    /// For a local branch with a remote upstream, that remote and the
+    /// upstream's full ref: `("origin", "refs/remotes/origin/main")`.
+    pub tracks: Option<(String, String)>,
 }
 
 impl Branch {
@@ -662,7 +668,7 @@ pub fn branches(repo: &Path) -> Result<(Vec<Branch>, Vec<String>)> {
             // The last key sorts first: newest commit, then name.
             "--sort=refname",
             "--sort=-committerdate",
-            "--format=%(refname)%00%(refname:short)%00%(symref)",
+            "--format=%(refname)%00%(refname:short)%00%(symref)%00%(upstream:remotename)%00%(upstream)",
             "refs/heads",
             "refs/remotes",
         ],
@@ -676,6 +682,13 @@ pub fn branches(repo: &Path) -> Result<(Vec<Branch>, Vec<String>)> {
             if !symref.is_empty() {
                 return None;
             }
+            let (tracks_remote, tracks) =
+                (fields.next().unwrap_or(""), fields.next().unwrap_or(""));
+            // An upstream of "." is another local branch, not a remote's.
+            let tracks = (!tracks_remote.is_empty()
+                && tracks_remote != "."
+                && tracks.starts_with("refs/remotes/"))
+            .then(|| (tracks_remote.to_string(), tracks.to_string()));
             let upstream = match full.strip_prefix("refs/remotes/") {
                 // Remote names can hold a slash, so the longest that fits.
                 Some(rest) => {
@@ -687,9 +700,12 @@ pub fn branches(repo: &Path) -> Result<(Vec<Branch>, Vec<String>)> {
                 }
                 None => None,
             };
+            let tracks = if upstream.is_none() { tracks } else { None };
             Some(Branch {
                 name: short.to_string(),
+                full: full.to_string(),
                 upstream,
+                tracks,
             })
         })
         .collect();
@@ -818,6 +834,16 @@ pub fn create_worktree(
     start: Option<&str>,
 ) -> Result<PathBuf> {
     let checkout = worktree_checkout(repo, branch)?;
+    create_worktree_with_checkout(repo, home, branch, start, checkout)
+}
+
+fn create_worktree_with_checkout(
+    repo: &Path,
+    home: &Path,
+    branch: &str,
+    start: Option<&str>,
+    checkout: Checkout,
+) -> Result<PathBuf> {
     let path = default_worktree_path(home, repo, checkout.branch(branch));
     add_checkout(repo, &path, branch, start, checkout)?;
     Ok(listed_path(repo, &path))
@@ -928,6 +954,628 @@ pub fn push(worktree: &Path) -> Result<String> {
         bail!("git push failed")
     } else {
         bail!("{stderr}")
+    }
+}
+
+/// Fetching one branch is small, so a minute without an answer means the
+/// connection is hung, or something is waiting for a password nobody can type.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Why Git failed, in one line: its `fatal:` or `error:` line, which is the
+/// reason; the lines after it (`Please make sure you have the correct
+/// access rights`, `and the repository exists.`) are advice. Without one,
+/// the last line. No final period, as messages here add their own.
+fn git_reason(output: &Output, fallback: &str) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let reason = lines
+        .iter()
+        .find_map(|line| {
+            line.strip_prefix("fatal: ")
+                .or_else(|| line.strip_prefix("error: "))
+        })
+        .or_else(|| lines.last().copied())
+        .unwrap_or(fallback);
+    reason.trim_end_matches('.').to_string()
+}
+
+/// One of a remote's fetch refspecs from its config.
+struct Refspec {
+    force: bool,
+    src: String,
+    dst: String,
+}
+
+/// Reads eligible remote-tracking mappings and their source exclusions.
+/// A short positive source like `main` names `refs/heads/main`.
+fn fetch_refspecs(repo: &Path, remote: &str) -> (Vec<Refspec>, Vec<String>) {
+    let config = run(
+        repo,
+        &["config", "--get-all", &format!("remote.{remote}.fetch")],
+    )
+    .unwrap_or_default();
+    let (mut mappings, mut exclusions) = (Vec::new(), Vec::new());
+    for line in config.lines().map(str::trim) {
+        if let Some(exclusion) = line.strip_prefix('^') {
+            exclusions.push(exclusion.to_string());
+            continue;
+        }
+        let (force, line) = match line.strip_prefix('+') {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        let Some((src, dst)) = line.split_once(':') else {
+            continue;
+        };
+        // Never write a local branch as a side effect of fetching.
+        if !dst.starts_with("refs/remotes/") {
+            continue;
+        }
+        let src = if src.starts_with("refs/") || src == "HEAD" {
+            src.to_string()
+        } else {
+            format!("refs/heads/{src}")
+        };
+        mappings.push(Refspec {
+            force,
+            src,
+            dst: dst.to_string(),
+        });
+    }
+    (mappings, exclusions)
+}
+
+/// Returns the part matched by a refspec's wildcard, or an empty match
+/// for an exact refspec.
+fn match_ref<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
+    match pattern.split_once('*') {
+        Some((prefix, suffix)) => name.strip_prefix(prefix)?.strip_suffix(suffix),
+        None => (name == pattern).then_some(""),
+    }
+}
+
+/// `name` matched against one side of a refspec and rewritten as the other:
+/// with `refs/heads/*` → `refs/remotes/origin/*`, `refs/heads/dev` becomes
+/// `refs/remotes/origin/dev`.
+fn map_ref(from: &str, to: &str, name: &str) -> Option<String> {
+    if from.contains('*') != to.contains('*') {
+        return None;
+    }
+    Some(to.replacen('*', match_ref(from, name)?, 1))
+}
+
+/// One ref to fetch, and the one remote-tracking ref to keep it in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Fetch {
+    source: String,
+    tracking: String,
+    force: bool,
+}
+
+impl Fetch {
+    fn is_excluded(&self, exclusions: &[String]) -> bool {
+        exclusions
+            .iter()
+            .any(|pattern| match_ref(pattern, &self.source).is_some())
+    }
+
+    /// The refspec that updates `tracking` and nothing else, whatever other
+    /// refspecs the remote has for the same source.
+    fn refspec(&self) -> String {
+        let force = if self.force { "+" } else { "" };
+        format!("{force}{}:{}", self.source, self.tracking)
+    }
+}
+
+/// What fetching the remote-tracking ref `tracking` means: the ref on the
+/// remote that it's fetched from, by the remote's refspecs read backwards.
+/// Usually `refs/remotes/origin/dev` comes from `refs/heads/dev`, but a
+/// remote can be set up to map its branches anywhere.
+fn fetch_into(mappings: &[Refspec], tracking: &str) -> Option<Fetch> {
+    mappings.iter().find_map(|spec| {
+        Some(Fetch {
+            source: map_ref(&spec.dst, &spec.src, tracking)?,
+            tracking: tracking.to_string(),
+            force: spec.force,
+        })
+    })
+}
+
+/// What fetching the remote's `source` means: where its refspecs keep it.
+fn fetch_from(mappings: &[Refspec], source: &str) -> Option<Fetch> {
+    mappings.iter().find_map(|spec| {
+        Some(Fetch {
+            tracking: map_ref(&spec.src, &spec.dst, source)?,
+            source: source.to_string(),
+            force: spec.force,
+        })
+    })
+}
+
+/// The remote a branch that names none would come from: `origin`, or the
+/// only remote there is.
+fn default_remote(remotes: &[String]) -> Option<String> {
+    remotes
+        .iter()
+        .find(|r| *r == "origin")
+        .or_else(|| (remotes.len() == 1).then(|| &remotes[0]))
+        .cloned()
+}
+
+/// What "Fetch first" updates for a start, given as listed or as a full
+/// ref: the remote, and the remote-tracking ref fetched. A remote branch
+/// is its own; a local branch's is its upstream, or without one, a
+/// same-named branch on `origin`.
+fn fetch_target(branches: &[Branch], start: &str) -> Option<(String, String)> {
+    let branch = branches
+        .iter()
+        .find(|b| b.full == start)
+        .or_else(|| branches.iter().find(|b| b.name == start))?;
+    if let Some((remote, _)) = &branch.upstream {
+        return Some((remote.clone(), branch.full.clone()));
+    }
+    if let Some(tracks) = &branch.tracks {
+        return Some(tracks.clone());
+    }
+    let local = branch.full.strip_prefix("refs/heads/")?;
+    let fallback = format!("refs/remotes/origin/{local}");
+    branches
+        .iter()
+        .any(|b| b.full == fallback)
+        .then(|| ("origin".to_string(), fallback))
+}
+
+/// The remote "Fetch first" would fetch from, for the dialog to name: the
+/// same decision [`fresh_start`] makes, so the two can't disagree.
+pub fn fetch_remote(
+    branches: &[Branch],
+    remotes: &[String],
+    checkout: Option<&Checkout>,
+    start: Option<&str>,
+) -> Option<String> {
+    match checkout {
+        Some(Checkout::Track { upstream, .. }) => {
+            return remote_branch(branches, upstream).and_then(|b| b.upstream.clone().map(|u| u.0));
+        }
+        Some(Checkout::HidesRemote(remote)) => return Some(remote.clone()),
+        _ => {}
+    }
+    start
+        .and_then(|start| fetch_target(branches, start))
+        .map(|(remote, _)| remote)
+        .or_else(|| default_remote(remotes))
+}
+
+/// The remote branch that [`checkout`] calls `upstream` (`origin/dev`),
+/// found by its parts: its listed name can differ (`remotes/origin/dev`
+/// when a tag or branch is also called `origin/dev`).
+fn remote_branch<'a>(branches: &'a [Branch], upstream: &str) -> Option<&'a Branch> {
+    branches.iter().find(|b| {
+        b.upstream
+            .as_ref()
+            .is_some_and(|(remote, name)| format!("{remote}/{name}") == upstream)
+    })
+}
+
+/// The full ref `rev` names, following a symbolic one (`origin/HEAD`) to
+/// the branch it points at. `None` for a commit or anything not a ref.
+pub fn full_ref(repo: &Path, rev: &str) -> Option<String> {
+    let full = run(
+        repo,
+        // --verify, or --end-of-options is echoed back as if it were a ref.
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--symbolic-full-name",
+            "--end-of-options",
+            rev,
+        ],
+    )
+    .ok()?;
+    let full = full.trim();
+    if full.is_empty() {
+        return None;
+    }
+    Some(
+        run(repo, &["symbolic-ref", "--quiet", full])
+            .ok()
+            .map(|target| target.trim().to_string())
+            .filter(|target| !target.is_empty())
+            .unwrap_or_else(|| full.to_string()),
+    )
+}
+
+/// What's left of a deadline that the remote's answers share, so asking
+/// and then fetching can't take two full timeouts between them.
+fn time_left(deadline: Instant) -> std::result::Result<Duration, String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err("it didn't answer in time".into())
+    } else {
+        Ok(left)
+    }
+}
+
+/// The object IDs the remote advertises for these refs.
+fn remote_refs(
+    repo: &Path,
+    remote: &str,
+    refs: &[&str],
+    deadline: Instant,
+) -> std::result::Result<HashMap<String, String>, String> {
+    let mut args = vec!["ls-remote", "--end-of-options", remote];
+    args.extend_from_slice(refs);
+    let output = execute(command(repo).args(&args), None, time_left(deadline)?)
+        .map_err(|error| format!("{error:#}"))?;
+    if !output.status.success() {
+        return Err(git_reason(&output, "git ls-remote failed"));
+    }
+    // The patterns match the ends of names, so keep only exact ones.
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(_, name)| refs.contains(name))
+        .map(|(oid, name)| (name.to_string(), oid.to_string()))
+        .collect())
+}
+
+/// Updates just the named tracking ref and checks it reached the advertised
+/// object. Git can exit successfully after rejecting a shallow ref update.
+fn fetch_ref(
+    repo: &Path,
+    remote: &str,
+    fetch: &Fetch,
+    expected: &str,
+    deadline: Instant,
+) -> std::result::Result<(), String> {
+    let refspec = fetch.refspec();
+    // --refmap= because Git otherwise also applies every configured
+    // refspec for the same source, even with a destination given here.
+    let args = [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--refmap=",
+        "--end-of-options",
+        remote,
+        &refspec,
+    ];
+    let output = execute(command(repo).args(args), None, time_left(deadline)?)
+        .map_err(|error| format!("{error:#}"))?;
+    if !output.status.success() {
+        return Err(git_reason(&output, "git fetch failed"));
+    }
+    let actual = run(
+        repo,
+        &["rev-parse", "--verify", "--end-of-options", &fetch.tracking],
+    );
+    if actual.as_deref().is_ok_and(|oid| oid.trim() == expected) {
+        return Ok(());
+    }
+    Err(git_reason(
+        &output,
+        &format!(
+            "couldn't verify the fetched commit for {}. The branch may have moved during the fetch",
+            short_ref(&fetch.tracking)
+        ),
+    ))
+}
+
+/// How many commits `a` has that `b` doesn't, and the other way round.
+fn ahead_behind(repo: &Path, a: &str, b: &str) -> Result<(usize, usize)> {
+    let out = run(
+        repo,
+        &["rev-list", "--left-right", "--count", &format!("{a}...{b}")],
+    )?;
+    let mut counts = out.split_whitespace().map(str::parse::<usize>);
+    match (counts.next(), counts.next()) {
+        (Some(Ok(ahead)), Some(Ok(behind))) => Ok((ahead, behind)),
+        _ => bail!("couldn't compare {a} and {b}"),
+    }
+}
+
+fn commits(n: usize) -> String {
+    if n == 1 {
+        "1 commit".into()
+    } else {
+        format!("{n} commits")
+    }
+}
+
+/// `refs/remotes/origin/dev` as `origin/dev`, for messages.
+fn short_ref(full: &str) -> &str {
+    full.strip_prefix("refs/remotes/")
+        .or_else(|| full.strip_prefix("refs/heads/"))
+        .unwrap_or(full)
+}
+
+/// What a new worktree does after fetching, and what to tell about it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FreshStart {
+    /// Where a new branch starts.
+    start: Option<String>,
+    checkout: Checkout,
+    /// Something worth saying: it started somewhere other than picked, or
+    /// nothing could be fetched. `None` when it simply did what was asked.
+    pub note: Option<String>,
+}
+
+impl FreshStart {
+    pub fn create_worktree(&self, repo: &Path, home: &Path, branch: &str) -> Result<PathBuf> {
+        // A concurrent fetch can change which names exist. Keep the
+        // checkout mode this request chose from its own fetch.
+        create_worktree_with_checkout(
+            repo,
+            home,
+            branch,
+            self.start.as_deref(),
+            self.checkout.clone(),
+        )
+    }
+}
+
+/// What to say when giving up, with the way out.
+const UNCHECK: &str = "Or uncheck \"Fetch first\" to use what's already on this Mac.";
+
+/// Brings what a new worktree for `branch` starts from up to date with its
+/// remote, as the New Worktree dialog's "Fetch first" asks, and decides
+/// where it starts:
+///
+/// - a remote branch (`origin/dev`) is fetched and used;
+/// - a local branch (`dev`) has its remote branch fetched; if `dev` is
+///   behind, the fresh remote branch is used instead, and if it's ahead,
+///   `dev` is, since it already has everything. If both moved, it stops:
+///   either choice would leave out someone's commits. The local branch is
+///   never moved; it may be checked out somewhere else;
+/// - a branch typed that exists on the remote, even one pushed since the
+///   last fetch, and typed as `dev` or `origin/dev`, is fetched and then
+///   checked out tracking it, not shadowed by a new local branch.
+///
+/// Only remote-tracking refs are written, each named in the fetch. The name
+/// is checked before anything goes over the network, the remote is asked
+/// once what it has, then fetched once, within one shared timeout. When
+/// asked to fetch and it can't, it's an error, not a quiet fallback to
+/// what's on this Mac: the person asked for the latest. The exception is a
+/// local branch whose remote branch is gone; it's still there to start
+/// from, and the note says so.
+pub fn fresh_start(repo: &Path, branch: &str, start: Option<&str>) -> Result<FreshStart> {
+    check_branch_name(repo, branch)?;
+    let deadline = Instant::now() + FETCH_TIMEOUT;
+    let (branches, remotes) = branches(repo)?;
+    let decision = checkout(&branches, &remotes, branch);
+    let plain = |note: Option<String>| FreshStart {
+        start: start.map(String::from),
+        checkout: decision.clone(),
+        note,
+    };
+    let unreachable = |remote: &str, reason: String| {
+        anyhow::anyhow!("Couldn't reach {remote}: {reason}. {UNCHECK}")
+    };
+    let fetch = |remote: &str, wanted: &Fetch, oid: &str| {
+        fetch_ref(repo, remote, wanted, oid, deadline)
+            .map_err(|reason| anyhow::anyhow!("Couldn't fetch from {remote}: {reason}. {UNCHECK}"))
+    };
+    let excluded = |remote: &str, wanted: &Fetch| {
+        anyhow::anyhow!(
+            "{} is excluded by {remote}'s fetch settings. {UNCHECK}",
+            short_ref(&wanted.source)
+        )
+    };
+    // What to ask the remote for under the typed name: `dev`, or `dev` on
+    // origin for `origin/dev`, which may have been pushed since the last
+    // fetch, so it's asked about before the name is refused.
+    let (remote_for_typed, typed_there) = match &decision {
+        // Checked out as it is; the dialog doesn't offer to fetch.
+        Checkout::Local(_) => return Ok(plain(None)),
+        Checkout::RemoteConflict { .. } => {
+            bail!("{}", decision.problem(branch).unwrap_or_default())
+        }
+        Checkout::Track { upstream, .. } => {
+            let found = remote_branch(&branches, upstream)
+                .and_then(|b| Some((b.upstream.clone()?.0, b.full.clone())));
+            let Some((remote, tracking)) = found else {
+                bail!("Lost track of {upstream}. {UNCHECK}");
+            };
+            let (mappings, exclusions) = fetch_refspecs(repo, &remote);
+            let Some(wanted) = fetch_into(&mappings, &tracking) else {
+                bail!("{remote}'s fetch settings don't update {upstream}. {UNCHECK}");
+            };
+            if wanted.is_excluded(&exclusions) {
+                return Err(excluded(&remote, &wanted));
+            }
+            let advertised = remote_refs(repo, &remote, &[&wanted.source], deadline)
+                .map_err(|reason| unreachable(&remote, reason))?;
+            let Some(oid) = advertised.get(&wanted.source) else {
+                bail!(
+                    "{upstream} isn't on {remote} anymore: it was deleted. Choose another \
+                     name. {UNCHECK}"
+                );
+            };
+            fetch(&remote, &wanted, oid)?;
+            return Ok(plain(None));
+        }
+        Checkout::HidesRemote(remote) => {
+            let rest = &branch[remote.len() + 1..];
+            (Some(remote.clone()), rest.to_string())
+        }
+        Checkout::New => (None, branch.to_string()),
+    };
+    let hides_remote = matches!(decision, Checkout::HidesRemote(_));
+
+    let start_full = start.and_then(|start| full_ref(repo, start));
+    let shown = |full: &str| {
+        branches
+            .iter()
+            .find(|b| b.full == full)
+            .map_or_else(|| short_ref(full).to_string(), |b| b.name.clone())
+    };
+    let target = start_full
+        .as_deref()
+        .filter(|full| full.starts_with("refs/heads/") || full.starts_with("refs/remotes/"))
+        .and_then(|full| fetch_target(&branches, full));
+    let is_remote_start = start_full
+        .as_deref()
+        .is_some_and(|full| full.starts_with("refs/remotes/"));
+    let Some(remote) = remote_for_typed
+        .clone()
+        .or_else(|| target.as_ref().map(|(remote, _)| remote.clone()))
+        .or_else(|| default_remote(&remotes))
+    else {
+        return Ok(plain(Some(
+            "There's no remote to fetch from, so it starts from what's on this Mac.".into(),
+        )));
+    };
+    // The start's source, asked about only when it's on the same remote;
+    // a typed `origin/dev` that isn't there is refused before its start
+    // would matter.
+    let (mappings, exclusions) = fetch_refspecs(repo, &remote);
+    let wanted = match &target {
+        Some((start_remote, tracking)) if *start_remote == remote => {
+            match fetch_into(&mappings, tracking) {
+                Some(wanted) => Some(wanted),
+                None if is_remote_start => bail!(
+                    "{start_remote}'s fetch settings don't update {}. {UNCHECK}",
+                    short_ref(tracking)
+                ),
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    let typed = fetch_from(&mappings, &format!("refs/heads/{typed_there}"));
+    let mut ask: Vec<&str> = wanted
+        .iter()
+        .filter(|w| !w.is_excluded(&exclusions))
+        .map(|w| w.source.as_str())
+        .collect();
+    if let Some(typed) = &typed {
+        ask.push(&typed.source);
+    }
+    let advertised = if ask.is_empty() {
+        HashMap::new()
+    } else {
+        remote_refs(repo, &remote, &ask, deadline).map_err(|reason| unreachable(&remote, reason))?
+    };
+
+    // Someone pushed it since the last fetch: open theirs, as the dialog
+    // would have said had it known, rather than start a rival branch.
+    if let Some(typed) = typed
+        && let Some(oid) = advertised.get(&typed.source)
+    {
+        if typed.is_excluded(&exclusions) {
+            return Err(excluded(&remote, &typed));
+        }
+        if branches
+            .iter()
+            .any(|b| b.full == format!("refs/heads/{typed_there}"))
+        {
+            bail!(
+                "Local branch {typed_there} already exists. Enter {typed_there} to open it, or \
+                 choose a different name."
+            );
+        }
+        fetch(&remote, &typed, oid)?;
+        let tracked = short_ref(&typed.tracking).to_string();
+        return Ok(FreshStart {
+            start: None,
+            note: Some(format!(
+                "{typed_there} is already on {remote}, so it's checked out tracking {tracked} \
+                 instead of starting a new branch."
+            )),
+            checkout: Checkout::Track {
+                branch: typed_there,
+                upstream: tracked,
+            },
+        });
+    }
+    if hides_remote {
+        bail!(
+            "{remote} has no branch {typed_there}, and a branch called {branch} would hide \
+             {remote}'s branches. Choose a different name."
+        );
+    }
+
+    let (Some(start), Some(start_full)) = (start, start_full.as_deref()) else {
+        return Ok(plain(Some(
+            "It starts from the current commit, so there was no branch to fetch.".into(),
+        )));
+    };
+    let Some((start_remote, tracking)) = target else {
+        return Ok(plain(Some(if start_full.starts_with("refs/heads/") {
+            format!(
+                "{start} isn't on a remote, so there was nothing to fetch. It starts from \
+                 {start} as it is on this Mac."
+            )
+        } else {
+            format!("{start} isn't a branch, so there was nothing to fetch.")
+        })));
+    };
+    let Some(wanted) = wanted else {
+        return Ok(plain(Some(format!(
+            "{start_remote}'s fetch settings don't update {}, so it starts from {start} as it \
+             is on this Mac.",
+            short_ref(&tracking)
+        ))));
+    };
+    if wanted.is_excluded(&exclusions) {
+        return Err(excluded(&remote, &wanted));
+    }
+    let theirs = shown(&tracking);
+    let Some(oid) = advertised.get(&wanted.source) else {
+        if is_remote_start {
+            bail!(
+                "{theirs} isn't on {remote} anymore: it was deleted or never pushed. Pick \
+                 another branch to start from. {UNCHECK}"
+            );
+        }
+        return Ok(plain(Some(format!(
+            "{theirs} isn't on {remote} anymore, so it starts from {start} as it is on this Mac."
+        ))));
+    };
+    fetch(&remote, &wanted, oid)?;
+    if is_remote_start {
+        return Ok(FreshStart {
+            start: Some(oid.clone()),
+            checkout: Checkout::New,
+            note: None,
+        });
+    }
+    let mine = shown(start_full);
+    let local = resolve(repo, start_full)
+        .with_context(|| format!("there's no branch or commit called \"{start}\""))?;
+    match ahead_behind(repo, &local, oid)? {
+        (0, 0) => Ok(FreshStart {
+            start: Some(local),
+            ..plain(None)
+        }),
+        (0, behind) => Ok(FreshStart {
+            start: Some(oid.clone()),
+            checkout: Checkout::New,
+            note: Some(format!(
+                "{mine} was {} behind {theirs}, so it starts from {theirs}. Your local {mine} \
+                 wasn't changed.",
+                commits(behind)
+            )),
+        }),
+        (ahead, 0) => Ok(FreshStart {
+            start: Some(local),
+            ..plain(Some(format!(
+                "{mine} has {} that aren't on {remote} yet; the worktree has them too.",
+                commits(ahead)
+            )))
+        }),
+        (ahead, behind) => bail!(
+            "{mine} and {theirs} have both moved: {mine} has {} that {theirs} doesn't, and \
+             {theirs} has {} that {mine} doesn't. Pull {mine} to combine them, or pick \
+             {theirs} to start from {remote}'s. {UNCHECK}",
+            commits(ahead),
+            commits(behind)
+        ),
     }
 }
 
@@ -1788,6 +2436,405 @@ pub mod tests {
         git(&clone, &["fetch", "-q", "--prune"]);
         git(&clone, &["branch", "-q", "-m", "master", "old"]);
         assert_eq!(detect_base(&clone).as_deref(), Some("origin/main"));
+    }
+
+    fn empty_commit(dir: &Path, message: &str) {
+        git(dir, &["commit", "-q", "--allow-empty", "-m", message]);
+    }
+
+    fn head_of(dir: &Path, rev: &str) -> String {
+        resolve(dir, rev).unwrap()
+    }
+
+    #[test]
+    fn fetch_first_updates_a_remote_start() {
+        let (_dir, repo) = repo();
+        let clone = clone_of(&repo, "clone");
+        empty_commit(&repo, "pushed by someone else");
+        let fresh = fresh_start(&clone, "feat", Some("origin/main")).unwrap();
+        assert_eq!(fresh.note, None);
+        let path = fresh
+            .create_worktree(&clone, &repo.with_file_name("worktrees"), "feat")
+            .unwrap();
+        assert_eq!(head_of(&path, "HEAD"), head_of(&repo, "main"));
+    }
+
+    #[test]
+    fn fetch_first_keeps_its_commit_and_checkout_after_another_fetch() {
+        let (dir, repo) = repo();
+        let clone = clone_of(&repo, "clone");
+        let base = head_of(&repo, "main");
+        let fresh = fresh_start(&clone, "feat", Some("origin/main")).unwrap();
+
+        empty_commit(&repo, "new main");
+        git(&repo, &["switch", "-qc", "feat"]);
+        empty_commit(&repo, "new feat");
+        git(&clone, &["fetch", "-q", "origin"]);
+
+        let path = fresh
+            .create_worktree(&clone, &dir.path().join("worktrees"), "feat")
+            .unwrap();
+        assert_eq!(head_of(&path, "HEAD"), base);
+        assert!(resolve(&path, "@{upstream}").is_none());
+    }
+
+    #[test]
+    fn fetch_first_compares_a_local_start_with_its_remote() {
+        // Behind: the remote's is used, and the local branch stays put.
+        let (_dir, repo) = repo();
+        let clone = clone_of(&repo, "clone");
+        let before = head_of(&clone, "main");
+        empty_commit(&repo, "theirs");
+        let fresh = fresh_start(&clone, "feat", Some("main")).unwrap();
+        assert_eq!(
+            fresh.start.as_deref(),
+            Some(head_of(&repo, "main").as_str())
+        );
+        assert!(fresh.note.unwrap().contains("1 commit behind"));
+        assert_eq!(head_of(&clone, "main"), before);
+
+        // Ahead: the local branch already has everything.
+        let (_dir, repo) = super::tests::repo();
+        let clone = clone_of(&repo, "clone");
+        empty_commit(&clone, "mine");
+        empty_commit(&clone, "mine too");
+        let fresh = fresh_start(&clone, "feat", Some("main")).unwrap();
+        assert_eq!(
+            fresh.start.as_deref(),
+            Some(head_of(&clone, "main").as_str())
+        );
+        assert!(
+            fresh
+                .note
+                .unwrap()
+                .contains("2 commits that aren't on origin")
+        );
+
+        // Both moved: it stops rather than leave out either side.
+        empty_commit(&repo, "theirs");
+        let error = fresh_start(&clone, "feat", Some("main")).unwrap_err();
+        assert!(format!("{error:#}").contains("both moved"), "{error:#}");
+
+        // Same: nothing to say.
+        let (_dir, repo) = super::tests::repo();
+        let clone = clone_of(&repo, "clone");
+        let fresh = fresh_start(&clone, "feat", Some("main")).unwrap();
+        assert_eq!(
+            fresh,
+            FreshStart {
+                start: Some(head_of(&clone, "main")),
+                checkout: Checkout::New,
+                note: None
+            }
+        );
+    }
+
+    #[test]
+    fn fetch_first_says_when_a_branch_is_gone_or_unreachable() {
+        let (_dir, repo) = repo();
+        git(&repo, &["branch", "dev"]);
+        let clone = clone_of(&repo, "clone");
+        git(&clone, &["branch", "-q", "--track", "dev", "origin/dev"]);
+        git(&clone, &["branch", "-q", "solo"]);
+        git(&repo, &["branch", "-q", "-D", "dev"]);
+
+        // A remote start that's gone can't be "the latest": an error.
+        let error = fresh_start(&clone, "feat", Some("origin/dev")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("isn't on origin anymore"),
+            "{error:#}"
+        );
+        // A local start whose remote branch is gone is still there.
+        let fresh = fresh_start(&clone, "feat", Some("dev")).unwrap();
+        assert_eq!(fresh.start.as_deref(), Some("dev"));
+        assert!(fresh.note.unwrap().contains("isn't on origin anymore"));
+        // A branch that was never pushed has nothing to fetch.
+        let fresh = fresh_start(&clone, "feat", Some("solo")).unwrap();
+        assert!(fresh.note.unwrap().contains("isn't on a remote"));
+
+        // Offline, or the remote moved: an error with Git's reason.
+        let missing = repo.with_file_name("nowhere");
+        git(
+            &clone,
+            &["remote", "set-url", "origin", missing.to_str().unwrap()],
+        );
+        let error = fresh_start(&clone, "feat", Some("origin/main")).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("Couldn't reach origin"), "{text}");
+        // Git's reason, not its advice, and no doubled period.
+        assert!(
+            text.contains("does not appear to be a git repository"),
+            "{text}"
+        );
+        assert!(!text.contains(".."), "{text}");
+        assert!(text.contains("uncheck"), "{text}");
+        // A bad name is refused before anything goes over the network.
+        let error = fresh_start(&clone, "bad name", Some("origin/main")).unwrap_err();
+        assert!(format!("{error:#}").contains("isn't a valid branch name"));
+    }
+
+    #[test]
+    fn fetch_first_follows_the_remotes_refspecs() {
+        // origin/dev is set up to hold the server's main, not its dev.
+        let (_dir, repo) = repo();
+        git(&repo, &["branch", "dev"]);
+        let clone = clone_of(&repo, "clone");
+        git(&clone, &["config", "--unset-all", "remote.origin.fetch"]);
+        git(
+            &clone,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/main:refs/remotes/origin/dev",
+            ],
+        );
+        git(&clone, &["fetch", "-q", "origin"]);
+        git(&repo, &["checkout", "-q", "dev"]);
+        empty_commit(&repo, "only on dev");
+        git(&repo, &["checkout", "-q", "main"]);
+        empty_commit(&repo, "new on main");
+
+        let fresh = fresh_start(&clone, "feat", Some("origin/dev")).unwrap();
+        let start = fresh.start.unwrap();
+        assert_eq!(head_of(&clone, &start), head_of(&repo, "main"));
+        assert_eq!(head_of(&clone, "origin/dev"), head_of(&repo, "main"));
+    }
+
+    #[test]
+    fn fetch_first_respects_exact_and_wildcard_refspec_exclusions() {
+        let (_dir, repo) = repo();
+        git(&repo, &["branch", "cached"]);
+        let clone = clone_of(&repo, "clone");
+        git(&repo, &["branch", "private/topic"]);
+        for exclusion in ["^refs/heads/cached", "^refs/heads/private/*"] {
+            git(
+                &clone,
+                &["config", "--add", "remote.origin.fetch", exclusion],
+            );
+        }
+        let cached = head_of(&clone, "origin/cached");
+        git(&repo, &["switch", "-q", "cached"]);
+        empty_commit(&repo, "new cached");
+
+        for (branch, start) in [
+            ("feat", "origin/cached"),
+            ("cached", "origin/main"),
+            ("private/topic", "origin/main"),
+        ] {
+            let error = fresh_start(&clone, branch, Some(start)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("excluded by origin's fetch settings")
+            );
+        }
+        assert_eq!(head_of(&clone, "origin/cached"), cached);
+        assert!(resolve(&clone, "refs/remotes/origin/private/topic").is_none());
+    }
+
+    #[test]
+    fn fetch_first_rejects_a_shallow_remote_update_that_git_skips() {
+        let (dir, repo) = repo();
+        let clone = clone_of(&repo, "clone");
+        let before = head_of(&clone, "origin/main");
+        empty_commit(&repo, "second");
+        empty_commit(&repo, "third");
+        let shallow = dir.path().join("shallow");
+        git(
+            &repo,
+            &[
+                "clone",
+                "-q",
+                "--no-local",
+                "--depth=1",
+                repo.to_str().unwrap(),
+                shallow.to_str().unwrap(),
+            ],
+        );
+        git(
+            &clone,
+            &["remote", "set-url", "origin", shallow.to_str().unwrap()],
+        );
+
+        let error = fresh_start(&clone, "feat", Some("origin/main")).unwrap_err();
+        assert!(error.to_string().contains("shallow roots"), "{error:#}");
+        assert_eq!(head_of(&clone, "origin/main"), before);
+    }
+
+    #[test]
+    fn fetch_first_opens_a_branch_pushed_since_the_last_fetch() {
+        let (_dir, repo) = repo();
+        let clone = clone_of(&repo, "clone");
+        git(&repo, &["branch", "dev"]);
+        git(&repo, &["checkout", "-q", "dev"]);
+        empty_commit(&repo, "theirs on dev");
+
+        let fresh = fresh_start(&clone, "dev", Some("origin/main")).unwrap();
+        assert!(
+            fresh
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("tracking origin/dev")
+        );
+        let home = repo.with_file_name("worktrees");
+        let path = fresh.create_worktree(&clone, &home, "dev").unwrap();
+        assert_eq!(head_of(&path, "HEAD"), head_of(&repo, "dev"));
+        let upstream = run(&path, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap();
+        assert_eq!(upstream.trim(), "origin/dev");
+
+        // Typed as listed, origin/dev, before any fetch has seen it.
+        let (_dir, repo) = super::tests::repo();
+        let clone = clone_of(&repo, "clone");
+        git(&repo, &["branch", "dev"]);
+        let fresh = fresh_start(&clone, "origin/dev", Some("origin/main")).unwrap();
+        assert_eq!(
+            fresh.checkout,
+            Checkout::Track {
+                branch: "dev".into(),
+                upstream: "origin/dev".into()
+            }
+        );
+        // And one that isn't there is still refused.
+        let error = fresh_start(&clone, "origin/nope", Some("origin/main")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("has no branch nope"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn fetch_first_tracks_a_renamed_remote_branch_as_mapped() {
+        // The server's dev is kept as origin/alias.
+        let (_dir, repo) = repo();
+        let clone = clone_of(&repo, "clone");
+        git(&clone, &["config", "--unset-all", "remote.origin.fetch"]);
+        git(
+            &clone,
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/heads/dev:refs/remotes/origin/alias",
+            ],
+        );
+        git(
+            &clone,
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/heads/main:refs/remotes/origin/main",
+            ],
+        );
+        git(&repo, &["branch", "dev"]);
+        git(&repo, &["checkout", "-q", "dev"]);
+        empty_commit(&repo, "on dev");
+
+        let fresh = fresh_start(&clone, "dev", Some("main")).unwrap();
+        assert!(
+            fresh
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("tracking origin/alias")
+        );
+        let home = repo.with_file_name("worktrees");
+        let path = fresh.create_worktree(&clone, &home, "dev").unwrap();
+        assert_eq!(head_of(&path, "HEAD"), head_of(&repo, "dev"));
+        let upstream = run(&path, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap();
+        assert_eq!(upstream.trim(), "origin/alias");
+    }
+
+    #[test]
+    fn fetch_first_writes_only_the_remote_tracking_ref_it_names() {
+        let (_dir, repo) = repo();
+        let clone = clone_of(&repo, "clone");
+        // A config that also copies the server's main into a local branch,
+        // and a short source, which Git reads as refs/heads/main.
+        git(&clone, &["branch", "-q", "local-copy"]);
+        let before = head_of(&clone, "local-copy");
+        git(&clone, &["config", "--unset-all", "remote.origin.fetch"]);
+        git(
+            &clone,
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+main:refs/remotes/origin/main",
+            ],
+        );
+        git(
+            &clone,
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/heads/main:refs/heads/local-copy",
+            ],
+        );
+        empty_commit(&repo, "new on main");
+
+        let fresh = fresh_start(&clone, "feat", Some("origin/main")).unwrap();
+        assert_eq!(fresh.note, None);
+        assert_eq!(head_of(&clone, "origin/main"), head_of(&repo, "main"));
+        assert_eq!(head_of(&clone, "local-copy"), before);
+    }
+
+    #[test]
+    fn fetch_first_understands_full_and_symbolic_starts() {
+        let (_dir, repo) = repo();
+        let clone = clone_of(&repo, "clone");
+        empty_commit(&repo, "new on main");
+        for start in ["refs/remotes/origin/main", "origin/HEAD", "origin"] {
+            let fresh = fresh_start(&clone, "feat", Some(start)).unwrap();
+            assert_eq!(fresh.note, None, "{start}");
+            let start = fresh.start.unwrap();
+            assert_eq!(head_of(&clone, &start), head_of(&repo, "main"));
+        }
+
+        // A tag with a remote branch's name doesn't confuse tracking it.
+        let (_dir, repo) = super::tests::repo();
+        git(&repo, &["branch", "dev"]);
+        let clone = clone_of(&repo, "clone");
+        git(&clone, &["tag", "origin/dev"]);
+        fresh_start(&clone, "dev", None).unwrap();
+    }
+
+    #[test]
+    fn the_dialog_names_the_remote_that_is_fetched() {
+        let (_dir, repo) = repo();
+        let clone = clone_of(&repo, "clone");
+        git(
+            &clone,
+            &["remote", "add", "upstream", repo.to_str().unwrap()],
+        );
+        git(&clone, &["fetch", "-q", "upstream"]);
+        git(
+            &clone,
+            &["branch", "-q", "--set-upstream-to", "upstream/main", "main"],
+        );
+        let (branches, remotes) = branches(&clone).unwrap();
+        let remote = fetch_remote(&branches, &remotes, Some(&Checkout::New), Some("main"));
+        assert_eq!(remote.as_deref(), Some("upstream"));
+        let remote = fetch_remote(
+            &branches,
+            &remotes,
+            Some(&Checkout::New),
+            Some("origin/main"),
+        );
+        assert_eq!(remote.as_deref(), Some("origin"));
+    }
+
+    #[test]
+    fn fetch_first_updates_a_remote_branch_before_tracking_it() {
+        let (_dir, repo) = repo();
+        git(&repo, &["branch", "dev"]);
+        let clone = clone_of(&repo, "clone");
+        git(&repo, &["checkout", "-q", "dev"]);
+        empty_commit(&repo, "new on dev");
+        fresh_start(&clone, "dev", None).unwrap();
+        assert_eq!(head_of(&clone, "origin/dev"), head_of(&repo, "dev"));
     }
 
     #[test]

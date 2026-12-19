@@ -28,8 +28,10 @@ use gpui::{
     PromptLevel, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window,
     actions, div, prelude::*, px, uniform_list,
 };
+use gpui_component::Disableable as _;
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_component::select::{Select, SelectEvent, SelectState};
@@ -477,9 +479,19 @@ enum Modal {
         /// existing one; empty until loaded.
         branches: Vec<git::Branch>,
         remotes: Vec<String>,
+        /// Whether `branches` and `remotes` have loaded: until then, empty
+        /// says nothing, not "no remotes".
+        loaded: bool,
         /// Where the worktree would go, worked out when the name changes
         /// rather than on every frame: finding a free folder looks at disk.
         target: Option<PathBuf>,
+        /// Whether to fetch what it starts from first, so it starts from
+        /// the latest on the remote. On unless unchecked.
+        fetch: bool,
+        /// Held while the dialog is open. Making the worktree checks it
+        /// after fetching, so closing the dialog during a slow fetch
+        /// cancels it instead of making the worktree anyway.
+        open: Arc<()>,
         error: Option<SharedString>,
         busy: bool,
     },
@@ -1793,25 +1805,36 @@ impl Workspace {
             start,
             branches: Vec::new(),
             remotes: Vec::new(),
+            loaded: false,
             target: None,
+            fetch: true,
+            open: Arc::new(()),
             error: None,
             busy: false,
         });
         cx.spawn_in(window, async move |this, cx| {
             let task_root = root.clone();
             let result = cx
-                .background_spawn(async move { git::branches(&task_root) })
+                .background_spawn(async move {
+                    let (list, names) = git::branches(&task_root)?;
+                    let base = base.and_then(|base| git::full_ref(&task_root, &base));
+                    anyhow::Ok((list, names, base))
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok((list, names)) => {
+                Ok((list, names, base)) => {
                     let Some(Modal::NewWorktree {
-                        branches, remotes, ..
+                        branches,
+                        remotes,
+                        loaded,
+                        ..
                     }) = this.modal_for(id)
                     else {
                         return;
                     };
                     *branches = list.clone();
                     *remotes = names;
+                    *loaded = true;
                     this.new_worktree_changed(cx);
                     field.update(cx, |field, cx| {
                         field.set_items(SearchableVec::new(list), window, cx);
@@ -1857,6 +1880,10 @@ impl Workspace {
             project,
             input,
             start,
+            fetch,
+            open,
+            remotes,
+            loaded,
             busy,
             error,
             ..
@@ -1864,6 +1891,10 @@ impl Workspace {
         else {
             return;
         };
+        // As the checkbox shows it: off, and disabled, only when it's known
+        // there's no remote. Before the list loads, fetching finds out.
+        let fetch = *fetch && (!*loaded || !remotes.is_empty());
+        let still_open = Arc::downgrade(open);
         if *busy {
             return;
         }
@@ -1892,9 +1923,39 @@ impl Workspace {
             let result = cx
                 .background_spawn(async move {
                     let root = task_root;
-                    let path = git::create_worktree(&root, &home, &branch, start.as_deref())?;
+                    // Fetched before anything is made, so a failure leaves
+                    // nothing behind and the dialog open to try again.
+                    let cancelled = || still_open.upgrade().is_none();
+                    let fresh = if fetch {
+                        match git::fresh_start(&root, &branch, start.as_deref()) {
+                            Ok(fresh) => Some(fresh),
+                            // Closed while fetching: that was a Cancel, and
+                            // what went wrong no longer matters to anyone.
+                            Err(_) if cancelled() => return Ok(None),
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        None
+                    };
+                    if cancelled() {
+                        return Ok(None);
+                    }
+                    let (path, fetched) = match fresh {
+                        Some(fresh) => {
+                            let path = fresh.create_worktree(&root, &home, &branch)?;
+                            (path, fresh.note)
+                        }
+                        None => (
+                            git::create_worktree(&root, &home, &branch, start.as_deref())?,
+                            None,
+                        ),
+                    };
                     if !settings_saved {
-                        return Ok((path, Some("Couldn't use the shared-file settings.".into())));
+                        return Ok(Some((
+                            path,
+                            fetched,
+                            Some("Couldn't use the shared-file settings.".into()),
+                        )));
                     }
                     let note = match shared_files::apply_configured(
                         &root,
@@ -1904,16 +1965,23 @@ impl Workspace {
                         Ok(notes) => (!notes.is_empty()).then(|| notes.join("\n")),
                         Err(error) => Some(format!("Couldn't add shared files. {error:#}")),
                     };
-                    anyhow::Ok((path, note))
+                    anyhow::Ok(Some((path, fetched, note)))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok((path, note)) => {
+                Ok(None) => {}
+                Ok(Some((path, fetched, note))) => {
                     this.refresh_project(&root, cx);
                     if this.modal_for(id).is_some() {
                         this.modal = None;
+                        // A problem outranks news about where it started.
                         if let Some(note) = note {
                             this.show_error(note);
+                        } else if let Some(fetched) = fetched {
+                            this.notice = Some(Notice {
+                                text: fetched.into(),
+                                is_error: false,
+                            });
                         }
                         this.select(path.clone(), window, cx);
                         this.open_terminal(&path, window, cx);
@@ -1922,6 +1990,9 @@ impl Workspace {
                         // without taking the keyboard from what's open now.
                         let mut text =
                             format!("The worktree {} is ready.", crate::paths::display(&path));
+                        if let Some(fetched) = fetched {
+                            text = format!("{text} {fetched}");
+                        }
                         if let Some(note) = note {
                             text = format!("{text} {note}");
                         }
@@ -3748,6 +3819,33 @@ fn field_label(text: &'static str) -> gpui::Div {
 
 type BranchSelect = SelectState<SearchableVec<git::Branch>>;
 
+/// What the branch picked under "Start from" is, since `dev` and
+/// `origin/dev` look like two names for one thing and aren't: `dev` is the
+/// branch on this Mac, and `origin/dev` is this Mac's copy of `dev` on
+/// `origin`, as of the last fetch, which `git branch` doesn't even list.
+fn start_hint(selected: Option<&git::Branch>, fetch: bool) -> Option<String> {
+    let branch = selected?;
+    let name = &branch.name;
+    Some(match (&branch.upstream, fetch) {
+        (Some((remote, there)), true) => format!(
+            "{name} is this Mac's copy of {there} on {remote}. It's fetched first, so it's \
+             the latest."
+        ),
+        (Some((remote, there)), false) => format!(
+            "{name} is this Mac's copy of {there} on {remote}, from the last fetch, so it may \
+             be behind {remote}."
+        ),
+        (None, true) => format!(
+            "{name} is your local branch. Its remote branch is fetched first; if {name} is \
+             behind, it starts from that instead."
+        ),
+        (None, false) => format!(
+            "{name} is your local branch, as it is on this Mac: it may be behind the remote, \
+             and has any commits you haven't pushed."
+        ),
+    })
+}
+
 /// A branch in the "Start from" dropdown, found by typing part of its name.
 impl SearchableListItem for git::Branch {
     type Value = String;
@@ -3757,7 +3855,7 @@ impl SearchableListItem for git::Branch {
     }
 
     fn value(&self) -> &String {
-        &self.name
+        &self.full
     }
 
     fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
@@ -3767,7 +3865,18 @@ impl SearchableListItem for git::Branch {
             .gap_2()
             .min_w_0()
             .child(Icon::GitBranch.sized(px(12.), theme::faint()))
-            .child(div().truncate().child(self.name.clone()))
+            .child(div().flex_1().min_w_0().truncate().child(self.name.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme::faint())
+                    .child(if self.is_remote() {
+                        "remote copy"
+                    } else {
+                        "local"
+                    }),
+            )
     }
 }
 
@@ -3931,7 +4040,8 @@ const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
 };
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport_height = window.viewport_size().height;
         if let Some(session) = self
             .selected
             .as_ref()
@@ -4068,7 +4178,7 @@ impl Render for Workspace {
                 el.child(self.render_right_sidebar(cx))
             })
             .when(self.modal.is_some(), |root| {
-                root.child(self.render_modal(cx))
+                root.child(self.render_modal(viewport_height, cx))
             })
     }
 }
@@ -5600,7 +5710,7 @@ impl Workspace {
             .collect()
     }
 
-    fn render_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_modal(&self, viewport_height: gpui::Pixels, cx: &mut Context<Self>) -> AnyElement {
         let panel = match &self.modal {
             Some(Modal::NewWorktree {
                 project,
@@ -5608,14 +5718,16 @@ impl Workspace {
                 start,
                 branches,
                 remotes,
+                loaded,
                 target,
+                fetch,
                 error,
                 busy,
+                ..
             }) => {
-                let name = self
-                    .project(project)
-                    .map(|p| p.name.clone())
-                    .unwrap_or_default();
+                let project = self.project(project);
+                let name = project.map(|p| p.name.as_str()).unwrap_or_default();
+                let base = project.and_then(|p| p.base.as_deref());
                 let branch = input.read(cx).text().trim().to_string();
                 // Decided as creating it decides, so what it says is what
                 // happens.
@@ -5632,10 +5744,54 @@ impl Workspace {
                     Some(other) => other.problem(&branch),
                     None => None,
                 };
-                let target = target.clone();
+                // An error needs the room more than where the folder goes.
+                let target = target.clone().filter(|_| error.is_none());
+                let start_value = start.read(cx).selected_value().map(String::as_str);
+                let selected =
+                    start_value.and_then(|value| branches.iter().find(|b| b.full == value));
+                // An existing local branch is opened as it is, and there's
+                // nothing to fetch without a remote.
+                let opens_local = matches!(checkout, Some(git::Checkout::Local(_)));
+                let no_remotes = *loaded && remotes.is_empty();
+                let can_fetch = !opens_local && !no_remotes;
+                let fetch_label = if no_remotes {
+                    "Fetch first (this repository has no remotes)".to_string()
+                } else {
+                    let remote = git::fetch_remote(
+                        branches,
+                        remotes,
+                        checkout.as_ref(),
+                        start_value.or(base),
+                    );
+                    match remote {
+                        Some(remote) => {
+                            format!("Fetch first, to start from the latest on {remote}")
+                        }
+                        None => "Fetch first, to start from the latest on the remote".into(),
+                    }
+                };
+                let hint = (!existing)
+                    .then(|| start_hint(selected, *fetch && can_fetch))
+                    .flatten();
+                let fetch_on = *fetch && can_fetch;
+                // Typed as `origin/dev` but not in the last fetch: Create
+                // asks origin before refusing the name.
+                let explain = match (&checkout, fetch_on) {
+                    (Some(git::Checkout::HidesRemote(remote)), true) => Some(format!(
+                        "{branch} isn't in the last fetch. Create asks {remote} for it, and \
+                         checks it out tracking it if it's there."
+                    )),
+                    _ => explain,
+                };
+                // While there's an error, it's what matters: first, and the
+                // hint makes room for it.
+                let hint = hint.filter(|_| error.is_none());
+                let this = cx.entity().downgrade();
+                let has_messages = hint.is_some() || explain.is_some() || error.is_some();
                 div()
                     .flex()
                     .flex_col()
+                    .min_h_0()
                     .gap_3()
                     .child(
                         div()
@@ -5657,20 +5813,60 @@ impl Workspace {
                     .child(field_label("Start from"))
                     .child(
                         Select::new(start)
-                            .placeholder("The current commit")
+                            .placeholder(base.unwrap_or("The current commit").to_string())
                             .search_placeholder("Find a branch")
                             .menu_max_h(px(260.))
                             .disabled(existing),
                     )
-                    .when_some(explain, |el, explain| {
-                        el.child(div().text_xs().text_color(theme::muted()).child(explain))
-                    })
-                    .when_some(error.clone(), |el, e| {
-                        el.child(div().text_color(theme::red()).child(e))
+                    .child(
+                        Checkbox::new("fetch-first")
+                            .label(fetch_label)
+                            .checked(fetch_on)
+                            .disabled(!can_fetch)
+                            .small()
+                            .on_change(move |checked, _, cx| {
+                                let checked = *checked;
+                                let _ = this.update(cx, |this, cx| {
+                                    if let Some(Modal::NewWorktree { fetch, error, .. }) =
+                                        &mut this.modal
+                                    {
+                                        *fetch = checked;
+                                        *error = None;
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    // The only part that scrolls, so a long error can't push
+                    // the buttons out of a short window, and the dropdown
+                    // above, which a scrolling box would clip, never scrolls.
+                    .when(has_messages, |el| {
+                        el.child(
+                            div()
+                                .id("new-worktree-messages")
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .flex_shrink(1.)
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .when_some(error.clone(), |el, e| {
+                                    el.child(div().text_color(theme::red()).child(e))
+                                })
+                                .when_some(hint, |el, hint| {
+                                    el.child(div().text_xs().text_color(theme::faint()).child(hint))
+                                })
+                                .when_some(explain, |el, explain| {
+                                    el.child(
+                                        div().text_xs().text_color(theme::muted()).child(explain),
+                                    )
+                                }),
+                        )
                     })
                     .child(
                         div()
                             .flex()
+                            .flex_none()
                             .justify_end()
                             .gap_2()
                             .child(button("cancel", "Cancel").on_click(
@@ -5874,7 +6070,10 @@ impl Workspace {
                 div()
                     .id("modal")
                     .w(px(520.))
-                    .max_h(px(640.))
+                    // Within a short window too, so the buttons stay on it.
+                    .max_h(px(640.).min(viewport_height - px(24.)).max(px(200.)))
+                    .flex()
+                    .flex_col()
                     .when(scrolls, |el| el.overflow_y_scroll())
                     .p_5()
                     .rounded_lg()

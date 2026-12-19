@@ -107,17 +107,17 @@ async fn new_worktree_starts_where_chosen(cx: &mut TestAppContext) {
             _ => panic!("the dialog closed"),
         })
     };
-    assert_eq!(chosen(&mut cx).as_deref(), Some("main"));
+    assert_eq!(chosen(&mut cx).as_deref(), Some("refs/heads/main"));
 
     // Pick dev in the dropdown, as a click on it does, then name the branch.
     workspace.update_in(&mut cx, |w, window, cx| {
         if let Some(Modal::NewWorktree { start, .. }) = &w.modal {
             start.update(cx, |start, cx| {
-                start.set_selected_value(&"dev".to_string(), window, cx)
+                start.set_selected_value(&"refs/heads/dev".to_string(), window, cx)
             });
         }
     });
-    assert_eq!(chosen(&mut cx).as_deref(), Some("dev"));
+    assert_eq!(chosen(&mut cx).as_deref(), Some("refs/heads/dev"));
     cx.simulate_keystrokes("f e a t / y enter");
     wait_for(&mut cx, "the worktree", |cx| {
         workspace.read_with(cx, |w, _| {
@@ -130,6 +130,76 @@ async fn new_worktree_starts_where_chosen(cx: &mut TestAppContext) {
     let worktree = workspace.read_with(&cx, |w, _| w.selected.clone().unwrap());
     let head = |dir: &Path, rev: &str| git::run(dir, &["rev-parse", rev]).unwrap();
     assert_eq!(head(&worktree, "HEAD"), head(&root, "dev"));
+}
+
+#[gpui::test]
+async fn new_worktree_selects_a_fully_qualified_project_base(cx: &mut TestAppContext) {
+    let (dir, upstream) = repo();
+    let root = dir.path().join("clone");
+    run_git(
+        &upstream,
+        &[
+            "clone",
+            "-q",
+            upstream.to_str().unwrap(),
+            root.to_str().unwrap(),
+        ],
+    );
+    let root = root.canonicalize().unwrap();
+    run_git(
+        &root,
+        &["remote", "add", "upstream", upstream.to_str().unwrap()],
+    );
+    run_git(&root, &["fetch", "-q", "upstream"]);
+    run_git(
+        &upstream,
+        &["commit", "-qm", "upstream change", "--allow-empty"],
+    );
+
+    let base = "refs/remotes/upstream/main";
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| {
+        w.insert_project(root.clone(), cx);
+        w.config.project_mut(&root).unwrap().base_branch = Some(base.into());
+        w.refresh_project(&root, cx);
+    });
+    wait_for(&mut cx, "the configured project base", |cx| {
+        workspace.read_with(cx, |w, _| w.base_of(&root).as_deref() == Some(base))
+    });
+    cx.dispatch_action(NewWorktree);
+    wait_for(&mut cx, "the branch choices", |cx| {
+        workspace.read_with(cx, |w, _| {
+            matches!(&w.modal, Some(Modal::NewWorktree { loaded: true, .. }))
+        })
+    });
+    workspace.read_with(&cx, |w, cx| {
+        let Some(Modal::NewWorktree {
+            start,
+            branches,
+            remotes,
+            ..
+        }) = &w.modal
+        else {
+            panic!("the dialog closed");
+        };
+        let chosen = start.read(cx).selected_value().map(String::as_str);
+        assert_eq!(chosen, Some(base));
+        assert_eq!(
+            git::fetch_remote(branches, remotes, Some(&git::Checkout::New), chosen).as_deref(),
+            Some("upstream")
+        );
+    });
+    cx.simulate_keystrokes("f e a t / b a s e enter");
+    wait_for(&mut cx, "the worktree", |cx| {
+        workspace.read_with(cx, |w, _| w.modal.is_none())
+    });
+    let worktree = workspace.read_with(&cx, |w, _| w.selected.clone().unwrap());
+    assert_eq!(
+        git::resolve(&worktree, "HEAD"),
+        git::resolve(&upstream, "main")
+    );
+    assert_ne!(git::resolve(&worktree, "HEAD"), git::resolve(&root, "main"));
 }
 
 #[test]
@@ -149,11 +219,15 @@ fn tells_existing_branches_from_new_ones() {
     use git::Checkout;
     let local = |name: &str| git::Branch {
         name: name.into(),
+        full: format!("refs/heads/{name}"),
         upstream: None,
+        tracks: None,
     };
     let remote = |remote: &str, name: &str| git::Branch {
         name: format!("{remote}/{name}"),
+        full: format!("refs/remotes/{remote}/{name}"),
         upstream: Some((remote.into(), name.into())),
+        tracks: None,
     };
     let branches = [
         local("main"),
@@ -1150,8 +1224,9 @@ async fn tabs_dialogs_and_vanished_worktrees_behave(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(tab_kinds(&workspace, &other, &mut cx), "C");
 
-    // A worktree made from a dialog closed meanwhile doesn't close the
-    // dialog open now, nor take the keyboard; it says it's ready.
+    // Closing the dialog before the worktree is made, as during a slow
+    // fetch, cancels it: nothing is made, and the dialog open now is left
+    // alone.
     workspace.update_in(&mut cx, |w, window, cx| {
         w.close_modal(window, cx);
         w.open_new_worktree(root.clone(), window, cx);
@@ -1162,18 +1237,19 @@ async fn tabs_dialogs_and_vanished_worktrees_behave(cx: &mut TestAppContext) {
         w.close_modal(window, cx);
         w.open_settings(root.clone(), window, cx);
     });
-    wait_for(&mut cx, "the new worktree", |cx| {
-        workspace.read_with(cx, |w, _| w.projects[0].worktrees.len() == 3)
-    });
+    for _ in 0..20 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    workspace.update(&mut cx, |w, cx| w.refresh_project(&root, cx));
+    cx.run_until_parked();
     workspace.read_with(&cx, |w, _| {
+        assert_eq!(w.projects[0].worktrees.len(), 2);
         assert!(matches!(w.modal, Some(Modal::Settings { .. })));
-        assert!(
-            w.notice
-                .as_ref()
-                .is_some_and(|n| n.text.contains("is ready"))
-        );
+        assert!(w.notice.is_none());
         assert_eq!(w.selected.as_ref(), Some(&other));
     });
+    assert!(git::resolve(&root, "refs/heads/later").is_none());
     workspace.update_in(&mut cx, |w, window, cx| w.close_modal(window, cx));
 
     // Removed from a terminal, a worktree with tabs keeps a row to reach
@@ -1192,6 +1268,62 @@ async fn tabs_dialogs_and_vanished_worktrees_behave(cx: &mut TestAppContext) {
         assert!(w.worktree(&other).is_none());
         assert!(!w.sessions.contains_key(&other));
         assert!(w.selected.is_none());
+    });
+}
+
+#[gpui::test]
+async fn a_cancelled_fetch_that_fails_says_nothing(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    // A remote that can't be reached, so Fetch first fails.
+    let nowhere = dir.path().join("nowhere");
+    run_git(
+        &root,
+        &["remote", "add", "origin", nowhere.to_str().unwrap()],
+    );
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+
+    // Left open, the failure shows in the dialog.
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.open_new_worktree(root.clone(), window, cx);
+        if let Some(Modal::NewWorktree { input, .. }) = &w.modal {
+            input.update(cx, |input, cx| input.set_text("feat", cx));
+        }
+        w.create_worktree(window, cx);
+    });
+    wait_for(&mut cx, "the error", |cx| {
+        workspace.read_with(cx, |w, _| {
+            matches!(&w.modal, Some(Modal::NewWorktree { error: Some(e), .. })
+                if e.contains("Couldn't reach origin"))
+        })
+    });
+
+    // Closed first, it's a Cancel: no banner afterwards.
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.close_modal(window, cx);
+        w.open_new_worktree(root.clone(), window, cx);
+        if let Some(Modal::NewWorktree { input, .. }) = &w.modal {
+            input.update(cx, |input, cx| input.set_text("feat", cx));
+        }
+        w.create_worktree(window, cx);
+        w.close_modal(window, cx);
+    });
+    for _ in 0..40 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    workspace.read_with(&cx, |w, _| {
+        assert!(w.modal.is_none());
+        assert!(
+            w.notice.is_none(),
+            "{:?}",
+            w.notice.as_ref().map(|n| &n.text)
+        );
+        assert_eq!(w.projects[0].worktrees.len(), 1);
     });
 }
 
@@ -2666,4 +2798,83 @@ fn bench_huge_diff() {
         ms(frames[frames.len() * 99 / 100]),
         ms(frames[frames.len() - 1])
     );
+}
+
+/// The New Worktree dialog at the smallest window, with the longest error
+/// it shows, to check the error and the buttons both stay in view. Run with
+/// `cargo test new_worktree_dialog_screenshots -- --ignored`.
+#[test]
+#[ignore = "writes screenshots"]
+#[cfg(target_os = "macos")]
+fn new_worktree_dialog_screenshots() {
+    use gpui::{AppContext as _, HeadlessAppContext, size};
+    use std::sync::Arc;
+
+    let out = std::env::var_os("HEATBLAST_SCREENSHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/screenshots"));
+    fs::create_dir_all(&out).unwrap();
+    let (dir, root) = repo();
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+        Arc::new(crate::icons::Assets),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx.update(crate::init);
+    for (name, width, height) in [("short", 720., 420.), ("tall", 1280., 800.)] {
+        let config_path = dir.path().join(format!("config-{name}.json"));
+        let window = cx
+            .open_window(size(px(width), px(height)), move |window, cx| {
+                cx.new(|cx| Workspace::new(config_path, window, cx))
+            })
+            .unwrap();
+        let wait = |cx: &mut HeadlessAppContext| {
+            let until = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < until {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let root = root.clone();
+        cx.update(|app| {
+            window
+                .update(app, |w, window, cx| {
+                    w.insert_project(root.clone(), cx);
+                    w.open_new_worktree(root.clone(), window, cx);
+                })
+                .unwrap()
+        });
+        wait(&mut cx);
+        cx.update(|app| {
+            window
+                .update(app, |w, _, cx| {
+                    if let Some(Modal::NewWorktree { input, .. }) = &w.modal {
+                        input.update(cx, |input, cx| input.set_text("feat/review-ui", cx));
+                    }
+                    // Shows the folder line, as typing does.
+                    w.new_worktree_changed(cx);
+                    if let Some(Modal::NewWorktree { error, .. }) = &mut w.modal {
+                        *error = Some(
+                            "main and upstream/main have both moved: main has 1 commit that \
+                             upstream/main doesn't, and upstream/main has 1 commit that main \
+                             doesn't. Pull main to combine them, or pick upstream/main to start \
+                             from upstream's. Or uncheck \"Fetch first\" to use what's already \
+                             on this Mac."
+                                .into(),
+                        );
+                    }
+                    cx.notify();
+                })
+                .unwrap()
+        });
+        wait(&mut cx);
+        cx.update_window(window.into(), |_, window, _| window.refresh())
+            .unwrap();
+        cx.run_until_parked();
+        let image = cx.capture_screenshot(window.into()).unwrap();
+        image
+            .save(out.join(format!("new-worktree-{name}.png")))
+            .unwrap();
+    }
 }

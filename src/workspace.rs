@@ -32,6 +32,7 @@ use gpui_component::Disableable as _;
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_component::select::{Select, SelectEvent, SelectState};
@@ -203,6 +204,14 @@ struct Session {
     /// wasn't on screen), so it's read again when next shown.
     tree_stale: bool,
     history: History,
+    /// The commit message being written, kept while you look elsewhere.
+    /// Made when the worktree is first shown, as it needs the window.
+    commit_box: Option<(Entity<TextareaState>, Subscription)>,
+    /// A commit is queued or under way.
+    committing: bool,
+    /// The message of a commit just made, to clear from the box once it's
+    /// next drawn (that needs the window), unless it's been changed since.
+    commit_clear: Option<String>,
     /// The worktree's files for Go to File, as last read, and whether one
     /// may have come or gone since. A stale list is still shown while the
     /// newer one is read.
@@ -230,6 +239,9 @@ impl Session {
             tree: None,
             tree_stale: false,
             history: History::default(),
+            commit_box: None,
+            committing: false,
+            commit_clear: None,
             search_files: None,
             search_stale: true,
             search_reading: None,
@@ -591,6 +603,8 @@ enum NameAction {
 struct Notice {
     text: SharedString,
     is_error: bool,
+    /// A command that does what failed, to paste in a terminal.
+    command: Option<SharedString>,
 }
 
 pub struct Workspace {
@@ -670,6 +684,7 @@ impl Workspace {
                     )
                     .into(),
                     is_error: true,
+                    command: None,
                 }),
             ),
             Ok(config) => (config, false, None),
@@ -679,6 +694,7 @@ impl Workspace {
                 Some(Notice {
                     text: format!("{error:#}").into(),
                     is_error: true,
+                    command: None,
                 }),
             ),
         };
@@ -2100,6 +2116,7 @@ impl Workspace {
                             this.notice = Some(Notice {
                                 text: fetched.into(),
                                 is_error: false,
+                                command: None,
                             });
                         }
                         this.select(path.clone(), window, cx);
@@ -2118,6 +2135,7 @@ impl Workspace {
                         this.notice = Some(Notice {
                             text: text.into(),
                             is_error: false,
+                            command: None,
                         });
                         cx.notify();
                     }
@@ -2275,6 +2293,7 @@ impl Workspace {
         self.notice = Some(Notice {
             text: format!("{name}: pushing…").into(),
             is_error: false,
+            command: None,
         });
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -2288,10 +2307,12 @@ impl Workspace {
                     Ok(_) => Notice {
                         text: format!("{name}: pushed to origin.").into(),
                         is_error: false,
+                        command: None,
                     },
                     Err(error) => Notice {
                         text: format!("{name}: couldn't push: {error:#}").into(),
                         is_error: true,
+                        command: None,
                     },
                 });
                 cx.notify();
@@ -2506,6 +2527,7 @@ impl Workspace {
             self.notice = Some(Notice {
                 text: format!("{} is ready.", crate::paths::display(&worktree.join(path))).into(),
                 is_error: false,
+                command: None,
             });
             cx.notify();
             return;
@@ -3717,6 +3739,7 @@ impl Workspace {
         self.notice = Some(Notice {
             text,
             is_error: true,
+            command: None,
         });
     }
 
@@ -4360,6 +4383,9 @@ impl Render for Workspace {
         {
             session.seen_at = Instant::now();
             session.bell = false;
+        }
+        if let Some(path) = self.selected.clone() {
+            self.ensure_commit_box(&path, window, cx);
         }
         // Terminals off screen then redraw only when their status dot would
         // change, not for every line an agent prints.
@@ -5191,17 +5217,49 @@ impl Workspace {
                 // scrolls, so the view below keeps its room.
                 .child(
                     div()
-                        .id("notice-text")
                         .flex_1()
                         .min_w_0()
-                        .max_h(px(96.))
-                        .overflow_y_scroll()
-                        .text_color(if notice.is_error {
-                            theme::red()
-                        } else {
-                            theme::muted()
-                        })
-                        .child(notice.text.clone()),
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id("notice-text")
+                                .max_h(px(96.))
+                                .overflow_y_scroll()
+                                .text_color(if notice.is_error {
+                                    theme::red()
+                                } else {
+                                    theme::muted()
+                                })
+                                .child(notice.text.clone()),
+                        )
+                        // What failed, as a command to paste in a terminal,
+                        // where a prompt (a key's passphrase, say) can be
+                        // answered.
+                        .when_some(notice.command.clone(), |el, command| {
+                            el.child(
+                                div().flex().child(
+                                    icon_button(
+                                        "copy-command",
+                                        Icon::Copy,
+                                        Some("Copy a command to run it in a terminal".into()),
+                                    )
+                                    .tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(command.clone())
+                                            .build(window, cx)
+                                    })
+                                    .on_click({
+                                        let command = notice.command.clone().unwrap_or_default();
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                command.to_string(),
+                                            ))
+                                        }
+                                    }),
+                                ),
+                            )
+                        }),
                 )
                 .child({
                     // The whole message, to paste where it can be looked into.

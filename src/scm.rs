@@ -80,6 +80,9 @@ pub struct Status {
     pub untracked: Vec<PathBuf>,
     /// Submodules with any change, which aren't discarded from here.
     pub submodules: HashSet<PathBuf>,
+    /// A merge is under way (`MERGE_HEAD` exists): committing finishes it,
+    /// even with nothing staged.
+    pub merging: bool,
 }
 
 /// Parses `git status --porcelain=v2 -z --branch`.
@@ -163,7 +166,15 @@ fn status(worktree: &Path, index: &git::PrivateIndex) -> Result<Status> {
         "--renames",
     ];
     let output = git::execute(index.command(worktree).args(args), None, git::TIMEOUT)?;
-    Ok(parse_status(&git::check(output, &args)?))
+    let mut status = parse_status(&git::check(output, &args)?);
+    // Exit code 1, and nothing printed, when there's no merge.
+    let merge = git::execute(
+        git::command(worktree).args(["rev-parse", "--quiet", "--verify", "MERGE_HEAD"]),
+        None,
+        git::TIMEOUT,
+    )?;
+    status.merging = merge.status.success();
+    Ok(status)
 }
 
 /// The uncommitted changes, Staged first.

@@ -66,6 +66,9 @@ pub(super) enum Action {
     Stage(Vec<PathBuf>),
     Unstage(Vec<PathBuf>),
     Discard(Vec<Discard>),
+    /// Commits what's staged with this message. In the queue like the rest,
+    /// so nothing staged while its hooks run slips into it.
+    Commit(String),
     Hunk {
         file: scm::HunkFile,
         action: HunkAction,
@@ -139,6 +142,12 @@ impl ScmState {
 
     fn collapsed_mut(&mut self, section: Section) -> &mut HashSet<PathBuf> {
         &mut self.collapsed[section as usize]
+    }
+
+    /// How many actions wait behind the one running.
+    #[cfg(test)]
+    pub(super) fn queued(&self) -> usize {
+        self.queue.len()
     }
 
     pub(super) fn is_pending(&self, part: Part, path: &Path) -> bool {
@@ -270,7 +279,174 @@ impl Session {
 
 impl Workspace {
     /// The changed files, each opening the diff at that file.
+    /// Makes the selected worktree's commit message box, the first time
+    /// it's shown.
+    pub(super) fn ensure_commit_box(
+        &mut self,
+        worktree: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.sessions.get_mut(worktree) else {
+            return;
+        };
+        if let Some((state, _)) = &session.commit_box {
+            // Typed meanwhile: not the message just committed, so it's kept.
+            if let Some(done) = session.commit_clear.take()
+                && state.read(cx).value() == done.as_str()
+            {
+                state.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+            return;
+        }
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘Enter"
+        } else {
+            "Ctrl+Enter"
+        };
+        let state = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 10)
+                .placeholder(format!("Message ({shortcut} to commit)"))
+        });
+        let path = worktree.to_path_buf();
+        let subscription =
+            cx.subscribe_in(
+                &state,
+                window,
+                move |this, _, event, window, cx| match event {
+                    InputEvent::PressEnter {
+                        secondary: true, ..
+                    } => this.commit(&path, window, cx),
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                },
+            );
+        session.commit_box = Some((state, subscription));
+    }
+
+    /// Why the worktree can't be committed right now, or `None` if it can.
+    fn cannot_commit(&self, worktree: &Path, cx: &App) -> Option<&'static str> {
+        let session = self.sessions.get(worktree)?;
+        let message = session
+            .commit_box
+            .as_ref()
+            .map(|(state, _)| state.read(cx).value())
+            .unwrap_or_default();
+        if session.committing {
+            Some("Committing…")
+        } else if session.local.staged == 0
+            // Finishing a merge needs nothing staged, once it's resolved.
+            && !(session.scm.status.merging && session.scm.status.conflicts.is_empty())
+        {
+            Some("Stage changes to commit them")
+        } else if message.trim().is_empty() {
+            Some("Write a message to commit")
+        } else {
+            None
+        }
+    }
+
+    /// Commits what's staged with the message typed. It waits in the
+    /// worktree's queue behind anything being staged, and what's staged
+    /// after waits for it. The message stays until the commit is made, so a
+    /// failed one (a hook that refused it, say) loses nothing.
+    pub(super) fn commit(&mut self, worktree: &Path, _: &mut Window, cx: &mut Context<Self>) {
+        if self.cannot_commit(worktree, cx).is_some() {
+            return;
+        }
+        let Some(session) = self.sessions.get_mut(worktree) else {
+            return;
+        };
+        let Some(message) = session
+            .commit_box
+            .as_ref()
+            .map(|(state, _)| state.read(cx).value().to_string())
+        else {
+            return;
+        };
+        session.committing = true;
+        self.queue_action(worktree, Action::Commit(message), Vec::new(), cx);
+    }
+
+    /// A commit queued by [`Self::commit`] finished.
+    fn commit_done(&mut self, worktree: &Path, message: String, result: anyhow::Result<()>) {
+        let Some(session) = self.sessions.get_mut(worktree) else {
+            return;
+        };
+        session.committing = false;
+        match result {
+            Ok(()) => session.commit_clear = Some(message),
+            Err(error) => {
+                let name = self.worktree_title(worktree);
+                log::warn!("couldn't commit in {name}: {error:#}");
+                self.notice = Some(Notice {
+                    text: format!("{name}: couldn't commit: {error:#}").into(),
+                    is_error: true,
+                    command: Some(git::commit_command(worktree, &message).into()),
+                });
+            }
+        }
+    }
+
+    /// The message box and Commit button, above the changes.
+    fn render_commit_box(&self, worktree: &Path, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let session = self.sessions.get(worktree)?;
+        let (state, _) = session.commit_box.as_ref()?;
+        let blocked = self.cannot_commit(worktree, cx);
+        let label = if session.committing {
+            "Committing…"
+        } else {
+            "Commit"
+        };
+        let path = worktree.to_path_buf();
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px_3()
+                .pb_2()
+                .child(Textarea::new(state).small())
+                .child(
+                    Button::new("commit")
+                        .label(label)
+                        .primary()
+                        .small()
+                        .w_full()
+                        .disabled(blocked.is_some())
+                        .when_some(blocked.filter(|_| !session.committing), |el, why| {
+                            el.tooltip(why)
+                        })
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.commit(&path, window, cx)),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn render_changes_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let commit = self
+            .selected
+            .clone()
+            .and_then(|path| self.render_commit_box(&path, cx));
+        let list = self.render_changes_list(cx);
+        match commit {
+            Some(commit) => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(commit)
+                .child(list)
+                .into_any_element(),
+            None => list,
+        }
+    }
+
+    fn render_changes_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(path) = self.selected.clone() else {
             return sidebar_hint("Pick a worktree to see its changes.").into_any_element();
         };
@@ -1297,6 +1473,7 @@ impl Workspace {
         let empty = match &action {
             Action::Stage(paths) | Action::Unstage(paths) => paths.is_empty(),
             Action::Discard(files) => files.is_empty(),
+            Action::Commit(message) => message.trim().is_empty(),
             Action::Hunk { .. } => false,
         };
         if empty {
@@ -1321,6 +1498,10 @@ impl Workspace {
         scm.running = true;
         let born = scm.status.born;
         let worktree = worktree.to_path_buf();
+        let commit = match &action {
+            Action::Commit(message) => Some(message.clone()),
+            _ => None,
+        };
         cx.spawn(async move |this, cx| {
             let root = worktree.clone();
             let result = cx
@@ -1331,11 +1512,14 @@ impl Workspace {
                     scm.running = false;
                     scm.actions_done += 1;
                 }
-                if let Err(error) = result {
+                if let Some(message) = commit {
+                    this.commit_done(&worktree, message, result);
+                } else if let Err(error) = result {
                     if error.downcast_ref::<scm::ChangedSinceShown>().is_some() {
                         this.notice = Some(Notice {
                             text: error.to_string().into(),
                             is_error: false,
+                            command: None,
                         });
                     } else {
                         this.show_error(format!("{error:#}"));
@@ -1413,6 +1597,7 @@ fn run_action(worktree: &Path, action: Action, born: bool) -> anyhow::Result<()>
         Action::Stage(paths) => scm::stage(worktree, &paths),
         Action::Unstage(paths) => scm::unstage(worktree, &paths, born),
         Action::Discard(files) => scm::discard(worktree, &files),
+        Action::Commit(message) => git::commit(worktree, &message),
         Action::Hunk {
             file,
             action,

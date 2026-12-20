@@ -259,6 +259,7 @@ impl Workspace {
                         this.notice = Some(super::Notice {
                             text: first.clone().into(),
                             is_error: true,
+                            command: None,
                         });
                     }
                 }

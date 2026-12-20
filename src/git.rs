@@ -1379,6 +1379,91 @@ pub fn push(worktree: &Path) -> Result<String> {
     }
 }
 
+/// Hooks run on commit, and a project's can lint or test for a while.
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Commits what's staged in `worktree` with `message`, given on standard
+/// input, so any length and any character are safe. Git keeps the message
+/// as typed, apart from blank lines at its ends. On failure, the error is
+/// everything Git and its hooks printed, which is where a hook says why.
+pub fn commit(worktree: &Path, message: &str) -> Result<()> {
+    let output = execute(
+        command(worktree).args(["commit", "--file=-"]),
+        Some(message.as_bytes().to_vec()),
+        COMMIT_TIMEOUT,
+    )?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let said: Vec<String> = [&output.stderr, &output.stdout]
+        .into_iter()
+        .map(|bytes| String::from_utf8_lossy(bytes).trim().to_string())
+        .filter(|text| !text.is_empty())
+        .collect();
+    if said.is_empty() {
+        bail!("git commit failed")
+    }
+    bail!("{}", said.join("\n"))
+}
+
+/// A command that does the same as [`commit`] in a terminal, to paste
+/// there when it fails here: with a signing key that asks for its
+/// passphrase in the terminal, say. For the shell Heatblast's terminals
+/// run: PowerShell on Windows, a POSIX shell (bash, zsh) elsewhere. The
+/// message goes as typed, so Git cleans it up the same way in both.
+pub fn commit_command(worktree: &Path, message: &str) -> String {
+    if cfg!(windows) {
+        powershell_commit_command(worktree, message)
+    } else {
+        posix_commit_command(worktree, message)
+    }
+}
+
+/// `printf '%s'` sends the message's bytes as they are, as the app does;
+/// `-m`, or a here-document, would add a newline, which
+/// `commit.cleanup=verbatim` keeps.
+#[cfg_attr(windows, allow(dead_code))]
+fn posix_commit_command(worktree: &Path, message: &str) -> String {
+    format!(
+        "printf '%s' {} | git -C {} commit --file=-",
+        posix_quote(message),
+        posix_quote(&worktree.to_string_lossy())
+    )
+}
+
+/// The message goes through a file, written as UTF-8 without a byte-order
+/// mark: piped to `git`, Windows PowerShell 5 would encode it as ASCII
+/// (`café` arriving as `caf?`) and add a newline; passed as an argument, it
+/// would drop the `"` in it. The file is written from a literal
+/// here-string, whose last line break isn't part of it, so the message
+/// goes as typed. A line starting `'@` would end the here-string, so such a
+/// message goes as a quoted argument instead.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_commit_command(worktree: &Path, message: &str) -> String {
+    let dir = powershell_quote(&worktree.to_string_lossy());
+    if message.lines().any(|line| line.starts_with("'@")) {
+        return format!("git -C {dir} commit -m {}", powershell_quote(message));
+    }
+    format!(
+        "$f = New-TemporaryFile; [IO.File]::WriteAllText($f, @'\n{message}\n'@); \
+         git -C {dir} commit -F $f; Remove-Item $f"
+    )
+}
+
+/// `text` as one word for a POSIX shell: in single quotes, inside which
+/// only `'` itself needs care.
+#[cfg_attr(windows, allow(dead_code))]
+fn posix_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// `text` as one word for PowerShell: in single quotes, where a `'` is
+/// written twice.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
 /// Fetching one branch is small, so a minute without an answer means the
 /// connection is hung, or something is waiting for a password nobody can type.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -3314,6 +3399,60 @@ pub mod tests {
         let error = fresh_start(&clone, "feat", Some("origin/main")).unwrap_err();
         assert!(error.to_string().contains("shallow roots"), "{error:#}");
         assert_eq!(head_of(&clone, "origin/main"), before);
+    }
+
+    /// The command copied when a commit fails makes the same commit, with
+    /// the message exactly as the app would have sent it.
+    #[cfg(unix)]
+    #[test]
+    fn the_commit_command_commits_the_same_message() {
+        let (_dir, repo) = repo();
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["config", "user.email", "test@example.invalid"]);
+        // Kept byte for byte, so a newline added on the way would show.
+        git(&repo, &["config", "commit.cleanup", "verbatim"]);
+        let message =
+            "  indented first line, it's \"quoted\", café\n\n\tbody with $HOME and `ticks`";
+        // The message as stored: what follows the commit's headers.
+        let body = |repo: &Path| {
+            let raw = run_bytes(repo, &["cat-file", "commit", "HEAD"]).unwrap();
+            let at = raw.windows(2).position(|w| w == b"\n\n").unwrap();
+            String::from_utf8(raw[at + 2..].to_vec()).unwrap()
+        };
+
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        commit(&repo, message).unwrap();
+        let in_app = body(&repo);
+
+        std::fs::write(repo.join("b.txt"), "b").unwrap();
+        git(&repo, &["add", "b.txt"]);
+        let command = posix_commit_command(&repo, message);
+        let ran = Command::new("sh").arg("-c").arg(&command).output().unwrap();
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        assert_eq!(in_app, message);
+        assert_eq!(body(&repo), in_app);
+    }
+
+    /// PowerShell writes the message to a UTF-8 file from a literal
+    /// here-string; one that would end the here-string goes as a quoted
+    /// argument.
+    #[test]
+    fn the_commit_command_suits_powershell() {
+        let dir = Path::new(r"C:\Users\o'neil\app");
+        assert_eq!(
+            powershell_commit_command(dir, "it's \"café\"\nbody"),
+            "$f = New-TemporaryFile; [IO.File]::WriteAllText($f, @'\nit's \"café\"\nbody\n'@); \
+             git -C 'C:\\Users\\o''neil\\app' commit -F $f; Remove-Item $f"
+        );
+        assert_eq!(
+            powershell_commit_command(dir, "a\n'@ b"),
+            "git -C 'C:\\Users\\o''neil\\app' commit -m 'a\n''@ b'"
+        );
     }
 
     #[test]

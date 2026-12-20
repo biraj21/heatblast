@@ -2100,6 +2100,221 @@ async fn history_shows_a_page_at_a_time_and_follows_commits(cx: &mut TestAppCont
     assert_eq!(subjects(&mut cx).0.len(), 15);
 }
 
+/// A project with its main worktree shown and the Changes panel open, for
+/// the commit tests. Git's identity is the repository's own, so commits
+/// made by the app work without a global one.
+fn commit_setup(
+    cx: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    Entity<Workspace>,
+    PathBuf,
+    VisualTestContext,
+) {
+    let (dir, root) = repo();
+    run_git(&root, &["config", "user.name", "Test"]);
+    run_git(&root, &["config", "user.email", "test@example.invalid"]);
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(main.clone(), window, cx);
+        w.show_panel(Panel::Changes, window, cx);
+    });
+    wait_for(&mut cx, "the box", |cx| {
+        workspace.read_with(cx, |w, _| {
+            w.sessions
+                .get(&main)
+                .is_some_and(|s| s.commit_box.is_some())
+        })
+    });
+    (dir, root, workspace, main, cx)
+}
+
+/// Types into the worktree's commit box, then presses Cmd-Enter.
+fn type_and_commit(
+    workspace: &Entity<Workspace>,
+    worktree: &Path,
+    keys: &str,
+    cx: &mut VisualTestContext,
+) {
+    workspace.update_in(cx, |w, window, cx| {
+        let (state, _) = w.sessions[worktree].commit_box.as_ref().unwrap();
+        let focus = state.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    if !keys.is_empty() {
+        cx.simulate_keystrokes(keys);
+    }
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    });
+}
+
+fn box_text(workspace: &Entity<Workspace>, worktree: &Path, cx: &mut VisualTestContext) -> String {
+    workspace.read_with(cx, |w, cx| {
+        let (state, _) = w.sessions[worktree].commit_box.as_ref().unwrap();
+        state.read(cx).value().to_string()
+    })
+}
+
+/// Reads the worktree's changes now, not when the watcher gets to it.
+fn reread(workspace: &Entity<Workspace>, worktree: &Path, cx: &mut VisualTestContext) {
+    workspace.update(cx, |w, cx| w.load_diff(worktree, cx));
+}
+
+#[cfg(unix)]
+fn install_hook(root: &Path, name: &str, script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let hook = root.join(".git/hooks").join(name);
+    fs::write(&hook, script).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    hook
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn commits_from_the_changes_panel(cx: &mut TestAppContext) {
+    let (_dir, root, workspace, main, mut cx) = commit_setup(cx);
+    let staged =
+        |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.sessions[&main].local.staged);
+    let last_message = || {
+        run_git_output(&root, &["log", "-1", "--format=%B"])
+            .trim()
+            .to_string()
+    };
+
+    // Nothing staged: Commit does nothing, and the message stays.
+    type_and_commit(
+        &workspace,
+        &main,
+        "f i x space i t shift-enter shift-enter b o d y",
+        &mut cx,
+    );
+    cx.run_until_parked();
+    assert_eq!(box_text(&workspace, &main, &mut cx), "fix it\n\nbody");
+
+    fs::write(root.join("notes.txt"), "hi\n").unwrap();
+    run_git(&root, &["add", "notes.txt"]);
+    reread(&workspace, &main, &mut cx);
+    wait_for(&mut cx, "the staged file", |cx| staged(cx) == 1);
+    type_and_commit(&workspace, &main, "", &mut cx);
+    wait_for(&mut cx, "the commit", |_| {
+        last_message() == "fix it\n\nbody"
+    });
+    wait_for(&mut cx, "the box to clear and the list to empty", |cx| {
+        box_text(&workspace, &main, cx).is_empty() && staged(cx) == 0
+    });
+
+    // A hook refuses the next one: the message stays, and the notice says
+    // why and offers the same commit as a command for a terminal.
+    let hook = install_hook(
+        &root,
+        "pre-commit",
+        "#!/bin/sh\necho 'lint failed' >&2\nexit 1\n",
+    );
+    fs::write(root.join("notes.txt"), "hi again\n").unwrap();
+    run_git(&root, &["add", "notes.txt"]);
+    reread(&workspace, &main, &mut cx);
+    wait_for(&mut cx, "the staged change", |cx| staged(cx) == 1);
+    type_and_commit(&workspace, &main, "i t ' s space f i n e", &mut cx);
+    wait_for(&mut cx, "the refusal", |cx| {
+        workspace.read_with(cx, |w, _| {
+            w.notice.is_some() && !w.sessions[&main].committing
+        })
+    });
+    let (text, command) = workspace.read_with(&cx, |w, _| {
+        let notice = w.notice.as_ref().unwrap();
+        (
+            notice.text.to_string(),
+            notice.command.clone().unwrap().to_string(),
+        )
+    });
+    assert!(text.contains("lint failed"), "{text}");
+    assert_eq!(box_text(&workspace, &main, &mut cx), "it's fine");
+    // The command commits the same message, once the hook lets it.
+    fs::remove_file(&hook).unwrap();
+    let ran = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&command)
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(last_message(), "it's fine");
+}
+
+/// What's staged while a commit's hooks run waits for it: Git doesn't
+/// lock the index during `pre-commit`, so a `git add` beside it goes into
+/// the commit. Tests run background work one task at a time, so the two
+/// can't overlap here; what's checked is that the stage waits in the queue.
+#[gpui::test]
+async fn staging_waits_for_a_commit_under_way(cx: &mut TestAppContext) {
+    let (_dir, root, workspace, main, mut cx) = commit_setup(cx);
+    fs::write(root.join("first.txt"), "1\n").unwrap();
+    fs::write(root.join("second.txt"), "2\n").unwrap();
+    run_git(&root, &["add", "first.txt"]);
+    reread(&workspace, &main, &mut cx);
+    wait_for(&mut cx, "first.txt staged", |cx| {
+        workspace.read_with(cx, |w, _| w.sessions[&main].local.staged == 1)
+    });
+    // Commit, then stage the second file straight after.
+    workspace.update_in(&mut cx, |w, window, cx| {
+        let (state, _) = w.sessions[&main].commit_box.as_ref().unwrap();
+        state.update(cx, |state, cx| state.set_value("first", window, cx));
+        w.commit(&main, window, cx);
+        w.act(
+            &main,
+            scm_panel::Part::Unstaged,
+            scm_panel::Target::File("second.txt".into()),
+            scm_panel::Verb::Stage,
+            window,
+            cx,
+        );
+        let scm = &w.sessions[&main].scm;
+        assert!(scm.running, "the commit is under way");
+        assert_eq!(scm.queued(), 1, "the stage waits for it");
+    });
+    wait_for(&mut cx, "the commit", |_| {
+        run_git_output(&root, &["log", "-1", "--format=%s"]).trim() == "first"
+    });
+    let committed = run_git_output(&root, &["show", "--name-only", "--format=", "HEAD"]);
+    assert_eq!(committed.trim(), "first.txt");
+    wait_for(&mut cx, "second.txt staged after", |_| {
+        run_git_output(&root, &["diff", "--cached", "--name-only"]).trim() == "second.txt"
+    });
+}
+
+/// A merge with nothing to stage still commits, which finishes it.
+#[gpui::test]
+async fn commit_finishes_a_merge_with_nothing_staged(cx: &mut TestAppContext) {
+    let (_dir, root, workspace, main, mut cx) = commit_setup(cx);
+    run_git(&root, &["checkout", "-qb", "side"]);
+    run_git(&root, &["commit", "-q", "--allow-empty", "-m", "on side"]);
+    run_git(&root, &["checkout", "-q", "main"]);
+    run_git(&root, &["merge", "-q", "-s", "ours", "--no-commit", "side"]);
+    reread(&workspace, &main, &mut cx);
+    wait_for(&mut cx, "the merge", |cx| {
+        workspace.read_with(cx, |w, _| w.sessions[&main].scm.status.merging)
+    });
+    type_and_commit(&workspace, &main, "m e r g e space s i d e", &mut cx);
+    wait_for(&mut cx, "the merge commit", |_| {
+        run_git_output(&root, &["log", "-1", "--format=%s %p"]).starts_with("merge side ")
+    });
+    let parents = run_git_output(&root, &["log", "-1", "--format=%p"]);
+    assert_eq!(parents.split_whitespace().count(), 2);
+}
+
 #[gpui::test]
 async fn another_copys_projects_show_up_here(cx: &mut TestAppContext) {
     let (dir, root) = repo();

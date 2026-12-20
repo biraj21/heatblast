@@ -608,6 +608,9 @@ pub struct Workspace {
     selected: Option<PathBuf>,
     sessions: HashMap<PathBuf, Session>,
     pushing: HashSet<PathBuf>,
+    /// Worktrees Git is deleting. They aren't re-read meanwhile: a folder
+    /// half deleted reads as hundreds of deleted files.
+    deleting: HashSet<PathBuf>,
     /// Where new worktrees go: `~/heatblast/workspaces`.
     worktrees_home: PathBuf,
     /// Labels cut off when last drawn, to give them a tooltip.
@@ -619,6 +622,8 @@ pub struct Workspace {
     /// another opened since.
     modal_id: u64,
     notice: Option<Notice>,
+    /// The notice text just copied, so its button shows a tick for a moment.
+    notice_copied: Option<SharedString>,
     focus_handle: FocusHandle,
     quit_confirmed: bool,
     queue: refresh::Queue,
@@ -795,12 +800,14 @@ impl Workspace {
             selected: None,
             sessions: HashMap::new(),
             pushing: HashSet::new(),
+            deleting: HashSet::new(),
             worktrees_home,
             worktree_menu: None,
             cut_labels: Default::default(),
             modal: None,
             modal_id: 0,
             notice,
+            notice_copied: None,
             focus_handle,
             quit_confirmed: false,
             queue: refresh::Queue::new(refresh::default_limit()),
@@ -1385,6 +1392,9 @@ impl Workspace {
     /// Asks for a worktree's changes to be re-read. With `changed`, only if
     /// one of those files isn't ignored by Git.
     fn refresh_worktree(&mut self, path: PathBuf, changed: Option<Vec<PathBuf>>) {
+        if self.deleting.contains(&path) {
+            return;
+        }
         match (self.triggers.get_mut(&path), changed) {
             (Some(Some(waiting)), Some(changed)) => waiting.extend(changed),
             (Some(slot), None) => *slot = None,
@@ -1451,7 +1461,10 @@ impl Workspace {
                 if this.ignored_epoch != epoch {
                     result.ignored_dirs.clear();
                 }
-                this.apply_worktree(&path, result, cx);
+                // Read before its deletion started, or as it went.
+                if !this.deleting.contains(&path) {
+                    this.apply_worktree(&path, result, cx);
+                }
                 this.run_jobs(cx);
                 cx.notify();
             });
@@ -2183,6 +2196,7 @@ impl Workspace {
                             .retain(|item| !matches!(item, Item::Terminal { .. }));
                         session.active = session.active.min(session.items.len().saturating_sub(1));
                     });
+                    this.set_deleting(&path, true, cx);
                 });
                 let (task_root, task_path) = (root.clone(), path.clone());
                 let result = cx
@@ -2190,6 +2204,11 @@ impl Workspace {
                         async move { git::remove_worktree(&task_root, &task_path, force) },
                     )
                     .await;
+                // Not deleted after all: it's read again, and the prompt or
+                // error below shows it as it is.
+                if result.is_err() {
+                    let _ = this.update(cx, |this, cx| this.set_deleting(&path, false, cx));
+                }
                 match result {
                     Ok(()) => break,
                     Err(error) if !force && is_dirty_error(&error) => {
@@ -2219,6 +2238,7 @@ impl Workspace {
                 }
             }
             let _ = this.update(cx, |this, cx| {
+                this.deleting.remove(&path);
                 this.sessions.remove(&path);
                 this.forget_saved_terminals(&path);
                 if this.selected.as_ref() == Some(&path) {
@@ -2229,6 +2249,20 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Marks a worktree as being deleted, or not any more. While it is, it
+    /// isn't re-read, and its row says so in place of its counts.
+    fn set_deleting(&mut self, path: &Path, deleting: bool, cx: &mut Context<Self>) {
+        if deleting {
+            self.deleting.insert(path.to_path_buf());
+            self.queue.cancel(&Job::Worktree(path.to_path_buf()));
+            self.triggers.remove(path);
+        } else if self.deleting.remove(path) {
+            self.refresh_worktree(path.to_path_buf(), None);
+            self.run_jobs(cx);
+        }
+        cx.notify();
     }
 
     fn push(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -5064,7 +5098,11 @@ impl Workspace {
             .sessions
             .get(&path)
             .map_or(0, |s| s.terminals().count());
-        let details = worktree_details(terminals, worktree.changes());
+        let details = if self.deleting.contains(&path) {
+            Some("Deleting…".to_string())
+        } else {
+            worktree_details(terminals, worktree.changes())
+        };
         let row = div()
             .id(("worktree", ix))
             .group("worktree-row")
@@ -5165,6 +5203,40 @@ impl Workspace {
                         })
                         .child(notice.text.clone()),
                 )
+                .child({
+                    // The whole message, to paste where it can be looked into.
+                    let text = notice.text.clone();
+                    let copied = self.notice_copied.as_ref() == Some(&text);
+                    icon_button(
+                        "copy-notice",
+                        if copied { Icon::Check } else { Icon::Copy },
+                        None,
+                    )
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(if copied {
+                            "Copied"
+                        } else {
+                            "Copy"
+                        })
+                        .build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_string()));
+                        this.notice_copied = Some(text.clone());
+                        cx.notify();
+                        let shown = text.clone();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_secs(2)).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.notice_copied.as_ref() == Some(&shown) {
+                                    this.notice_copied = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }))
+                })
                 .child(icon_button("dismiss", Icon::X, None).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.notice = None;

@@ -34,8 +34,10 @@ macro_rules! icons {
 
 icons! {
     ArrowUp => "arrow-up",
+    Check => "check",
     ChevronDown => "chevron-down",
     ChevronRight => "chevron-right",
+    Copy => "copy",
     EllipsisVertical => "ellipsis-vertical",
     FilePlus => "file-plus",
     FileText => "file-text",

@@ -2,6 +2,7 @@
 name = "heatblast"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [features]
 # For Macs without the Metal Toolchain: compile shaders at launch, not at build time.

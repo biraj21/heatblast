@@ -12,11 +12,16 @@ runtime_shaders = ["gpui_platform/runtime_shaders"]
 alphanumeric-sort = "1.5.8"
 alacritty_terminal = "0.26.0"
 anyhow = "1.0.105"
+# Images in a Markdown preview written into the file as `data:` URLs.
+data-url = "0.3.2"
 dirs = "7.0.0"
 futures = "0.3.34"
 gpui = "0.3.0"
 # The code editor. Zed's own editor is GPL, so this, built on the same GPUI.
 gpui-component = { version = "1.0.0", default-features = false, features = ["gpui-pre", "tree-sitter"] }
+# An image's size in pixels, for the image viewer. GPUI already uses it,
+# with its decoders.
+image = { version = "0.25.10", default-features = false }
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 jiff = "0.2.46"
 log = "0.4.29"

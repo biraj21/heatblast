@@ -3,7 +3,9 @@
 //! editor. This module adds what a file on disk needs around it:
 //!
 //! - opening only what it can show: no binary files, text that isn't UTF-8,
-//!   or files too big to keep in memory;
+//!   or files too big to keep in memory, except images, which open in a
+//!   viewer ([`crate::preview`]);
+//! - a rendered view of Markdown and SVG, a key away from their text;
 //! - saving without leaving a half-written file, and through a link rather
 //!   than over it, so a shared `.env` stays shared;
 //! - following an agent's changes while the file is open: an untouched file
@@ -23,17 +25,18 @@ use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, KeyBinding, PromptLevel, SharedString, Subscription, Task, WeakEntity, Window,
-    actions, div, prelude::*, px,
+    Focusable, ImageSource, KeyBinding, ObjectFit, PromptLevel, SharedString, Subscription, Task,
+    WeakEntity, Window, actions, div, img, prelude::*, px,
 };
 use gpui_component::highlighter::{GrammarConfig, LanguageRegistry};
 use gpui_component::input::{Editor, EditorState, InputEditsEvent, InputEvent, Point};
 use gpui_component::{Rope, RopeExt as _, Theme, ThemeConfig};
 
 use crate::highlight::{self, Language};
+use crate::preview::{self, ImageFile};
 use crate::{safe_write, text, theme};
 
-actions!(editor, [Save]);
+actions!(editor, [Save, TogglePreview]);
 
 const CONTEXT: &str = "FileEditor";
 
@@ -75,7 +78,25 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     } else {
         "ctrl-s"
     };
-    vec![KeyBinding::new(save, Save, Some(CONTEXT))]
+    // As in VS Code and Zed.
+    let preview = if cfg!(target_os = "macos") {
+        "cmd-shift-v"
+    } else {
+        "ctrl-shift-v"
+    };
+    vec![
+        KeyBinding::new(save, Save, Some(CONTEXT)),
+        KeyBinding::new(preview, TogglePreview, Some(CONTEXT)),
+    ]
+}
+
+/// What the preview toggle's button says, with its shortcut.
+fn preview_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⇧⌘V"
+    } else {
+        "Ctrl+Shift+V"
+    }
 }
 
 /// Sets up the editor: gpui-component's own setup, Heatblast's colours, and
@@ -192,6 +213,8 @@ enum View {
     Loading,
     Unsupported(SharedString),
     Ready(Entity<EditorState>),
+    /// An image, shown, not edited.
+    Image(ImageFile),
 }
 
 pub struct FileEditor {
@@ -230,8 +253,18 @@ pub struct FileEditor {
     /// The last save started; the next one waits for it.
     saving: Option<Shared<Task<bool>>>,
     moving: bool,
+    /// The rendered view of Markdown or SVG is shown, not the text.
+    previewing: bool,
+    /// Opened as an image, by its name then: a tab stays what it opened
+    /// as, so renaming `draft.txt` to `draft.png` keeps its text and edits.
+    image: Option<gpui::ImageFormat>,
+    /// The SVG preview's picture, and a hash of the text it's of, so it's
+    /// decoded again only when the text changes.
+    svg: Option<(u64, Arc<gpui::Image>)>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
+    /// Lets go of the preview's images when the tab closes.
+    _release: Option<Subscription>,
 }
 
 impl EventEmitter<EditorEvent> for FileEditor {}
@@ -239,7 +272,7 @@ impl EventEmitter<EditorEvent> for FileEditor {}
 impl Focusable for FileEditor {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match &self.view {
-            View::Ready(state) => state.read(cx).focus_handle(cx),
+            View::Ready(state) if !self.previewing => state.read(cx).focus_handle(cx),
             _ => self.focus_handle.clone(),
         }
     }
@@ -259,6 +292,7 @@ struct SaveJob {
 
 impl FileEditor {
     pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let image = preview::image_format(&path);
         let mut editor = Self {
             real_path: fs::canonicalize(&path).ok(),
             path,
@@ -280,9 +314,15 @@ impl FileEditor {
             saving_now: 0,
             saving: None,
             moving: false,
+            previewing: false,
+            image,
+            svg: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: Vec::new(),
+            _release: None,
         };
+        let owner = cx.entity_id().as_u64();
+        editor._release = Some(cx.on_release(move |_, cx| preview::release(owner, cx)));
         editor.check_disk(cx);
         editor
     }
@@ -322,6 +362,29 @@ impl FileEditor {
         }
     }
 
+    /// What the image viewer says about the image, if one is shown.
+    #[cfg(test)]
+    pub fn image(&self) -> Option<SharedString> {
+        match &self.view {
+            View::Image(file) => Some(file.describe()),
+            _ => None,
+        }
+    }
+
+    /// The id of the image the viewer shows, if one is.
+    #[cfg(test)]
+    pub fn image_id(&self) -> Option<u64> {
+        match &self.view {
+            View::Image(file) => Some(file.image.id),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_previewing(&self) -> bool {
+        self.previewing
+    }
+
     #[cfg(test)]
     pub fn unsupported(&self) -> Option<SharedString> {
         match &self.view {
@@ -339,6 +402,18 @@ impl FileEditor {
         self.checking = true;
         let path = self.path.clone();
         let window = self.window;
+        if let Some(format) = self.image {
+            cx.spawn(async move |this, cx| {
+                let read = cx
+                    .background_spawn(async move { preview::read_image(&path, format) })
+                    .await;
+                let _ = window.update(cx, |_, _, cx| {
+                    this.update(cx, |this, cx| this.image_read(read, cx))
+                });
+            })
+            .detach();
+            return;
+        }
         let saves = self.saves;
         cx.spawn(async move |this, cx| {
             let read = cx.background_spawn(async move { read(&path) }).await;
@@ -402,11 +477,130 @@ impl FileEditor {
                 self.unreadable = Some(reason);
                 self.take_disk = false;
             }
+            // Images are read by `image_read`.
+            (View::Image(_), _) => {}
         }
         cx.emit(EditorEvent::Changed);
         cx.notify();
         if std::mem::take(&mut self.check_again) {
             self.check_disk(cx);
+        }
+    }
+
+    /// An image was read: it's shown, or what happened to it said.
+    fn image_read(
+        &mut self,
+        read: Result<Option<ImageFile>, SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.checking = false;
+        let shown = matches!(self.view, View::Image(_));
+        match read {
+            Ok(Some(file)) => {
+                let same = matches!(&self.view, View::Image(old) if old.hash == file.hash);
+                if !same {
+                    // The old picture isn't shown anymore.
+                    preview::release(cx.entity_id().as_u64(), cx);
+                    self.view = View::Image(file);
+                }
+                self.disk = Disk::Same;
+                self.unreadable = None;
+            }
+            // The last picture stays, with a note, until it's back.
+            Ok(None) if shown => self.disk = Disk::Deleted,
+            Ok(None) => self.view = View::Unsupported("It doesn't exist anymore.".into()),
+            Err(reason) if shown => {
+                self.disk = Disk::Unreadable;
+                self.unreadable = Some(reason);
+            }
+            Err(reason) => self.view = View::Unsupported(reason),
+        }
+        cx.emit(EditorEvent::Changed);
+        cx.notify();
+        if std::mem::take(&mut self.check_again) {
+            self.check_disk(cx);
+        }
+    }
+
+    /// Switches a Markdown or SVG file between its text and its rendered
+    /// view. The text stays open underneath: edits, undo and Save carry on.
+    pub fn toggle_preview(
+        &mut self,
+        _: &TogglePreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let View::Ready(state) = &self.view else {
+            return;
+        };
+        if preview::Kind::of(&self.path).is_none() {
+            return;
+        }
+        self.previewing = !self.previewing;
+        if !self.previewing {
+            // Its images aren't shown anymore.
+            preview::release(cx.entity_id().as_u64(), cx);
+            self.svg = None;
+        }
+        if self.previewing {
+            window.focus(&self.focus_handle, cx);
+        } else {
+            let focus = state.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// The rendered view of the text in `state`.
+    fn render_preview(
+        &mut self,
+        kind: preview::Kind,
+        state: &Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let text = state.read(cx).text().to_string();
+        match kind {
+            preview::Kind::Markdown => {
+                let folder = self
+                    .path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default();
+                let owner = cx.entity_id().as_u64();
+                div()
+                    .size_full()
+                    .track_focus(&self.focus_handle)
+                    .child(
+                        gpui_component::text::TextView::markdown("markdown-preview", text)
+                            .selectable(true)
+                            .scrollable(true)
+                            .image_source(move |uri| preview::markdown_image(&folder, owner, uri))
+                            .size_full()
+                            .px_8()
+                            .py_6(),
+                    )
+                    .into_any_element()
+            }
+            preview::Kind::Svg => {
+                let key = hash(text.as_bytes());
+                let image = match &self.svg {
+                    Some((hash, image)) if *hash == key => image.clone(),
+                    old => {
+                        // The picture of the text before isn't shown anymore.
+                        if old.is_some() {
+                            preview::release(cx.entity_id().as_u64(), cx);
+                        }
+                        let image = Arc::new(gpui::Image::from_bytes(
+                            gpui::ImageFormat::Svg,
+                            text.into_bytes(),
+                        ));
+                        self.svg = Some((key, image.clone()));
+                        image
+                    }
+                };
+                let owner = cx.entity_id().as_u64();
+                picture(&self.focus_handle, preview::tracked_image(image, owner))
+            }
         }
     }
 
@@ -722,6 +916,11 @@ impl FileEditor {
         self.real_path = fs::canonicalize(&path).ok();
         self.path = path;
         self.saves += 1;
+        // Renamed to something with nothing to render: its text again.
+        if preview::Kind::of(&self.path).is_none() && self.previewing {
+            self.previewing = false;
+            preview::release(cx.entity_id().as_u64(), cx);
+        }
         if let View::Ready(state) = &self.view {
             let language = language_of(&self.path);
             if state.read(cx).language_name() != language {
@@ -804,8 +1003,12 @@ impl Render for FileEditor {
                     ),
             ),
             Disk::Deleted => Some(
-                banner("This file was deleted. Saving puts it back.".into())
-                    .text_color(theme::muted()),
+                banner(if matches!(self.view, View::Image(_)) {
+                    "This file was deleted.".into()
+                } else {
+                    "This file was deleted. Saving puts it back.".into()
+                })
+                .text_color(theme::muted()),
             ),
             Disk::Unreadable => Some(
                 banner(
@@ -847,13 +1050,71 @@ impl Render for FileEditor {
                     )
                     .into_any_element()
             }
-            View::Ready(state) => Editor::new(state)
-                .bordered(false)
+            View::Ready(state) => match preview::Kind::of(&self.path) {
+                Some(kind) if self.previewing => {
+                    let state = state.clone();
+                    self.render_preview(kind, &state, cx)
+                }
+                _ => Editor::new(state)
+                    .bordered(false)
+                    .size_full()
+                    .font_family(theme::MONO_FONT)
+                    .text_size(px(13.))
+                    .into_any_element(),
+            },
+            View::Image(file) => div()
                 .size_full()
-                .font_family(theme::MONO_FONT)
-                .text_size(px(13.))
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h_0().child(picture(
+                    &self.focus_handle,
+                    preview::tracked_image(file.image.clone(), cx.entity_id().as_u64()),
+                )))
+                .child(
+                    div()
+                        .flex_none()
+                        .px_4()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(theme::border())
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .child(file.describe()),
+                )
                 .into_any_element(),
         };
+        // A file with a rendered view says how to get to it, and back.
+        let toggle = (matches!(self.view, View::Ready(_))
+            && preview::Kind::of(&self.path).is_some())
+        .then(|| {
+            let label = if self.previewing {
+                format!("Show Source  {}", preview_shortcut())
+            } else {
+                format!("Open Preview  {}", preview_shortcut())
+            };
+            div()
+                .flex_none()
+                .flex()
+                .justify_end()
+                .px_2()
+                .py_0p5()
+                .border_b_1()
+                .border_color(theme::border())
+                .text_xs()
+                .child(
+                    div()
+                        .id("toggle-preview")
+                        .px_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_color(theme::muted())
+                        .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                        .child(label)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_preview(&TogglePreview, window, cx)
+                        })),
+                )
+        });
 
         div()
             .key_context(CONTEXT)
@@ -863,10 +1124,38 @@ impl Render for FileEditor {
             .bg(theme::app_bg())
             .text_sm()
             .on_action(cx.listener(Self::save_action))
+            .on_action(cx.listener(Self::toggle_preview))
             .children(disk_banner)
             .children(error)
+            .children(toggle)
             .child(div().flex_1().min_h_0().child(body))
     }
+}
+
+/// An image fitted to the space it has, never enlarged past its own size,
+/// on a dark ground, which most icons and screenshots read well on.
+fn picture(focus: &FocusHandle, image: ImageSource) -> gpui::AnyElement {
+    div()
+        .size_full()
+        .track_focus(focus)
+        .p_6()
+        .child(
+            img(image)
+                .size_full()
+                .object_fit(ObjectFit::ScaleDown)
+                // A file named like an image that isn't one, or is cut short.
+                .with_fallback(|| {
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(theme::muted())
+                        .child("Couldn't show this image: it may be damaged.")
+                        .into_any_element()
+                }),
+        )
+        .into_any_element()
 }
 
 fn link_button(id: &'static str, text: &'static str) -> gpui::Stateful<gpui::Div> {

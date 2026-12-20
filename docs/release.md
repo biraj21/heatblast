@@ -20,8 +20,15 @@ scripts/bundle-macos.sh
 ```
 
 This makes `target/release/Heatblast.app` from the release build, with
-`assets/macos/Info.plist`, the placeholder icon `assets/macos/AppIcon.icns`
-and the entitlements in `assets/macos/Heatblast.entitlements`.
+`assets/macos/Info.plist`, the icon `assets/macos/AppIcon.icns` and the
+entitlements in `assets/macos/Heatblast.entitlements`.
+
+The icon is made from the logo by `scripts/make-icon.sh` (it needs
+ImageMagick). Give it a new logo, a PNG on a transparent background, and
+it writes the cleaned logo to `assets/logo/heatblast-logo.png`, the
+1024-point icon to `assets/logo/heatblast-icon.png` and every size macOS
+uses to `AppIcon.icns`. The icon puts the logo on a dark rounded square:
+macOS 26 puts any other shape in a grey square of its own.
 `HEATBLAST_BUNDLE_ID` sets the bundle identifier. Use a reverse domain you
 own, such as `com.example.heatblast`; it can't easily change after release,
 because macOS keys permissions and preferences to it.

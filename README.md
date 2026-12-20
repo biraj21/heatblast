@@ -1,15 +1,21 @@
+<p align="center">
+  <img src="assets/logo/heatblast-logo.png" alt="" width="128">
+</p>
+
 # Heatblast
 
-An agentic dev environment: one window for all your Git worktrees, with terminals running in each.
+A 🔥 agentic dev environment: one window for all your Git worktrees, with terminals running in each.
 
 Editors like VS Code show one worktree at a time. Heatblast shows all of them, runs agents in them in parallel, and lets you review what they changed.
+
+![Heatblast: projects and worktrees on the left, Claude Code running in a terminal tab, and the Changes panel with a commit message on the right](docs/heatblast-ss.png)
 
 ## What it does
 
 - **Projects and worktrees.** Add any Git repo; every worktree of every project shows up in one list, whoever made it.
 - **Terminals, several per worktree,** mainly for coding agents. A status dot shows which are working and which need a look. Switching worktrees never stops an agent.
 - **Review.** Each worktree's diff against its base branch, with syntax colours and word-level changes, plus its commit history.
-- **A small editor** for a quick `.env` or Python edit. It follows an agent's edits and never drops yours.
+- **A small editor** for a quick `.env` or Python edit. It follows an agent's edits and never drops yours. Images open in a viewer, and Cmd-Shift-V shows Markdown rendered.
 - **`.worktreeinclude`.** New worktrees get a copy of the ignored files it names, such as `.env`, as in Claude Code and other tools. Folders such as a big cache can be symlinked instead.
 
 It stays bare bones on purpose: terminals, a small editor and the diff, each in its own tab.

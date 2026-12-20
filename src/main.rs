@@ -21,6 +21,7 @@ mod icons;
 mod logging;
 mod paste;
 mod paths;
+mod preview;
 mod quit;
 mod refresh;
 #[cfg(test)]

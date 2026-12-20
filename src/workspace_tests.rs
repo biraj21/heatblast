@@ -1150,6 +1150,150 @@ async fn the_file_tree_shows_the_worktree_as_it_changes(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn images_show_and_markdown_previews(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::write(root.join("dot.png"), crate::preview::test_png(1, 1)).unwrap();
+    // An image beside it, and one written into it.
+    let embedded = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    fs::write(
+        root.join("notes.md"),
+        format!("# Notes\n\n![dot](dot.png)\n\n![embedded]({embedded})\n"),
+    )
+    .unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    let open_tab = |name: &str, cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |w, window, cx| {
+            w.select(main.clone(), window, cx);
+            w.open_file(&main, Path::new(name), window, cx);
+        });
+        workspace.read_with(cx, |w, _| match w.sessions[&main].active_item() {
+            Some(Item::Editor(editor)) => editor.clone(),
+            _ => panic!("{name} should open in a tab"),
+        })
+    };
+
+    // An image opens in the viewer, not as "a binary file".
+    let image = open_tab("dot.png", &mut cx);
+    wait_for(&mut cx, "the image", |cx| {
+        image.read_with(cx, |e, _| e.image()).is_some()
+    });
+    let said = image.read_with(&cx, |e, _| e.image().unwrap());
+    assert!(said.starts_with("PNG · 1 × 1 · "), "{said}");
+    let first = image.read_with(&cx, |e, _| e.image_id().unwrap());
+    wait_for(&mut cx, "the image held", |_| {
+        crate::preview::holds_image(first)
+    });
+    assert!(image.read_with(&cx, |e, _| e.unsupported()).is_none());
+    // Replaced on disk, it's shown anew. (Read again now, not when the
+    // file watcher gets to it.)
+    fs::write(root.join("dot.png"), crate::preview::test_png(2, 1)).unwrap();
+    image.update(&mut cx, |e, cx| e.check_disk(cx));
+    wait_for(&mut cx, "the new image", |cx| {
+        image
+            .read_with(cx, |e, _| e.image())
+            .is_some_and(|s| s.starts_with("PNG · 2 × 1"))
+    });
+    // The old picture is let go, and the new one on closing the tab.
+    let second = image.read_with(&cx, |e, _| e.image_id().unwrap());
+    wait_for(&mut cx, "the new image held", |_| {
+        crate::preview::holds_image(second)
+    });
+    assert!(!crate::preview::holds_image(first));
+    drop(image);
+    cx.dispatch_action(CloseTab);
+    cx.run_until_parked();
+    assert!(!crate::preview::holds_image(second));
+
+    // An SVG's preview holds its picture while shown.
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'/>";
+    fs::write(root.join("icon.svg"), svg).unwrap();
+    let icon = open_tab("icon.svg", &mut cx);
+    wait_for(&mut cx, "icon.svg", |cx| {
+        icon.read_with(cx, |e, cx| e.text(cx)).is_some()
+    });
+    let svg_id = gpui::Image::from_bytes(gpui::ImageFormat::Svg, svg.as_bytes().to_vec()).id;
+    icon.update_in(&mut cx, |e, window, cx| {
+        e.toggle_preview(&crate::editor::TogglePreview, window, cx)
+    });
+    wait_for(&mut cx, "the SVG's picture", |_| {
+        crate::preview::holds_image(svg_id)
+    });
+    icon.update_in(&mut cx, |e, window, cx| {
+        e.toggle_preview(&crate::editor::TogglePreview, window, cx)
+    });
+    assert!(!crate::preview::holds_image(svg_id));
+
+    // Cmd-Shift-V shows a Markdown file rendered, and again its text.
+    let notes = open_tab("notes.md", &mut cx);
+    wait_for(&mut cx, "the text", |cx| {
+        notes.read_with(cx, |e, cx| e.text(cx)).is_some()
+    });
+    workspace.update_in(&mut cx, |_, window, cx| {
+        let focus = notes.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    let toggle = if cfg!(target_os = "macos") {
+        "cmd-shift-v"
+    } else {
+        "ctrl-shift-v"
+    };
+    cx.simulate_keystrokes(toggle);
+    assert!(notes.read_with(&cx, |e, _| e.is_previewing()));
+    // Drawn, the image it names is held; back to the text, it's let go.
+    let dot = root.join("dot.png");
+    wait_for(&mut cx, "the preview's images, decoded", |_| {
+        crate::preview::holds(&dot) && crate::preview::decoded_embedded(embedded)
+    });
+    // The preview keeps the keyboard, so the same key goes back.
+    cx.simulate_keystrokes(toggle);
+    assert!(!notes.read_with(&cx, |e, _| e.is_previewing()));
+    assert!(!crate::preview::holds(&dot));
+    assert!(!crate::preview::holds_embedded(embedded));
+    // Closed while showing it, too.
+    cx.simulate_keystrokes(toggle);
+    wait_for(&mut cx, "the images again", |_| {
+        crate::preview::holds(&dot) && crate::preview::holds_embedded(embedded)
+    });
+    drop(notes);
+    cx.dispatch_action(CloseTab);
+    cx.run_until_parked();
+    assert!(!crate::preview::holds(&dot));
+    assert!(!crate::preview::holds_embedded(embedded));
+    // A file with nothing to render stays as it is.
+    fs::write(root.join("plain.txt"), "text\n").unwrap();
+    let plain = open_tab("plain.txt", &mut cx);
+    wait_for(&mut cx, "plain.txt", |cx| {
+        plain.read_with(cx, |e, cx| e.text(cx)).is_some()
+    });
+    cx.simulate_keystrokes(toggle);
+    assert!(!plain.read_with(&cx, |e, _| e.is_previewing()));
+
+    // Renamed to an image's name, a text tab keeps its text and its edits.
+    let state = plain.read_with(&cx, |e, _| e.state().unwrap());
+    cx.update(|window, cx| {
+        state.update(cx, |s, cx| {
+            s.set_selected_range(0..0, cx);
+            s.focus(window, cx);
+        })
+    });
+    cx.simulate_input("edited ");
+    fs::rename(root.join("plain.txt"), root.join("plain.png")).unwrap();
+    plain.update(&mut cx, |e, cx| e.moved_to(root.join("plain.png"), cx));
+    cx.run_until_parked();
+    plain.read_with(&cx, |e, cx| {
+        assert_eq!(e.text(cx).as_deref(), Some("edited text\n"));
+        assert!(e.is_dirty());
+        assert!(e.image().is_none());
+    });
+}
+
+#[gpui::test]
 async fn files_open_in_tabs_and_follow_agents(cx: &mut TestAppContext) {
     let (dir, root) = repo();
     fs::write(root.join("app.py"), "print('hi')\n").unwrap();
@@ -1280,10 +1424,11 @@ async fn files_open_in_tabs_and_follow_agents(cx: &mut TestAppContext) {
         );
     }
 
-    // A binary file opens a tab that says it can't be edited here.
-    fs::write(wt.join("logo.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+    // A binary file that isn't an image opens a tab that says it can't be
+    // edited here.
+    fs::write(wt.join("data.bin"), b"\x00\x01\x02 binary\x00").unwrap();
     workspace.update_in(&mut cx, |w, window, cx| {
-        w.open_file(&wt, Path::new("logo.png"), window, cx)
+        w.open_file(&wt, Path::new("data.bin"), window, cx)
     });
     let binary = workspace.read_with(&cx, |w, _| match w.sessions[&wt].active_item() {
         Some(Item::Editor(editor)) => editor.clone(),
@@ -2565,9 +2710,10 @@ fn screenshots() {
     fs::write(root.join(".env"), "PORT=3000\n").unwrap();
     fs::write(
         root.join("CLAUDE.md"),
-        "# Demo app\n\nRun **every** test with `npm test`, and read the *sync* notes.\n\n## Links\n\n- [Design](docs/design.md)\n- <https://example.com>\n\n```ts\nconst port = 3000;\n```\n",
+        "# Demo app\n\nRun **every** test with `npm test`, and read the *sync* notes.\n\n## Links\n\n- [Design](docs/design.md)\n- <https://example.com>\n\n```ts\nconst port = 3000;\n```\n\n![logo](logo.png)\n",
     )
     .unwrap();
+    fs::copy("assets/logo/heatblast-icon.png", root.join("logo.png")).unwrap();
     fs::write(
         root.join("seed.py"),
         "import os\n\n\nclass Seeder:\n    \"\"\"Fills the database.\"\"\"\n\n    def run(self, count: int = 10) -> None:\n        port = os.environ.get(\"PORT\", \"3000\")\n        for i in range(count):\n            print(f\"row {i} on {port}\\n\")  # escaped\n",
@@ -2959,6 +3105,21 @@ fn screenshots() {
         wait(&mut cx, 600);
         shoot(&mut cx, shot);
     }
+    // The Markdown file rendered, with the image it names beside it, then
+    // its text again; and an image in the viewer.
+    update(&mut cx, &mut |_, window, cx| {
+        window.dispatch_action(Box::new(crate::editor::TogglePreview), cx)
+    });
+    wait(&mut cx, 1500);
+    shoot(&mut cx, "2-editor-markdown-preview");
+    update(&mut cx, &mut |_, window, cx| {
+        window.dispatch_action(Box::new(crate::editor::TogglePreview), cx)
+    });
+    update(&mut cx, &mut |w, window, cx| {
+        w.open_file(&sync, Path::new("logo.png"), window, cx)
+    });
+    wait(&mut cx, 600);
+    shoot(&mut cx, "2-editor-image");
 
     // The editor's search bar draws gpui-component's own icons, which only
     // appear if Heatblast's asset source serves them.

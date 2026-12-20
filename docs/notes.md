@@ -15,7 +15,7 @@ The app should let me:
 - **Give new worktrees their untracked files.** Each new worktree gets a copy of the ignored files the project's `.worktreeinclude` names, such as `.env`: the convention Claude Code, Conductor and others follow (it isn't part of Git). Files or folders that every worktree should share, such as a big cache, can be symlinked instead, set per project in Heatblast.
 - **Run several terminals per worktree**, mainly for coding agents.
 - **Review code** by looking at each worktree's diff.
-- **Open and edit files** in the app, with syntax colours, so a `.env` or a Python file doesn't need another editor.
+- **Open and edit files** in the app, with syntax colours, so a `.env` or a Python file doesn't need another editor. Images open in a viewer, and Markdown and SVG files switch between their text and how they look.
 
 It should stay bare bones. A terminal already solves most things, so the app is terminals, a small editor and the diff, each in its own tab.
 
@@ -47,7 +47,7 @@ scripts/install-macos.sh                        # build it into /Applications an
    - **FILES** is the worktree's folder tree, with Git's status on each file and rolled up to folders. Click a file to open it in an editor tab; the keyboard stays in the tree, as in VS Code, so Enter or Cmd-Backspace still rename or delete it. Double-click to open it and start typing in it. Or drag it into a terminal to type its path. Right-click for **New File**, **New Folder**, Copy, Paste, **Rename** and **Move to Trash**; the two buttons at the top of the panel make a file or folder too. These are typed in the tree itself, as in VS Code: New File opens a name field at the top of the selected folder, or the selected file's folder, or the top if nothing is selected (click the empty space below the rows to select nothing). Only the name is typed; `drafts/idea.md` makes `drafts` there too. Rename turns the row's name into the field, with the name picked but not the extension, and open tabs follow. A name that's taken or uses `..` is said under the field as you type. Enter makes it, Esc gives up, and clicking elsewhere makes it too unless it's empty or wrong; switching to another app doesn't. Delete asks, then moves it to the Trash (the Recycle Bin on Windows), so it can be put back. Nothing is ever overwritten: a name that's taken is said under the field.
    - **HISTORY** lists the worktree's commits, newest first: the message, then the short hash, author and when. It shows 10; **Load 10 more** at the bottom adds the next 10, until the first commit. A commit, checkout or rebase updates it by itself.
 6. **Go to File** (Cmd-P, or Ctrl-P on Linux and Windows) finds a file in the selected worktree by a few letters of its path, as in VS Code: `tmod` finds `src/terminal/mod.rs`. ↑ and ↓ pick, Enter opens it in a tab, Esc closes. Before you type, it lists the files the worktree changed first.
-7. In an editor tab, Cmd-S saves and Cmd-F finds. A dot on the tab means unsaved edits; closing it or quitting asks first. When an agent changes the file, an untouched tab reloads by itself. A tab you've typed in says so and lets you pick: the file on disk, or your version.
+7. In an editor tab, Cmd-S saves and Cmd-F finds. In a Markdown or SVG file, Cmd-Shift-V (as in VS Code and Zed), or the button above the text, shows it rendered, and again its text; images in Markdown are found beside the file, as on GitHub. Images from the web aren't fetched, and show as a placeholder: Heatblast makes no web requests, so opening a README can't call out to a tracking pixel. An image (PNG, JPEG, GIF, WebP, BMP, TIFF, ICO, up to 50 MB) opens in a viewer that fits it to the tab, says its size, and shows it anew when it changes on disk. A dot on the tab means unsaved edits; closing it or quitting asks first. When an agent changes the file, an untouched tab reloads by itself. A tab you've typed in says so and lets you pick: the file on disk, or your version.
 8. **Push** (the ↑ on the CHANGES panel) pushes the branch and sets its upstream. **Delete Worktree…**, in a worktree's ⋮ menu (on hover, or right-click the row), deletes its folder after you confirm; the branch and its commits stay. If there are uncommitted changes it asks a second time, before any terminal is stopped. The main worktree has no menu.
 9. A worktree removed outside the app (`git worktree remove` in a terminal) keeps its row, struck through, while it still has tabs open, so its terminals and unsaved files can be reached. **Close Its Tabs…** in its menu closes them, and the row goes with the last one.
 
@@ -80,6 +80,7 @@ On macOS they use Cmd. On Linux and Windows they use Ctrl+Shift instead, so that
 | ↑ ↓ ← → Cmd-↓ | Move, collapse, expand and open, in the file tree (Enter opens on Linux and Windows) |
 | Enter or F2 / Cmd-Backspace | Rename / move to the Trash, in the file tree, as in Finder (F2 and Delete on Linux and Windows) |
 | Cmd-S / Cmd-F / Cmd-Z | Save / find / undo, in an editor |
+| Cmd-Shift-V | Markdown or SVG: rendered view / text, as in VS Code and Zed |
 | Cmd-] / Cmd-[ | Indent / outdent, in an editor |
 | Cmd-C / Cmd-V / Cmd-K | Copy / paste / clear, in a terminal. Cmd-K sends `^L` only at a prompt, so a running program never gets it as a key |
 | Shift-PageUp / PageDown | Scroll a terminal's history |
@@ -181,6 +182,7 @@ Project (repo path, linked files, base branch)   saved to config.json
 | `paste.rs` | Pasting files and folders into a folder, picking free names |
 | `copy.rs` | Copying a file or folder to a new name: staged, then renamed in without replacing |
 | `safe_write.rs` | Writing a file whole: temporary file, sync, kept attributes, rename |
+| `preview.rs` | Images for the viewer, and what Markdown and SVG files render as |
 | `text.rs` | What counts as text: the binary sniff, the size limit, line endings, UTF-16 offsets, FNV-1a |
 | `quit.rs` | Asking before every quit on macOS, through the app delegate |
 | `icons.rs` | Lucide icons for the UI, one list of names, and the asset source that serves them to GPUI and the editor. `assets/lucide/embedded.rs` is generated. |

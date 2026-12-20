@@ -10,7 +10,7 @@ Editors like VS Code show one worktree at a time. Heatblast shows all of them, r
 - **Terminals, several per worktree,** mainly for coding agents. A status dot shows which are working and which need a look. Switching worktrees never stops an agent.
 - **Review.** Each worktree's diff against its base branch, with syntax colours and word-level changes, plus its commit history.
 - **A small editor** for a quick `.env` or Python edit. It follows an agent's edits and never drops yours.
-- **Shared files.** Name files such as `.env` once per project, and every new worktree gets them, by link or copy.
+- **`.worktreeinclude`.** New worktrees get a copy of the ignored files it names, such as `.env`, as in Claude Code and other tools. Folders such as a big cache can be symlinked instead.
 
 It stays bare bones on purpose: terminals, a small editor and the diff, each in its own tab.
 

@@ -56,6 +56,7 @@ use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 use crate::truncated;
 use crate::watch::{self, Change, FileWatcher, Places, WatchEvent};
+use crate::worktree_include;
 
 actions!(
     heatblast,
@@ -563,7 +564,9 @@ enum Modal {
         input: Entity<TextInput>,
         base_input: Entity<TextInput>,
         base_request: u64,
-        mode: ShareMode,
+        /// The patterns in the project's `.worktreeinclude`, read when the
+        /// dialog opened: `None` without one.
+        include: Result<Option<Vec<String>>, SharedString>,
         error: Option<SharedString>,
         note: Option<SharedString>,
         /// A file that is no longer shared but still linked in these
@@ -677,7 +680,7 @@ impl Workspace {
         let projects = config
             .projects
             .iter()
-            .map(|p| Project::new(p.path.clone()))
+            .map(|p| Project::new(p.path.clone(), !p.collapsed))
             .collect();
 
         // One timer keeps the status dots current, as terminals go quiet, and
@@ -942,7 +945,8 @@ impl Workspace {
             .map(|p| p.path.clone())
             .collect();
         for root in &added {
-            self.projects.push(Project::new(root.clone()));
+            let expanded = self.config.project(root).is_none_or(|p| !p.collapsed);
+            self.projects.push(Project::new(root.clone(), expanded));
             self.refresh_project(root, cx);
         }
         let removed: Vec<PathBuf> = self
@@ -969,6 +973,21 @@ impl Workspace {
             self.watch_worktrees();
         }
         changed
+    }
+
+    /// Opens or folds a project in the sidebar, and remembers it for next
+    /// time.
+    fn set_expanded(&mut self, root: &Path, expanded: bool, cx: &mut Context<Self>) {
+        if let Some(project) = self.projects.iter_mut().find(|p| p.root == root) {
+            project.expanded = expanded;
+        }
+        if let Some(config) = self.config.project_mut(root)
+            && config.collapsed == expanded
+        {
+            config.collapsed = !expanded;
+            self.save_config(cx);
+        }
+        cx.notify();
     }
 
     /// Forgets a project and everything open in it.
@@ -1024,14 +1043,14 @@ impl Workspace {
     }
 
     fn insert_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        if let Some(project) = self.projects.iter_mut().find(|p| p.root == root) {
-            project.expanded = true;
+        if self.project(&root).is_some() {
+            self.set_expanded(&root, true, cx);
         } else {
             // Another copy of Heatblast may have added it already.
             if self.config.project(&root).is_none() {
                 self.config.projects.push(ProjectConfig::new(root.clone()));
             }
-            self.projects.push(Project::new(root.clone()));
+            self.projects.push(Project::new(root.clone(), true));
             self.save_config(cx);
         }
         self.refresh_project(&root, cx);
@@ -2043,21 +2062,12 @@ impl Workspace {
                         (Some(a), Some(b)) => Some(format!("{a} {b}")),
                         (a, b) => a.or(b),
                     };
-                    if !settings_saved {
-                        return Ok(Some((
-                            path,
-                            fetched,
-                            Some("Couldn't use the shared-file settings.".into()),
-                        )));
-                    }
-                    let note = match shared_files::apply_configured(
+                    let note = populate(
                         &root,
                         std::slice::from_ref(&path),
                         &config_path,
-                    ) {
-                        Ok(notes) => (!notes.is_empty()).then(|| notes.join("\n")),
-                        Err(error) => Some(format!("Couldn't add shared files. {error:#}")),
-                    };
+                        settings_saved,
+                    );
                     anyhow::Ok(Some((path, fetched, note)))
                 })
                 .await;
@@ -3329,12 +3339,13 @@ impl Workspace {
         .detach();
         let focus = input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        let include = worktree_include::patterns(&project).map_err(|e| format!("{e:#}").into());
         self.open_modal(Modal::Settings {
             project,
             input,
             base_input,
             base_request: 0,
-            mode: ShareMode::Link,
+            include,
             error: None,
             note: None,
             unlink: None,
@@ -3346,7 +3357,6 @@ impl Workspace {
         let Some(Modal::Settings {
             project,
             input,
-            mode,
             error,
             note,
             ..
@@ -3363,32 +3373,33 @@ impl Workspace {
             }
         };
         let project = project.clone();
-        let mode = *mode;
         let Some(config) = self.config.project_mut(&project) else {
             return;
         };
         if config.shared_files.iter().any(|f| f.path == path) {
-            *error = Some(format!("{path} is already shared.").into());
+            *error = Some(format!("{path} is already linked.").into());
             cx.notify();
             return;
         }
         if !project.join(&path).exists() {
             *note = Some(
-                format!("{path} isn't in the main worktree yet. It will be shared once it is.")
+                format!("{path} isn't in the main worktree yet. It will be linked once it is.")
                     .into(),
             );
         } else {
             *note = None;
         }
-        config.shared_files.push(SharedFile { path, mode });
+        config.shared_files.push(SharedFile {
+            path,
+            ..SharedFile::default()
+        });
         input.update(cx, |input, cx| input.set_text("", cx));
         self.save_config(cx);
         cx.notify();
     }
 
-    /// Stops sharing a file. Worktrees that already have a link to it keep
-    /// it until the user accepts the offer to remove those links; copies
-    /// are each worktree's own and are never touched.
+    /// Stops linking a file. Worktrees that already have a link to it keep
+    /// it until the user accepts the offer to remove those links.
     fn remove_shared_file(&mut self, project: &Path, path: &str, cx: &mut Context<Self>) {
         let mut was_linked = false;
         if let Some(config) = self.config.project_mut(project) {
@@ -3477,19 +3488,7 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    fn toggle_share_mode(&mut self, project: &Path, path: &str, cx: &mut Context<Self>) {
-        if let Some(file) = self
-            .config
-            .project_mut(project)
-            .and_then(|c| c.shared_files.iter_mut().find(|f| f.path == path))
-        {
-            file.mode = file.mode.toggled();
-        }
-        self.save_config(cx);
-        cx.notify();
-    }
-
-    /// Shares the files with worktrees made before they were configured.
+    /// Gives worktrees made before the settings their links and copies.
     fn apply_shared_files_everywhere(&mut self, project: &Path, cx: &mut Context<Self>) {
         let worktrees = self.linkable_worktrees(project);
         let root = project.to_path_buf();
@@ -3498,28 +3497,46 @@ impl Workspace {
         let id = self.modal_id;
         cx.spawn(async move |this, cx| {
             let count = worktrees.len();
-            let notes = if config_ready.await {
-                cx.background_spawn(async move {
-                    shared_files::apply_configured(&root, &worktrees, &config_path)
-                })
-                .await
-            } else {
-                Err(anyhow::anyhow!("Couldn't use the saved settings."))
-            };
+            let saved = config_ready.await;
+            let problems = cx
+                .background_spawn(async move { populate(&root, &worktrees, &config_path, saved) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(Modal::Settings { note, .. }) = this.modal_for(id) {
-                    *note = Some(match notes {
-                        Ok(notes) if notes.is_empty() => {
-                            format!("Shared with {}.", plural(count, "worktree")).into()
-                        }
-                        Ok(notes) => notes.join("\n").into(),
-                        Err(error) => format!("Couldn't add shared files. {error:#}").into(),
+                    *note = Some(match problems {
+                        None => format!("Updated {}.", plural(count, "worktree")).into(),
+                        Some(problems) => problems.into(),
                     });
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Opens the project's `.worktreeinclude` in its main worktree, making
+    /// it first if there's none.
+    fn edit_worktree_include(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let path = root.join(worktree_include::FILE);
+        let made = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut file| {
+                std::io::Write::write_all(&mut file, worktree_include::STARTER.as_bytes())
+            });
+        if let Err(error) = made
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            if let Some(Modal::Settings { error: shown, .. }) = &mut self.modal {
+                *shown = Some(format!("Couldn't make {}: {error}", worktree_include::FILE).into());
+            }
+            cx.notify();
+            return;
+        }
+        self.close_modal(window, cx);
+        self.select(root.to_path_buf(), window, cx);
+        self.open_file(root, Path::new(worktree_include::FILE), window, cx);
     }
 
     /// Checks the branch typed with Git, in the background, then saves it.
@@ -3714,7 +3731,7 @@ impl Workspace {
 }
 
 impl Project {
-    fn new(root: PathBuf) -> Self {
+    fn new(root: PathBuf, expanded: bool) -> Self {
         let name = root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -3722,7 +3739,7 @@ impl Project {
         Self {
             root,
             name: name.into(),
-            expanded: true,
+            expanded,
             base: None,
             base_commit: None,
             git_dir: None,
@@ -4258,6 +4275,36 @@ pub struct DeleteWorktree {
 #[action(namespace = heatblast, no_json)]
 pub struct CloseGoneWorktree {
     pub path: PathBuf,
+}
+
+/// Gives new `worktrees` of the project at `root` their links and the
+/// copies `.worktreeinclude` names. Returns what went wrong, for the user.
+/// Links wait for the settings to be saved (`settings_saved`); copies don't
+/// need them.
+fn populate(
+    root: &Path,
+    worktrees: &[PathBuf],
+    config_path: &Path,
+    settings_saved: bool,
+) -> Option<String> {
+    let mut notes = Vec::new();
+    if !settings_saved {
+        notes.push("Couldn't use the linked-file settings.".to_string());
+    } else {
+        match shared_files::apply_configured(root, worktrees, config_path) {
+            Ok(found) => notes.extend(found),
+            Err(error) => notes.push(format!("Couldn't add linked files. {error:#}")),
+        }
+    }
+    // After the links, so a file both link and copy is linked.
+    match worktree_include::copy_into(root, worktrees) {
+        Ok(found) => notes.extend(found),
+        Err(error) => notes.push(format!(
+            "Couldn't copy the files {} names. {error:#}",
+            worktree_include::FILE
+        )),
+    }
+    (!notes.is_empty()).then(|| notes.join("\n"))
 }
 
 /// Where "open the folder" opens it, by its name on each platform.
@@ -4874,10 +4921,8 @@ impl Workspace {
                             })),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = this.projects.iter_mut().find(|p| p.root == root) {
-                            p.expanded = !p.expanded;
-                        }
-                        cx.notify();
+                        let expanded = this.project(&root).is_some_and(|p| p.expanded);
+                        this.set_expanded(&root, !expanded, cx);
                     })),
             )
             .when(project.expanded, |el| {
@@ -6259,7 +6304,7 @@ impl Workspace {
                 project,
                 input,
                 base_input,
-                mode,
+                include,
                 error,
                 note,
                 unlink,
@@ -6278,8 +6323,8 @@ impl Workspace {
                     .project(project)
                     .map(|p| p.shared_files.clone())
                     .unwrap_or_default();
-                let mode = *mode;
                 let root = project.clone();
+                let include = include.clone();
                 div()
                     .flex()
                     .flex_col()
@@ -6292,19 +6337,56 @@ impl Workspace {
                             .child(icon_button("close-settings", Icon::X, None).on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx)))),
                     )
                     .child(div().text_xs().text_color(theme::faint()).truncate().child(crate::paths::display(project)))
-                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Shared files"))
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Copied files"))
+                    .child(div().text_color(theme::muted()).child(format!(
+                        "Each new worktree gets its own copy of the files Git ignores that {} names, from the main worktree. Claude Code and other tools read the same file.",
+                        worktree_include::FILE
+                    )))
+                    .child({
+                        let (body, action) = match include {
+                            Ok(Some(patterns)) => (
+                                if patterns.is_empty() {
+                                    div().text_color(theme::faint()).child("It names nothing yet.")
+                                } else {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(theme::terminal_bg())
+                                        .font_family(theme::MONO_FONT)
+                                        .children(patterns.into_iter().map(|p| div().truncate().child(p)))
+                                },
+                                format!("Edit {}", worktree_include::FILE),
+                            ),
+                            Ok(None) => (
+                                div().text_color(theme::faint()).child(format!("This project has no {}.", worktree_include::FILE)),
+                                format!("Create {}", worktree_include::FILE),
+                            ),
+                            Err(e) => (div().text_color(theme::red()).child(e), format!("Edit {}", worktree_include::FILE)),
+                        };
+                        let root = root.clone();
+                        div().flex().flex_col().gap_2().child(body).child(
+                            div().child(
+                                button("edit-include", action)
+                                    .on_click(cx.listener(move |this, _, window, cx| this.edit_worktree_include(&root, window, cx))),
+                            ),
+                        )
+                    })
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Linked files"))
                     .child(div().text_color(theme::muted()).child(
-                        "New worktrees get these from the main worktree. Link shares one file; Copy gives each worktree its own. Both are kept out of Git.",
+                        "New worktrees get a symlink to these in the main worktree, so they all share one, such as a big cache. Kept out of Git.",
                     ))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .when(files.is_empty(), |el| el.child(div().text_color(theme::faint()).child("Nothing shared yet.")))
+                            .when(files.is_empty(), |el| el.child(div().text_color(theme::faint()).child("Nothing linked.")))
                             .children(files.into_iter().enumerate().map(|(ix, file)| {
-                                let (toggle_root, remove_root) = (root.clone(), root.clone());
-                                let (toggle_path, remove_path) = (file.path.clone(), file.path.clone());
+                                let remove_root = root.clone();
+                                let remove_path = file.path.clone();
                                 div()
                                     .id(("shared", ix))
                                     .flex()
@@ -6315,10 +6397,13 @@ impl Workspace {
                                     .rounded_md()
                                     .bg(theme::terminal_bg())
                                     .child(div().flex_1().min_w_0().truncate().font_family(theme::MONO_FONT).child(file.path))
-                                    .child(
-                                        button(("mode", ix), file.mode.label())
-                                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_share_mode(&toggle_root, &toggle_path, cx))),
-                                    )
+                                    // Saved before copies moved to .worktreeinclude: still copied.
+                                    .when(file.mode == ShareMode::Copy, |el| {
+                                        el.child(div().flex_none().text_xs().text_color(theme::yellow()).child(format!(
+                                            "Copied (old setting): move it to {}",
+                                            worktree_include::FILE
+                                        )))
+                                    })
                                     .child(
                                         icon_button(("unshare", ix), Icon::X, None)
                                             .on_click(cx.listener(move |this, _, _, cx| this.remove_shared_file(&remove_root, &remove_path, cx))),
@@ -6331,15 +6416,6 @@ impl Workspace {
                             .items_center()
                             .gap_2()
                             .child(div().flex_1().child(input.clone()))
-                            .child(
-                                button("new-mode", mode.label())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(Modal::Settings { mode, .. }) = &mut this.modal {
-                                        *mode = mode.toggled();
-                                    }
-                                    cx.notify();
-                                })),
-                            )
                             .child(button("add-shared", "Add").on_click(cx.listener(|this, _, _, cx| this.add_shared_file(cx)))),
                     )
                     .when_some(unlink.clone(), |el, (path, links)| {
@@ -6378,7 +6454,7 @@ impl Workspace {
                     .child({
                         let root = root.clone();
                         div().child(
-                            button("apply-shared", "Share with existing worktrees")
+                            button("apply-shared", "Add copies and links to existing worktrees")
                                 .on_click(cx.listener(move |this, _, _, cx| this.apply_shared_files_everywhere(&root, cx))),
                         )
                     })

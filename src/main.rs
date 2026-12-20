@@ -36,6 +36,7 @@ mod theme;
 mod truncated;
 mod watch;
 mod workspace;
+mod worktree_include;
 
 use futures::StreamExt as _;
 use gpui::{
@@ -80,6 +81,9 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new(keys("o"), AddProject, None),
         KeyBinding::new(keys("n"), NewWorktree, None),
+        // Ctrl-Shift-` (Ctrl-~), as in VS Code and Zed. Before Cmd-T, so the
+        // menu shows Cmd-T: the last binding added is the one it names.
+        KeyBinding::new("ctrl-~", NewTerminal, None),
         KeyBinding::new(keys("t"), NewTerminal, None),
         KeyBinding::new(keys("w"), CloseTab, None),
         // Cmd-] and Cmd-[ indent in the editor, so tabs move with Shift, as

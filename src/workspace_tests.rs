@@ -380,8 +380,9 @@ async fn full_worktree_flow(cx: &mut TestAppContext) {
             .any(|line| line.ends_with("worktrees/app/feat-x"))
     });
 
-    // A second terminal, then switching between them.
-    cx.dispatch_action(NewTerminal);
+    // A second terminal, by Ctrl-~ as in VS Code and Zed: from inside a
+    // terminal, which mustn't take it. Then switching between them.
+    cx.simulate_keystrokes("ctrl-~");
     assert_eq!(selected_terminals(&workspace, &mut cx).len(), 2);
     cx.dispatch_action(PreviousTab);
     assert_eq!(
@@ -2450,7 +2451,7 @@ fn screenshots() {
             .shared_files
             .push(SharedFile {
                 path: ".env".into(),
-                mode: ShareMode::Link,
+                ..SharedFile::default()
             });
     });
     wait(&mut cx, 300);

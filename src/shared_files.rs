@@ -1,7 +1,10 @@
-//! Files such as `.env` that every worktree of a project should have.
+//! Files or folders every worktree of a project links to, such as a big
+//! cache: one copy, in the main worktree, that they all share. (Files each
+//! worktree gets its own copy of come from `.worktreeinclude`, in
+//! [`crate::worktree_include`].)
 //!
-//! The originals live in the main worktree. Each new worktree gets a symlink
-//! to them, or a copy. Either way they are added to the repository's
+//! Each new worktree gets a symlink to the original. They are added to the
+//! repository's
 //! `info/exclude`, so an agent's `git add .` can't commit them: a rule like
 //! `node_modules/` in `.gitignore` matches a folder but not a symlink to one.
 //! A file is shared into a worktree only once Git there is seen to ignore
@@ -20,41 +23,30 @@ use crate::config::Config;
 use crate::copy::{self, Failure, TopLink};
 use crate::{git, safe_write};
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedFile {
+    /// Relative to the root of the worktree, with `/` separators.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "ShareMode::is_link")]
+    pub mode: ShareMode,
+}
+
+/// How a file is shared. New ones are only ever linked; `Copy` is a setting
+/// saved before copies moved to `.worktreeinclude`, which keeps copying, so
+/// a worktree's `.env` never turns into a link to the main one's, until the
+/// user removes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ShareMode {
-    /// Every worktree sees the same file. Good for secrets and caches.
     #[default]
     Link,
-    /// Each worktree gets its own copy. Good for a `.env` that needs a
-    /// different port per worktree.
     Copy,
 }
 
 impl ShareMode {
-    /// The other mode: what its button switches to.
-    pub fn toggled(self) -> Self {
-        match self {
-            ShareMode::Link => ShareMode::Copy,
-            ShareMode::Copy => ShareMode::Link,
-        }
+    fn is_link(&self) -> bool {
+        *self == ShareMode::Link
     }
-
-    /// What its button says.
-    pub fn label(self) -> &'static str {
-        match self {
-            ShareMode::Link => "Link",
-            ShareMode::Copy => "Copy",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SharedFile {
-    /// Relative to the root of the worktree, with `/` separators.
-    pub path: String,
-    #[serde(default)]
-    pub mode: ShareMode,
 }
 
 /// Cleans up a path typed by the user, or explains why it can't be shared.
@@ -85,6 +77,7 @@ pub fn normalize(input: &str) -> Result<String> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Linked,
+    /// An old Copy setting.
     Copied,
     /// Symlinks weren't allowed (common on Windows), so it was copied.
     CopiedInstead,
@@ -130,16 +123,16 @@ fn apply(main: &Path, worktree: &Path, files: &[SharedFile]) -> Vec<(String, Res
         .filter_map(|(_, path)| path.as_ref().ok().map(PathBuf::from))
         .collect();
     let ignored = git::ignored(worktree, &wanted);
-    files
-        .iter()
-        .zip(checked)
-        .map(|(file, (shown, path))| {
+    checked
+        .into_iter()
+        .zip(files.iter().map(|file| file.mode))
+        .map(|((shown, path), mode)| {
             let result = path.and_then(|path| {
                 let ignored = match &ignored {
                     Ok(ignored) => ignored.contains(Path::new(&path)),
                     Err(error) => bail!("couldn't ask Git what it ignores: {error:#}"),
                 };
-                apply_one(main, worktree, &path, file.mode, ignored)
+                apply_one(main, worktree, &path, mode, ignored)
             });
             (shown, result)
         })
@@ -179,17 +172,18 @@ fn apply_one(
             Err(error).with_context(|| format!("could not copy {}", crate::paths::display(&source)))
         }
     };
-    match mode {
-        ShareMode::Copy => copied(Outcome::Copied),
-        ShareMode::Link => match symlink(&source, &dest) {
-            Ok(()) => Ok(Outcome::Linked),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                Ok(Outcome::AlreadyThere)
-            }
-            Err(error) if links_unsupported(&error) => copied(Outcome::CopiedInstead),
-            Err(error) => Err(error)
-                .with_context(|| format!("could not link {}", crate::paths::display(&dest))),
-        },
+    if mode == ShareMode::Copy {
+        return copied(Outcome::Copied);
+    }
+    match symlink(&source, &dest) {
+        Ok(()) => Ok(Outcome::Linked),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(Outcome::AlreadyThere)
+        }
+        Err(error) if links_unsupported(&error) => copied(Outcome::CopiedInstead),
+        Err(error) => {
+            Err(error).with_context(|| format!("could not link {}", crate::paths::display(&dest)))
+        }
     }
 }
 
@@ -515,10 +509,10 @@ mod tests {
     use super::*;
     use crate::git::tests::{git, repo};
 
-    fn shared(path: &str, mode: ShareMode) -> SharedFile {
+    fn shared(path: &str) -> SharedFile {
         SharedFile {
             path: path.into(),
-            mode,
+            ..SharedFile::default()
         }
     }
 
@@ -571,7 +565,7 @@ mod tests {
         .unwrap();
         let config_path = dir.path().join("config.json");
         let mut project = crate::config::ProjectConfig::new(repo.clone());
-        project.shared_files = vec![shared(".env", ShareMode::Link)];
+        project.shared_files = vec![shared(".env")];
         let config = Config {
             projects: vec![project],
             ..Config::default()
@@ -604,17 +598,17 @@ mod tests {
     }
 
     #[test]
-    fn an_unshared_copy_stays_out_of_git() {
+    fn an_unshared_link_stays_out_of_git() {
         let (_dir, repo) = repo();
         fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
-        let files = [shared(".env", ShareMode::Copy)];
+        let files = [shared(".env")];
         update_exclude(&repo, &files).unwrap();
         let worktree = git::tests::worktree_path(&repo, "feat");
         git::add_worktree(&repo, &worktree, "feat", Some("main")).unwrap();
         apply(&repo, &worktree, &files);
         assert!(worktree.join(".env").exists());
 
-        // No longer shared, but the copy is still there: still excluded.
+        // No longer shared, but the link is still there: still excluded.
         update_exclude(&repo, &[]).unwrap();
         assert!(git::untracked_files(&worktree).unwrap().is_empty());
         // Once it's gone, so is the rule.
@@ -634,10 +628,10 @@ mod tests {
         fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
         fs::write(repo.join("local.json"), "{}").unwrap();
         let files = [
-            shared(".env", ShareMode::Link),
-            shared("local.json", ShareMode::Copy),
+            shared(".env"),
+            shared("local.json"),
             // Hand-edited into config.json.
-            shared("../outside", ShareMode::Copy),
+            shared("../outside"),
         ];
         update_exclude(&repo, &files).unwrap();
         let worktree = git::tests::worktree_path(&repo, "feat");
@@ -647,21 +641,25 @@ mod tests {
         let results = apply(&repo, &worktree, &files);
         assert!(format!("{:#}", results[0].1.as_ref().unwrap_err()).contains("doesn't ignore"));
         assert!(fs::symlink_metadata(worktree.join(".env")).is_err());
-        assert_eq!(results[1].1.as_ref().unwrap(), &Outcome::Copied);
+        assert!(results[1].1.is_ok());
         assert!(results[2].1.is_err());
     }
 
-    #[cfg(unix)]
+    /// A Copy saved before copies moved to `.worktreeinclude` stays a
+    /// copy: linked, editing it in a worktree would change the main one's.
     #[test]
-    fn a_linked_original_is_copied_as_a_file() {
+    fn an_old_copy_setting_still_copies() {
         let (_dir, repo) = repo();
-        fs::write(repo.join(".env.development"), "PORT=1\n").unwrap();
-        std::os::unix::fs::symlink(".env.development", repo.join(".env")).unwrap();
-        let files = [shared(".env", ShareMode::Copy)];
+        fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
+        let files = [SharedFile {
+            path: ".env".into(),
+            mode: ShareMode::Copy,
+        }];
         update_exclude(&repo, &files).unwrap();
         let worktree = git::tests::worktree_path(&repo, "feat");
         git::add_worktree(&repo, &worktree, "feat", Some("main")).unwrap();
-        apply(&repo, &worktree, &files);
+        let results = apply(&repo, &worktree, &files);
+        assert_eq!(results[0].1.as_ref().unwrap(), &Outcome::Copied);
         let copy = worktree.join(".env");
         assert!(
             !fs::symlink_metadata(&copy)
@@ -669,11 +667,10 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        assert_eq!(fs::read_to_string(&copy).unwrap(), "PORT=1\n");
     }
 
     #[test]
-    fn links_and_copies_into_a_worktree_and_keeps_them_out_of_git() {
+    fn links_into_a_worktree_and_keeps_them_out_of_git() {
         let (_dir, repo) = repo();
         fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
         fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
@@ -681,10 +678,10 @@ mod tests {
         fs::write(repo.join("local.json"), "{}").unwrap();
 
         let files = vec![
-            shared(".env", ShareMode::Link),
-            shared("node_modules", ShareMode::Link),
-            shared("local.json", ShareMode::Copy),
-            shared("missing.txt", ShareMode::Link),
+            shared(".env"),
+            shared("node_modules"),
+            shared("local.json"),
+            shared("missing.txt"),
         ];
         update_exclude(&repo, &files).unwrap();
 
@@ -695,8 +692,8 @@ mod tests {
         if cfg!(unix) {
             assert_eq!(outcomes[0], &Outcome::Linked);
             assert_eq!(outcomes[1], &Outcome::Linked);
+            assert_eq!(outcomes[2], &Outcome::Linked);
         }
-        assert_eq!(outcomes[2], &Outcome::Copied);
         assert_eq!(outcomes[3], &Outcome::MissingInMain);
         assert!(summarize(&results).unwrap().contains("missing.txt"));
 
@@ -733,10 +730,7 @@ mod tests {
         fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
         fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
         fs::write(repo.join("elsewhere"), "x").unwrap();
-        let everything = [
-            shared(".env", ShareMode::Link),
-            shared("node_modules", ShareMode::Link),
-        ];
+        let everything = [shared(".env"), shared("node_modules")];
         update_exclude(&repo, &everything).unwrap();
 
         let make = |name: &str| {
@@ -746,11 +740,11 @@ mod tests {
         };
         let (linked, copied, own, other) = (make("a"), make("b"), make("c"), make("d"));
         let link = |worktree: &Path, path: &str| {
-            apply(&repo, worktree, &[shared(path, ShareMode::Link)]);
+            apply(&repo, worktree, &[shared(path)]);
         };
         link(&linked, ".env");
         link(&linked, "node_modules");
-        apply(&repo, &copied, &[shared(".env", ShareMode::Copy)]);
+        fs::copy(repo.join(".env"), copied.join(".env")).unwrap();
         fs::write(own.join(".env"), "MINE=1\n").unwrap();
         std::os::unix::fs::symlink(repo.join("elsewhere"), other.join(".env")).unwrap();
 

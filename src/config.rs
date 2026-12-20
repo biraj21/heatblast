@@ -94,6 +94,9 @@ pub struct ProjectConfig {
     /// Overrides the detected base branch, such as `origin/develop`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch: Option<String>,
+    /// Folded in the sidebar, so it opens the way it was left.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
 }
 
 impl ProjectConfig {
@@ -102,6 +105,7 @@ impl ProjectConfig {
             path,
             shared_files: Vec::new(),
             base_branch: None,
+            collapsed: false,
         }
     }
 }
@@ -225,6 +229,9 @@ fn merge_project(base: &ProjectConfig, ours: &ProjectConfig, theirs: &mut Projec
     if ours.base_branch != base.base_branch {
         theirs.base_branch.clone_from(&ours.base_branch);
     }
+    if ours.collapsed != base.collapsed {
+        theirs.collapsed = ours.collapsed;
+    }
     theirs.shared_files.retain(|entry| {
         !base.shared_files.iter().any(|file| file.path == entry.path)
             || ours.shared_files.iter().any(|file| file.path == entry.path)
@@ -248,7 +255,6 @@ fn merge_project(base: &ProjectConfig, ours: &ProjectConfig, theirs: &mut Projec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared_files::ShareMode;
 
     #[test]
     fn round_trips_and_tolerates_missing_fields() {
@@ -260,7 +266,7 @@ mod tests {
         let mut project = ProjectConfig::new("/src/app".into());
         project.shared_files.push(SharedFile {
             path: ".env".into(),
-            mode: ShareMode::Copy,
+            ..SharedFile::default()
         });
         config.projects.push(project);
         let saved = config.save_merged(&Config::default(), &path).unwrap();
@@ -270,11 +276,15 @@ mod tests {
 
         fs::write(
             &path,
-            r#"{"projects":[{"path":"/x","shared_files":[{"path":".env"}]}]}"#,
+            r#"{"projects":[{"path":"/x","shared_files":[{"path":".env","mode":"copy"}]}]}"#,
         )
         .unwrap();
         let loaded = Config::load(&path).unwrap();
-        assert_eq!(loaded.projects[0].shared_files[0].mode, ShareMode::Link);
+        // Copy, from before copies moved to .worktreeinclude, still copies.
+        assert_eq!(
+            loaded.projects[0].shared_files[0].mode,
+            crate::shared_files::ShareMode::Copy
+        );
 
         // Older files have no version, and read as version 0.
         assert_eq!(loaded.version, 0);
@@ -328,6 +338,53 @@ mod tests {
     }
 
     #[test]
+    fn keeps_a_folded_project_folded() {
+        let base = Config {
+            projects: vec![
+                ProjectConfig::new("/a".into()),
+                ProjectConfig::new("/b".into()),
+            ],
+            ..Config::default()
+        };
+        // Folded here, while another copy changed the other project.
+        let mut ours = base.clone();
+        ours.project_mut(Path::new("/a")).unwrap().collapsed = true;
+        let mut theirs = base.clone();
+        theirs.project_mut(Path::new("/b")).unwrap().base_branch = Some("dev".into());
+        let merged = merge(&base, &ours, &theirs);
+        assert!(merged.project(Path::new("/a")).unwrap().collapsed);
+        assert!(!merged.project(Path::new("/b")).unwrap().collapsed);
+
+        // Written only when folded, so older files read the same.
+        let json = serde_json::to_string(&merged).unwrap();
+        assert_eq!(json.matches("collapsed").count(), 1);
+        let read: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(read, merged);
+    }
+
+    #[test]
+    fn keeps_a_folded_project_folded_and_merges_the_fold() {
+        let mut ours = Config::default();
+        ours.projects.push(ProjectConfig::new("/app".into()));
+        let base = ours.clone();
+        ours.project_mut(Path::new("/app")).unwrap().collapsed = true;
+
+        // Another copy changed something else about the same project.
+        let mut theirs = base.clone();
+        theirs.project_mut(Path::new("/app")).unwrap().base_branch = Some("dev".into());
+        let merged = merge(&base, &ours, &theirs);
+        assert!(merged.projects[0].collapsed);
+        assert_eq!(merged.projects[0].base_branch.as_deref(), Some("dev"));
+
+        // Written only when folded, and read back the same.
+        let json = serde_json::to_string(&merged).unwrap();
+        assert!(json.contains("\"collapsed\":true"));
+        assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), merged);
+        let open = serde_json::to_string(&base).unwrap();
+        assert!(!open.contains("collapsed"));
+    }
+
+    #[test]
     fn two_copies_can_change_different_shared_paths_in_one_project() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
@@ -335,7 +392,7 @@ mod tests {
         let mut project = ProjectConfig::new("/shared".into());
         project.shared_files.push(SharedFile {
             path: ".env.old".into(),
-            mode: ShareMode::Copy,
+            ..SharedFile::default()
         });
         base.projects.push(project);
         let base = base.save_merged(&Config::default(), &path).unwrap();
@@ -347,7 +404,7 @@ mod tests {
         let mut second = base.clone();
         let added = SharedFile {
             path: ".env.new".into(),
-            mode: ShareMode::Link,
+            ..SharedFile::default()
         };
         second.projects[0].shared_files.push(added.clone());
         let merged = second.save_merged(&base, &path).unwrap();

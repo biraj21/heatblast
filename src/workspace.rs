@@ -2225,9 +2225,11 @@ impl Workspace {
         if !self.pushing.insert(path.clone()) {
             return;
         }
-        let label = self.worktree_label(&path);
+        // Named in full: it stays up wherever you go meanwhile, and worktrees
+        // of different projects often share a branch name.
+        let name = self.worktree_title(&path);
         self.notice = Some(Notice {
-            text: format!("Pushing {label}…").into(),
+            text: format!("{name}: pushing…").into(),
             is_error: false,
         });
         cx.notify();
@@ -2240,11 +2242,11 @@ impl Workspace {
                 this.pushing.remove(&path);
                 this.notice = Some(match result {
                     Ok(_) => Notice {
-                        text: format!("Pushed {label} to origin.").into(),
+                        text: format!("{name}: pushed to origin.").into(),
                         is_error: false,
                     },
                     Err(error) => Notice {
-                        text: format!("Couldn't push {label}: {error:#}").into(),
+                        text: format!("{name}: couldn't push: {error:#}").into(),
                         is_error: true,
                     },
                 });
@@ -3649,6 +3651,15 @@ impl Workspace {
         }
     }
 
+    /// "project / worktree", to say which one a message is about.
+    fn worktree_title(&self, path: &Path) -> String {
+        let label = self.worktree_label(path);
+        match self.project_of(path).and_then(|root| self.project(root)) {
+            Some(project) => format!("{} / {label}", project.name),
+            None => label,
+        }
+    }
+
     fn show_error(&mut self, text: impl Into<SharedString>) {
         let text = text.into();
         log::warn!("{text}");
@@ -4925,9 +4936,34 @@ impl Workspace {
         let gone = worktree.gone;
         let is_main = worktree.entry.is_main;
         let menu_path = path.clone();
+        let menu_label = label.clone();
         let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             let path = menu_path.clone();
-            menu.item(if gone {
+            // The name as the list shows it, and the real path (no `~`), so
+            // it works wherever it's pasted.
+            let name = menu_label.clone();
+            let full = path.to_string_lossy().into_owned();
+            let copy_icon = || gpui_component::Icon::new(gpui_component::IconName::Copy);
+            let menu = menu
+                .item(
+                    PopupMenuItem::new("Copy Worktree Name")
+                        .icon(copy_icon())
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(name.clone()))
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Copy Worktree Path")
+                        .icon(copy_icon())
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(full.clone()))
+                        }),
+                );
+            // The main worktree is the repository itself: Git won't delete it.
+            if is_main {
+                return menu;
+            }
+            menu.separator().item(if gone {
                 PopupMenuItem::new("Close Its Tabs…")
                     .icon(gpui_component::Icon::empty().path(Icon::X.path()))
                     .action(Box::new(CloseGoneWorktree { path }))
@@ -4939,7 +4975,7 @@ impl Workspace {
             })
         };
         let menu_open = self.worktree_menu.as_ref() == Some(&path);
-        let options = (!is_main).then(|| {
+        let options = {
             let workspace = cx.entity().downgrade();
             let open_path = path.clone();
             // Over the row's right end, where the count is, so showing it
@@ -4977,7 +5013,7 @@ impl Workspace {
                             });
                         }),
                 )
-        });
+        };
 
         let terminals = self
             .sessions
@@ -5050,15 +5086,11 @@ impl Workspace {
                         .child(div().min_w_0().truncate().child(details)),
                 )
             })
-            .children(options)
+            .child(options)
             .on_click(
                 cx.listener(move |this, _, window, cx| this.select(path.clone(), window, cx)),
             );
-        if is_main {
-            row.into_any_element()
-        } else {
-            row.context_menu(menu).into_any_element()
-        }
+        row.context_menu(menu).into_any_element()
     }
 
     fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -5072,10 +5104,15 @@ impl Workspace {
                 .border_b_1()
                 .border_color(theme::border())
                 .bg(theme::panel_bg())
+                // Git's output can run to many lines: past a few, it
+                // scrolls, so the view below keeps its room.
                 .child(
                     div()
+                        .id("notice-text")
                         .flex_1()
                         .min_w_0()
+                        .max_h(px(96.))
+                        .overflow_y_scroll()
                         .text_color(if notice.is_error {
                             theme::red()
                         } else {

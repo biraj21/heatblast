@@ -486,6 +486,51 @@ impl Workspace {
         Some(row.into_any_element())
     }
 
+    /// At a file or folder row's right end, always shown: ticked when
+    /// staged. Ticking stages it, unticking unstages it; Open and Discard
+    /// stay in the row's menu.
+    fn stage_checkbox(
+        &self,
+        worktree: &Path,
+        ix: usize,
+        section: Section,
+        target: Target,
+        pending: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let staged = section == Section::Staged;
+        let (verb, tip) = if staged {
+            (Verb::Unstage, "Unstage")
+        } else {
+            (Verb::Stage, "Stage")
+        };
+        let part = Part::of(section);
+        let (workspace, worktree) = (cx.entity().downgrade(), worktree.to_path_buf());
+        // Its own click never reaches the row, which would open the diff.
+        div()
+            .id(("scm-stage", ix))
+            .flex_none()
+            .flex()
+            .items_center()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                Checkbox::new(("scm-stage-box", ix))
+                    .checked(staged)
+                    .disabled(pending)
+                    .small()
+                    .tab_stop(false)
+                    .tooltip(tip)
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let (worktree, target) = (worktree.clone(), target.clone());
+                        let _ = workspace.update(cx, |this, cx| {
+                            this.act(&worktree, part, target, verb, window, cx)
+                        });
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_conflict_row(
         &self,
         path: &Path,
@@ -576,13 +621,6 @@ impl Workspace {
         let group: SharedString = format!("scm-row-{ix}").into();
         let (worktree, toggled) = (path.to_path_buf(), folder.to_path_buf());
         let part = Part::of(section);
-        let buttons: &[(Icon, &'static str, Verb)] = match section {
-            Section::Staged => &[(Icon::Minus, "Unstage Folder", Verb::Unstage)],
-            Section::Unstaged => &[
-                (Icon::Undo2, "Discard Folder's Changes", Verb::Discard),
-                (Icon::Plus, "Stage Folder", Verb::Stage),
-            ],
-        };
         let pending = session
             .scm
             .pending
@@ -596,17 +634,14 @@ impl Workspace {
             .child(tree_chevron(Some(expanded)))
             .child(file_icons::folder_icon(folder, expanded))
             .child(div().flex_1().min_w_0().truncate().child(label.to_string()))
-            .when(!pending, |el| {
-                el.children(self.row_buttons(
-                    path,
-                    ("scm-folder-button", ix),
-                    &group,
-                    part,
-                    Target::Folder(folder.to_path_buf()),
-                    buttons,
-                    cx,
-                ))
-            })
+            .child(self.stage_checkbox(
+                path,
+                ix,
+                section,
+                Target::Folder(folder.to_path_buf()),
+                pending,
+                cx,
+            ))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_scm_folder(&worktree, section, toggled.clone(), cx)
             }))
@@ -641,18 +676,6 @@ impl Workspace {
         let pending = session.scm.is_pending(part, &file.path);
         let submodule = session.scm.status.submodules.contains(&file.path);
         let group: SharedString = format!("scm-row-{ix}").into();
-        let buttons: &[(Icon, &'static str, Verb)] = match (section, submodule) {
-            (Section::Staged, _) => &[
-                (Icon::FileText, "Open File", Verb::Open),
-                (Icon::Minus, "Unstage Changes", Verb::Unstage),
-            ],
-            (Section::Unstaged, false) => &[
-                (Icon::FileText, "Open File", Verb::Open),
-                (Icon::Undo2, "Discard Changes", Verb::Discard),
-                (Icon::Plus, "Stage Changes", Verb::Stage),
-            ],
-            (Section::Unstaged, true) => &[(Icon::Plus, "Stage Changes", Verb::Stage)],
-        };
         let full_path: SharedString = match &file.old_path {
             Some(old) => format!("{} → {}", old.to_string_lossy(), file.label()).into(),
             None => file.label().into(),
@@ -679,21 +702,18 @@ impl Workspace {
                     .when(file.status == FileStatus::Deleted, |el| el.line_through())
                     .child(file.name()),
             )
-            .when(!pending, |el| {
-                el.children(self.row_buttons(
-                    path,
-                    ("scm-file-button", ix),
-                    &group,
-                    part,
-                    Target::File(file.path.clone()),
-                    buttons,
-                    cx,
-                ))
-            })
             .child(change_counts(file).flex_none().text_xs())
             .child(status_letter(
                 if pending { "…" } else { file.status.letter() },
                 status_color(file.status),
+            ))
+            .child(self.stage_checkbox(
+                path,
+                ix,
+                section,
+                Target::File(file.path.clone()),
+                pending,
+                cx,
             ))
             .tooltip(move |window, cx| {
                 gpui_component::tooltip::Tooltip::new(full_path.clone()).build(window, cx)

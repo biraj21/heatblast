@@ -6,6 +6,20 @@
 /// test, so Heatblast and Git agree on which files have a text diff.
 pub const SNIFF_BYTES: usize = 8000;
 
+/// Where [`fnv1a`] starts.
+pub const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// 64-bit FNV-1a of `bytes`, carried on from `hash`: small, fast, and
+/// stable across versions and platforms. For telling things apart, not for
+/// secrets.
+pub fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Whether `bytes`, the start of a file or all of it, look binary.
 pub fn looks_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(SNIFF_BYTES)].contains(&0)
@@ -15,13 +29,6 @@ pub fn looks_binary(bytes: &[u8]) -> bool {
 /// whole file to colour. Bigger ones are generated or data, and reading
 /// them on every refresh would cost more than they're worth.
 pub const MAX_READ_BYTES: u64 = 1024 * 1024;
-
-/// The lines of `text` as Git counts them: split at `\n`, with a final
-/// newline ending the last line rather than starting another. A `\r` before
-/// the `\n` stays on its line, as it does in Git's diff of the file.
-pub fn lines(text: &str) -> impl Iterator<Item = &str> {
-    text.split_terminator('\n')
-}
 
 /// A line without the `\r` of a Windows line ending: what's the same between
 /// a line read from disk and that line from Git with `core.autocrlf`, which
@@ -89,15 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn lines_are_what_git_counts() {
-        fn split(text: &str) -> Vec<&str> {
-            lines(text).collect()
-        }
-        assert_eq!(split("a\nb\n"), ["a", "b"]);
-        assert_eq!(split("a\nb"), ["a", "b"]);
-        assert_eq!(split("a\r\nb\r\n"), ["a\r", "b\r"]);
-        assert_eq!(split("\n"), [""]);
-        assert!(split("").is_empty());
+    fn a_windows_line_ending_comes_off() {
         assert_eq!(without_cr("a\r"), "a");
         assert_eq!(without_cr("a\r\r"), "a\r");
         assert!(looks_binary(b"\x89PNG\0"));

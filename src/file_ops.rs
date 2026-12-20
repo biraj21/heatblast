@@ -107,10 +107,72 @@ pub fn trash(root: &Path, path: &Path) -> Result<()> {
         .with_context(|| format!("couldn't move {} to the {TRASH}", show(path)))
 }
 
+/// Only a genuinely missing file needs no backup. A directory could
+/// contain untracked or ignored files that Git would recursively remove.
+pub fn discard_entry(root: &Path, path: &Path) -> Result<Option<fs::Metadata>> {
+    let full = crate::paths::worktree_entry(root, path)?;
+    match fs::symlink_metadata(full) {
+        Ok(info) if info.is_file() || info.is_symlink() => Ok(Some(info)),
+        Ok(_) => bail!(
+            "{} is not a regular file or link. Move it aside before discarding.",
+            show(path)
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("couldn't inspect {}", show(path))),
+    }
+}
+
+/// Puts a copy of the file `path` in `root` in the Trash, leaving it where
+/// it is: what a discard is about to overwrite, so it can be got back.
+pub fn trash_copy(root: &Path, path: &Path) -> Result<()> {
+    let Some(info) = discard_entry(root, path)? else {
+        return Ok(());
+    };
+    let full = crate::paths::worktree_entry(root, path)?;
+    let name = full.file_name().context("a file has a name")?;
+    // Beside the worktree's Git folder, on the same disk, so the Trash
+    // takes it without copying it again, and where Git never sees it.
+    let staging = crate::git::private_staging(root, crate::git::Staging::Copy)
+        .with_context(|| format!("couldn't copy {} for the {TRASH}", show(path)))?;
+    let copy = staging.path().join(name);
+    if info.is_symlink() {
+        copy_link(&full, &copy)?;
+    } else {
+        // A clone on APFS and Btrfs: instant, and no extra space.
+        fs::copy(&full, &copy)
+            .with_context(|| format!("couldn't copy {} for the {TRASH}", show(path)))?;
+    }
+    to_trash(&copy).with_context(|| format!("couldn't put a copy of {} in the {TRASH}", show(path)))
+}
+
+#[cfg(unix)]
+fn copy_link(from: &Path, to: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(fs::read_link(from)?, to)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn copy_link(from: &Path, to: &Path) -> Result<()> {
+    fs::copy(from, to)?;
+    Ok(())
+}
+
+/// What tests put in the Trash, by name, with what the file held, so a
+/// test can check a discard kept a copy.
+#[cfg(test)]
+pub static TRASHED: std::sync::Mutex<Vec<(std::ffi::OsString, Vec<u8>)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Tests don't fill the Trash of whoever runs them: what they delete is
 /// gone for good. `moves_to_the_real_trash` tries the real thing.
 #[cfg(test)]
 fn to_trash(full: &Path) -> Result<()> {
+    if let (Some(name), Ok(bytes)) = (full.file_name(), fs::read(full)) {
+        TRASHED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((name.to_os_string(), bytes));
+    }
     if fs::symlink_metadata(full)?.is_dir() {
         fs::remove_dir_all(full)?;
     } else {

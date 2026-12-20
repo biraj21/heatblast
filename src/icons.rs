@@ -38,6 +38,7 @@ icons! {
     ChevronRight => "chevron-right",
     EllipsisVertical => "ellipsis-vertical",
     FilePlus => "file-plus",
+    FileText => "file-text",
     Files => "files",
     FolderOpen => "folder-open",
     FolderPlus => "folder-plus",
@@ -46,6 +47,7 @@ icons! {
     History => "rotate-ccw-clock",
     House => "house",
     Link => "link",
+    Minus => "minus",
     PanelLeft => "panel-left",
     PanelRight => "panel-right",
     Plus => "plus",
@@ -53,6 +55,7 @@ icons! {
     Search => "search",
     Settings => "settings",
     Trash => "trash",
+    Undo2 => "undo-2",
     X => "x",
 }
 

@@ -81,6 +81,15 @@ pub struct DiffLine {
 pub struct Hunk {
     pub header: String,
     pub lines: Vec<DiffLine>,
+    /// [`text::fnv1a`] of every line as Git wrote it, header first, cut
+    /// lines whole, read only where hunks can be staged (0 elsewhere): a
+    /// hunk read again matches the one shown only when every byte does.
+    pub digest: u64,
+}
+
+/// Adds the hash of one more line to a hunk's [`Hunk::digest`].
+pub(crate) fn digest_line(digest: u64, line_hash: u64) -> u64 {
+    text::fnv1a(digest, &line_hash.to_le_bytes())
 }
 
 /// A new file that wasn't read, and so has only its size to show.
@@ -120,6 +129,12 @@ pub struct FileDiff {
     pub hunks: Vec<Hunk>,
     pub additions: usize,
     pub deletions: usize,
+    /// The new side is the staged version, not the file on disk: in the
+    /// staged diff, whose colours then come from the index.
+    pub new_from_index: bool,
+    /// A symlink or submodule on either side, or a type change: a hunk of it
+    /// means nothing on its own.
+    pub special: bool,
     /// Lines in `hunks`, counted as they're added rather than summed for
     /// each new one.
     kept: usize,
@@ -133,7 +148,7 @@ impl FileDiff {
         Self::new(path.into(), FileStatus::Modified)
     }
 
-    fn new(path: PathBuf, status: FileStatus) -> Self {
+    pub(crate) fn new(path: PathBuf, status: FileStatus) -> Self {
         Self {
             path,
             old_path: None,
@@ -147,6 +162,8 @@ impl FileDiff {
             hunks: Vec::new(),
             additions: 0,
             deletions: 0,
+            new_from_index: false,
+            special: false,
             kept: 0,
             kept_bytes: 0,
         }
@@ -155,6 +172,24 @@ impl FileDiff {
     #[cfg(test)]
     pub fn kept_lines(&self) -> usize {
         self.kept
+    }
+
+    /// Whether every changed line is kept as Git gave it, so a hunk can be
+    /// staged on its own: not binary, not cut short, nothing left out.
+    pub fn whole(&self) -> bool {
+        !self.binary
+            && !self.collapsed
+            && self.unread.is_none()
+            && self.hidden_lines == 0
+            && !self.hunks.is_empty()
+    }
+
+    /// The folder it's in, as shown beside its name: empty at the top.
+    pub fn folder(&self) -> String {
+        self.path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
     }
 
     /// The path as shown to people. Bytes that aren't UTF-8 show as `�`; the
@@ -242,8 +277,48 @@ impl Changes {
     }
 }
 
+/// How every diff Heatblast reads is asked for, so a hunk read again to be
+/// staged is cut exactly as the one shown was. Each caller adds what to
+/// compare.
+pub const DIFF_ARGS: &[&str] = &[
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    "--no-color",
+    "--unified=3",
+    "--no-ext-diff",
+    "--no-textconv",
+    // One line per submodule, whatever `diff.submodule` the user set:
+    // its log or its own diff would read as lines of the file before.
+    "--submodule=short",
+    "--find-renames",
+    "--full-index",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+/// Streams `git diff` with [`DIFF_ARGS`] and `extra`, on the private index,
+/// into `parser`.
+pub(crate) fn stream_diff(
+    worktree: &Path,
+    index: &git::PrivateIndex,
+    extra: &[&str],
+    parser: &mut Parser,
+) -> Result<()> {
+    let args: Vec<&str> = DIFF_ARGS.iter().chain(extra).copied().collect();
+    let line_bytes = parser.limits.line_bytes;
+    git::stream_command(
+        index.command(worktree).args(&args),
+        &args,
+        line_bytes,
+        parser.wants_hashes(),
+        &mut |line, cut, hash| parser.line_hashed(line, cut, hash),
+    )
+}
+
 /// Everything since `base`, committed or not, plus new files. Files in
 /// `expanded` are kept even when big.
+#[cfg(test)]
 pub fn collect(
     worktree: &Path,
     base: Option<&str>,
@@ -251,49 +326,113 @@ pub fn collect(
     limits: Limits,
 ) -> Result<Changes> {
     let compared = git::comparison(worktree, base)?;
-    let args = [
-        "-c",
-        "core.quotePath=false",
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        // One line per submodule, whatever `diff.submodule` the user set:
-        // its log or its own diff would read as lines of the file before.
-        "--submodule=short",
-        "--find-renames",
-        "--full-index",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--end-of-options",
-        &compared.point,
-        "--",
-    ];
     let index = git::PrivateIndex::of(worktree)?;
+    let untracked = git::untracked_with(&mut index.command(worktree))?;
+    collect_with(
+        worktree,
+        &index,
+        compared,
+        expanded,
+        limits,
+        &untracked,
+        &[],
+    )
+}
+
+/// The review's tracked files, read; its new files are added after.
+pub(crate) struct Tracked<'a> {
+    parser: Parser<'a>,
+    compared: git::Comparison,
+}
+
+/// The first half of the review: everything Git tracks that changed since
+/// `compared`, on an index copy already made. The diff and the staged
+/// names are read at once.
+pub(crate) fn collect_tracked<'a>(
+    worktree: &Path,
+    index: &git::PrivateIndex,
+    compared: git::Comparison,
+    expanded: &'a HashSet<PathBuf>,
+    limits: Limits,
+) -> Result<Tracked<'a>> {
     let mut parser = Parser::new(expanded, limits);
-    git::stream_command(
-        index.command(worktree).args(args),
-        &args,
-        limits.line_bytes,
-        &mut |line, cut| parser.line(line, cut),
-    )?;
-    let changed = parser
-        .files
-        .iter()
-        .map(|f| (f.path.clone(), f.status))
+    let (streamed, staged) = std::thread::scope(|scope| {
+        let staged = scope.spawn(|| git::staged_names(index, worktree, &compared));
+        let streamed = stream_diff(
+            worktree,
+            index,
+            &["--end-of-options", &compared.point, "--"],
+            &mut parser,
+        );
+        (
+            streamed,
+            staged.join().expect("reading staged names panicked"),
+        )
+    });
+    streamed?;
+    let changed: HashSet<&Path> = parser.files.iter().map(|f| f.path.as_path()).collect();
+    let staged_only: Vec<PathBuf> = staged?
+        .into_iter()
+        .filter(|path| !changed.contains(path.as_path()))
         .collect();
-    for path in git::staged_only(&index, worktree, &compared, &changed)? {
+    for path in staged_only {
         parser.files.push(FileDiff::new(path, FileStatus::Staged));
     }
+    Ok(Tracked { parser, compared })
+}
+
+/// [`collect`], on an index copy already made, with the new files already
+/// listed. `read` holds new files already read for another view: one read
+/// whole is reused rather than read again.
+#[cfg(test)]
+pub(crate) fn collect_with(
+    worktree: &Path,
+    index: &git::PrivateIndex,
+    compared: git::Comparison,
+    expanded: &HashSet<PathBuf>,
+    limits: Limits,
+    untracked: &[PathBuf],
+    read: &[FileDiff],
+) -> Result<Changes> {
+    let tracked = collect_tracked(worktree, index, compared, expanded, limits)?;
+    Ok(collect_untracked(worktree, tracked, untracked, read))
+}
+
+/// The second half of the review: the new files, each a row of its own or
+/// joined to a staged deletion of the same path.
+pub(crate) fn collect_untracked(
+    worktree: &Path,
+    tracked: Tracked<'_>,
+    untracked: &[PathBuf],
+    read: &[FileDiff],
+) -> Changes {
+    let Tracked {
+        mut parser,
+        compared,
+    } = tracked;
+    let expanded = parser.expanded;
     let tracked_rows: HashMap<_, _> = parser
         .files
         .iter()
         .enumerate()
         .map(|(ix, file)| (file.path.clone(), ix))
         .collect();
-    for path in git::untracked_with(&mut index.command(worktree))? {
-        let existing = tracked_rows.get(&path).copied();
-        parser.untracked(worktree, path);
+    let read: HashMap<&Path, &FileDiff> = read
+        .iter()
+        .filter(|f| f.status == FileStatus::Untracked)
+        .map(|f| (f.path.as_path(), f))
+        .collect();
+    for path in untracked {
+        let existing = tracked_rows.get(path).copied();
+        match read.get(path.as_path()) {
+            // Read whole already, or not asked for here either.
+            Some(file)
+                if (file.unread.is_none() && !file.collapsed) || !expanded.contains(path) =>
+            {
+                parser.files.push((*file).clone());
+            }
+            _ => parser.untracked(worktree, path.clone()),
+        }
         if let Some(ix) = existing {
             let untracked = parser.files.pop().expect("untracked file was added");
             let file = &mut parser.files[ix];
@@ -313,7 +452,7 @@ pub fn collect(
     for hunk in files.iter_mut().flat_map(|f| &mut f.hunks) {
         emphasize(&mut hunk.lines, &mut words);
     }
-    Ok(Changes { files, compared })
+    Changes { files, compared }
 }
 
 /// How long shading changed words may take in one diff. Comparing two long
@@ -322,12 +461,12 @@ pub fn collect(
 /// shown whole.
 const WORD_TIME: Duration = Duration::from_millis(200);
 
-struct WordBudget {
+pub(crate) struct WordBudget {
     until: Instant,
 }
 
 impl WordBudget {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             until: Instant::now() + WORD_TIME,
         }
@@ -374,7 +513,7 @@ fn changed_words_cached(old: &str, new: &str, budget: &mut WordBudget) -> Shadin
 /// each other stay whole-line changes. Git's "\ No newline" note between
 /// the two sides doesn't part them: it's how an edit to a last line without
 /// a newline reads.
-fn emphasize(lines: &mut [DiffLine], budget: &mut WordBudget) {
+pub(crate) fn emphasize(lines: &mut [DiffLine], budget: &mut WordBudget) {
     // The lines that aren't notes, by index.
     let order: Vec<usize> = (0..lines.len())
         .filter(|&ix| lines[ix].kind != LineKind::Note)
@@ -516,13 +655,18 @@ pub fn syntax_colors(worktree: &Path, files: &[FileDiff], cache: &Mutex<ColorCac
         Some(colors)
     };
 
-    // The old versions come from Git, all in one go.
+    // The old versions come from Git, all in one go, and so do staged new
+    // ones, which may differ from the file on disk.
     let missing: Vec<String> = wanted
         .iter()
-        .filter_map(|&(ix, language)| {
-            let id = files[ix].old_id.as_ref()?;
-            let cached = lock().entries.contains_key(&key(language, id));
-            (!cached).then(|| id.clone())
+        .flat_map(|&(ix, language)| {
+            let file = &files[ix];
+            let new = file.new_id.as_ref().filter(|_| file.new_from_index);
+            [file.old_id.as_ref(), new]
+                .into_iter()
+                .flatten()
+                .filter(move |id| !lock().entries.contains_key(&key(language, id)))
+                .cloned()
         })
         .collect();
     let blobs = git::read_blobs(worktree, &missing, text::MAX_READ_BYTES, MAX_BLOB_BYTES)
@@ -538,12 +682,20 @@ pub fn syntax_colors(worktree: &Path, files: &[FileDiff], cache: &Mutex<ColorCac
                     .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
             })
         });
-        // The new version is what's on disk. A file Git hasn't hashed is
-        // known by its contents.
+        // The new version is what's on disk, or what's staged. A file Git
+        // hasn't hashed is known by its contents.
         let full = worktree.join(&file.path);
         let read_new = || read_text(&full);
         let new = if file.status == FileStatus::Deleted {
             None
+        } else if file.new_from_index {
+            file.new_id.as_ref().and_then(|id| {
+                highlight(key(language, id), language, &|| {
+                    blobs
+                        .get(id)
+                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                })
+            })
         } else if let Some(id) = &file.new_id {
             highlight(key(language, id), language, &read_new)
         } else {
@@ -617,8 +769,8 @@ fn parse_with(output: &str, expanded: &HashSet<PathBuf>, limits: Limits) -> Vec<
 }
 
 /// Reads `git diff` output a line at a time, keeping what [`Limits`] allow.
-struct Parser<'a> {
-    files: Vec<FileDiff>,
+pub(crate) struct Parser<'a> {
+    pub(crate) files: Vec<FileDiff>,
     old_line: u32,
     new_line: u32,
     /// Header lines like `+++` only count as headers before the first hunk.
@@ -628,6 +780,9 @@ struct Parser<'a> {
     /// became a symlink, say), which Git shows as a deletion and then an
     /// addition of the same path; the two are read as one change.
     type_change: bool,
+    /// In a section that isn't a two-sided diff (a conflict's combined
+    /// diff), skipped to the next `diff --git`.
+    skipping: bool,
     /// Lines and bytes kept so far, in all files.
     kept: usize,
     kept_bytes: usize,
@@ -637,12 +792,14 @@ struct Parser<'a> {
     /// Bytes of new files read so far.
     untracked_read: u64,
     untracked_shown: u64,
-    expanded: &'a HashSet<PathBuf>,
-    limits: Limits,
+    /// Whether hunks get a [`Hunk::digest`].
+    hashing: bool,
+    pub(crate) expanded: &'a HashSet<PathBuf>,
+    pub(crate) limits: Limits,
 }
 
 impl<'a> Parser<'a> {
-    fn new(expanded: &'a HashSet<PathBuf>, limits: Limits) -> Self {
+    pub(crate) fn new(expanded: &'a HashSet<PathBuf>, limits: Limits) -> Self {
         Self {
             files: Vec::new(),
             old_line: 0,
@@ -650,15 +807,30 @@ impl<'a> Parser<'a> {
             in_hunk: false,
             keep_hunk: false,
             type_change: false,
+            skipping: false,
             kept: 0,
             kept_bytes: 0,
             kept_shown: 0,
             kept_shown_bytes: 0,
             untracked_read: 0,
             untracked_shown: 0,
+            hashing: false,
             expanded,
             limits,
         }
+    }
+
+    /// Gives each hunk a [`Hunk::digest`], for diffs whose hunks can be
+    /// staged.
+    pub(crate) fn hashing(mut self) -> Self {
+        self.hashing = true;
+        self
+    }
+
+    /// Whether this parser hashes lines, so its caller should pass each
+    /// line's hash to [`Parser::line_hashed`].
+    pub(crate) fn wants_hashes(&self) -> bool {
+        self.hashing
     }
 
     /// Whether the current file may keep one more line. When it may not and
@@ -709,7 +881,19 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn line(&mut self, line: &[u8], cut: bool) {
+    /// One line of `git diff`, cut at [`Limits::line_bytes`] when `cut`.
+    pub(crate) fn line(&mut self, line: &[u8], cut: bool) {
+        let hash = if self.hashing {
+            text::fnv1a(text::FNV_START, line)
+        } else {
+            0
+        };
+        self.line_hashed(line, cut, hash);
+    }
+
+    /// [`Parser::line`], with the hash of the whole line, cut or not, when
+    /// [`Parser::wants_hashes`].
+    pub(crate) fn line_hashed(&mut self, line: &[u8], cut: bool, hash: u64) {
         if let Some(rest) = line.strip_prefix(b"diff --git ") {
             let path = header_path(rest).unwrap_or_default();
             self.files.push(FileDiff::new(
@@ -719,9 +903,22 @@ impl<'a> Parser<'a> {
             self.in_hunk = false;
             self.keep_hunk = false;
             self.type_change = false;
+            self.skipping = false;
             return;
         }
-        if self.files.is_empty() {
+        // A conflicted file: `diff --cc` in the working tree's diff, a
+        // `* Unmerged path` line in the staged one. Its lines would
+        // otherwise join the file before; it's listed with the conflicts.
+        if line.starts_with(b"diff --cc ")
+            || line.starts_with(b"diff --combined ")
+            || line.starts_with(b"* Unmerged path ")
+        {
+            self.skipping = true;
+            self.in_hunk = false;
+            self.keep_hunk = false;
+            return;
+        }
+        if self.files.is_empty() || self.skipping {
             return;
         }
 
@@ -738,6 +935,11 @@ impl<'a> Parser<'a> {
                 file.hunks.push(Hunk {
                     header: header.into_owned(),
                     lines: Vec::new(),
+                    digest: if self.hashing {
+                        digest_line(text::FNV_START, hash)
+                    } else {
+                        0
+                    },
                 });
             }
             return;
@@ -791,6 +993,9 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
             if keep && let Some(hunk) = file.hunks.last_mut() {
+                if self.hashing {
+                    hunk.digest = digest_line(hunk.digest, hash);
+                }
                 hunk.lines.push(DiffLine {
                     kind,
                     old,
@@ -815,6 +1020,7 @@ impl<'a> Parser<'a> {
             self.type_change = true;
             if let Some(file) = self.files.last_mut() {
                 file.status = FileStatus::Modified;
+                file.special = true;
             }
             return;
         }
@@ -822,6 +1028,15 @@ impl<'a> Parser<'a> {
         let Some(file) = self.files.last_mut() else {
             return;
         };
+        // Header lines that name a mode: a symlink's or a submodule's.
+        if (line.starts_with(b"index ")
+            || line.starts_with(b"new ")
+            || line.starts_with(b"old ")
+            || line.starts_with(b"deleted "))
+            && (line.ends_with(b" 120000") || line.ends_with(b" 160000"))
+        {
+            file.special = true;
+        }
         if let Some(ids) = line.strip_prefix(b"index ") {
             // `index <old>..<new> <mode>`; all zeros means there's none.
             let ids = String::from_utf8_lossy(ids);
@@ -871,9 +1086,15 @@ impl<'a> Parser<'a> {
     }
 
     /// A file Git doesn't know yet, shown as all added.
-    fn untracked(&mut self, worktree: &Path, path: PathBuf) {
+    pub(crate) fn untracked(&mut self, worktree: &Path, path: PathBuf) {
         let full = worktree.join(&path);
         let asked = self.expanded.contains(&path);
+        // This synthetic diff has no Git file header to end a preceding
+        // combined diff, so reset its parser state explicitly.
+        self.skipping = false;
+        self.in_hunk = false;
+        self.keep_hunk = false;
+        self.type_change = false;
         self.files.push(FileDiff::new(path, FileStatus::Untracked));
         let Ok(metadata) = fs::symlink_metadata(&full) else {
             return;
@@ -948,26 +1169,45 @@ impl<'a> Parser<'a> {
             }
             return;
         }
-        let text = String::from_utf8_lossy(&bytes);
-        let count = text::lines(&text).count();
-        if count == 0 {
+        // Written as `git diff` writes a new file, byte for byte, so a hunk
+        // shown from here can be matched with Git's own when it's staged.
+        let lines: Vec<&[u8]> = bytes
+            .strip_suffix(b"\n")
+            .unwrap_or(&bytes)
+            .split(|&b| b == b'\n')
+            .collect();
+        if bytes.is_empty() {
             return;
         }
-        self.line(format!("@@ -0,0 +1,{count} @@").as_bytes(), false);
+        let count = lines.len();
+        let header = if count == 1 {
+            "@@ -0,0 +1 @@".to_string()
+        } else {
+            format!("@@ -0,0 +1,{count} @@")
+        };
+        self.line(header.as_bytes(), false);
         let mut added = Vec::new();
-        for line in text::lines(&text) {
+        for line in lines {
             if self.files.last().is_some_and(|f| f.collapsed) {
                 // Only counted from here on, as Git's lines are.
                 if let Some(file) = self.files.last_mut() {
                     file.additions = count;
                 }
-                break;
+                return;
             }
             added.clear();
             added.push(b'+');
-            let room = self.limits.line_bytes.min(line.len());
-            added.extend_from_slice(&line.as_bytes()[..room]);
-            self.line(&added, room < line.len());
+            let room = self.limits.line_bytes.saturating_sub(1).min(line.len());
+            added.extend_from_slice(&line[..room]);
+            let hash = if self.hashing {
+                text::fnv1a(text::fnv1a(text::FNV_START, b"+"), line)
+            } else {
+                0
+            };
+            self.line_hashed(&added, room < line.len(), hash);
+        }
+        if !bytes.ends_with(b"\n") {
+            self.line(b"\\ No newline at end of file", false);
         }
     }
 }

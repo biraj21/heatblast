@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 
 use crate::diff::FileStatus;
+use crate::text;
 
 /// One entry of `git worktree list`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,25 +155,68 @@ impl Guarded {
     }
 }
 
+/// How long a Git that's being stopped gets to finish on its own after
+/// SIGTERM, which lets it remove its `index.lock`, before SIGKILL.
+#[cfg(unix)]
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
 impl Drop for Guarded {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
-            // The child has not been reaped and is the leader of its own group.
-            unsafe {
-                libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+            {
+                let group = child.id() as libc::pid_t;
+                // The child has not been reaped and leads its own group, so
+                // the group's id can't have been reused. SIGTERM first: Git
+                // removes its lock files on it, and SIGKILL would leave
+                // `index.lock` behind, blocking every Git after it.
+                unsafe {
+                    libc::killpg(group, libc::SIGTERM);
+                }
+                std::thread::spawn(move || {
+                    let deadline = Instant::now() + STOP_GRACE;
+                    while Instant::now() < deadline && !exited(group) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    // Still unreaped, so the id is still this group's: stop
+                    // whatever is left, helpers included.
+                    unsafe {
+                        libc::killpg(group, libc::SIGKILL);
+                    }
+                    let _ = child.wait();
+                });
             }
             #[cfg(windows)]
-            if let Some(job) = &self.job {
-                job.stop();
+            {
+                if let Some(job) = &self.job {
+                    job.stop();
+                }
+                let _ = child.kill();
+                // Reap even if the OS is still unwinding the process's I/O.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
             }
-            let _ = child.kill();
-            // Reap even if the OS is still unwinding the process's I/O.
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
         }
     }
+}
+
+/// Whether the child `pid` has exited, without reaping it, so its id stays
+/// reserved until it's waited for.
+#[cfg(unix)]
+fn exited(pid: libc::pid_t) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // WNOWAIT leaves the child waitable; WNOHANG returns at once.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    // With WNOHANG, a child still running leaves si_pid zero.
+    result != 0 || unsafe { info.si_pid() } != 0
 }
 
 #[cfg(windows)]
@@ -231,11 +275,31 @@ fn receive<T>(receiver: &mpsc::Receiver<T>, deadline: Instant) -> io::Result<T> 
         })
 }
 
-fn read_on_thread(mut pipe: impl io::Read + Send + 'static) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+fn read_on_thread(pipe: impl io::Read + Send + 'static) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+    read_bounded(pipe, u64::MAX)
+}
+
+fn read_bounded(
+    mut pipe: impl io::Read + Send + 'static,
+    limit: u64,
+) -> mpsc::Receiver<io::Result<Vec<u8>>> {
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+        let result = pipe
+            .by_ref()
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .and_then(|_| {
+                if bytes.len() as u64 > limit {
+                    Err(io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "output too large for this operation",
+                    ))
+                } else {
+                    Ok(bytes)
+                }
+            });
         let _ = send.send(result);
     });
     receive
@@ -300,7 +364,22 @@ impl io::Read for TimedReader {
     }
 }
 
-fn execute(cmd: &mut Command, input: Option<Vec<u8>>, timeout: Duration) -> Result<Output> {
+pub(crate) fn execute(
+    cmd: &mut Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<Output> {
+    execute_bounded(cmd, input, timeout, u64::MAX)
+}
+
+/// The same deadline covers the child and both pipes, even when a
+/// descendant inherits a pipe and outlives its parent.
+pub(crate) fn execute_bounded(
+    cmd: &mut Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    limit: u64,
+) -> Result<Output> {
     cmd.stdin(if input.is_some() {
         Stdio::piped()
     } else {
@@ -313,8 +392,8 @@ fn execute(cmd: &mut Command, input: Option<Vec<u8>>, timeout: Duration) -> Resu
         .stdin
         .zip(input)
         .map(|(stdin, input)| write_on_thread(stdin, input));
-    let stdout = read_on_thread(pipes.stdout.context("no stdout for git")?);
-    let stderr = read_on_thread(pipes.stderr.context("no stderr for git")?);
+    let stdout = read_bounded(pipes.stdout.context("no stdout for git")?, limit);
+    let stderr = read_bounded(pipes.stderr.context("no stderr for git")?, limit);
     let stdout = process.receive(&stdout)??;
     let stderr = process.receive(&stderr)??;
     if let Some(writer) = writer {
@@ -343,12 +422,16 @@ pub fn run_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
 /// Runs a Git command and hands each line of its output to `line` as it
 /// arrives, so a huge output is never held in memory at once. Lines keep no
 /// `\n`, and one longer than `max_line` bytes is cut there (the rest is
-/// skipped), with `true` passed to say so. `args` are what an error names.
+/// skipped), with `true` passed to say so. With `hash`, each line also
+/// comes with the [`text::fnv1a`] of all of it, cut or not, so what was cut
+/// can still be told apart; otherwise that's 0. `args` are what an error
+/// names.
 pub fn stream_command(
     cmd: &mut Command,
     args: &[&str],
     max_line: usize,
-    line: &mut dyn FnMut(&[u8], bool),
+    hash: bool,
+    line: &mut dyn FnMut(&[u8], bool, u64),
 ) -> Result<()> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let (process, pipes) = Guarded::spawn(cmd, TIMEOUT)?;
@@ -358,11 +441,12 @@ pub fn stream_command(
         io::BufReader::with_capacity(1 << 16, TimedReader::new(stdout, process.deadline));
     let mut buffer = Vec::new();
     let mut cut = false;
+    let mut sum = text::FNV_START;
     loop {
         let available = std::io::BufRead::fill_buf(&mut reader)?;
         if available.is_empty() {
             if !buffer.is_empty() || cut {
-                line(&buffer, cut);
+                line(&buffer, cut, if hash { sum } else { 0 });
             }
             break;
         }
@@ -373,11 +457,15 @@ pub fn stream_command(
         let room = max_line.saturating_sub(buffer.len());
         buffer.extend_from_slice(&piece[..piece.len().min(room)]);
         cut |= piece.len() > room;
+        if hash {
+            sum = text::fnv1a(sum, piece);
+        }
         std::io::BufRead::consume(&mut reader, used);
         if ends {
-            line(&buffer, cut);
+            line(&buffer, cut, if hash { sum } else { 0 });
             buffer.clear();
             cut = false;
+            sum = text::FNV_START;
         }
     }
     let stderr = process.receive(&errors)??;
@@ -394,7 +482,7 @@ pub fn stream_command(
 }
 
 /// Git's output if it succeeded, else its own error message.
-fn check(output: Output, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) fn check(output: Output, args: &[&str]) -> Result<Vec<u8>> {
     if output.status.success() {
         return Ok(output.stdout);
     }
@@ -423,7 +511,7 @@ pub fn path_from_bytes(bytes: &[u8]) -> PathBuf {
 }
 
 /// A path as the bytes Git expects on its standard input.
-fn path_to_bytes(path: &Path) -> Vec<u8> {
+pub(crate) fn path_to_bytes(path: &Path) -> Vec<u8> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -435,7 +523,7 @@ fn path_to_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
-fn nul_fields(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn nul_fields(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes.split(|&b| b == 0).filter(|field| !field.is_empty())
 }
 
@@ -551,6 +639,284 @@ pub fn detect_base(repo: &Path) -> Option<String> {
             .find(|name| ref_exists(repo, &format!("refs/remotes/origin/{name}")))
             .map(|name| format!("origin/{name}"))
     })
+}
+
+/// What one worktree's changes are compared with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorktreeBase {
+    /// The ref, `refs/heads/release/2.0`, or the project's base as set.
+    pub base: Option<String>,
+    /// The commit it points at, to notice it moving.
+    pub commit: Option<String>,
+    /// Why it isn't the branch it was made from, when that's known but gone.
+    pub note: Option<String>,
+}
+
+/// Limit path arguments by bytes as well as count, including on Windows.
+pub(crate) fn argument_batches<T: AsRef<std::ffi::OsStr>>(
+    args: &[T],
+) -> impl Iterator<Item = &[T]> {
+    let mut rest = args;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut bytes = 0;
+        let mut n = 0;
+        for arg in rest.iter().take(500) {
+            bytes += arg.as_ref().len() + 3;
+            if n > 0 && bytes > 12 * 1024 {
+                break;
+            }
+            n += 1;
+        }
+        let (batch, remaining) = rest.split_at(n);
+        rest = remaining;
+        Some(batch)
+    })
+}
+
+/// For reftable repositories the table manifest changes even when a
+/// branch was recreated at the same commit. Cache only with that key.
+#[derive(Default)]
+pub struct Reflogs {
+    manifest: Option<Vec<u8>>,
+    sources: HashMap<String, Option<String>>,
+}
+
+impl Reflogs {
+    fn refresh(&mut self, repo: &Path, branches: &[String], manifest: Option<Vec<u8>>) {
+        if manifest.is_none() || self.manifest != manifest {
+            self.sources.clear();
+            self.manifest = manifest;
+        }
+        let missing: Vec<_> = branches
+            .iter()
+            .filter(|b| !self.sources.contains_key(*b))
+            .map(|b| format!("refs/heads/{b}"))
+            .collect();
+        for batch in argument_batches(&missing) {
+            let mut cmd = command(repo);
+            let args = ["reflog", "show", "--format=%gD%x00%gs"];
+            cmd.args(args).args(batch).arg("--");
+            let mut oldest: HashMap<String, (u64, Option<String>)> = HashMap::new();
+            // Each log's oldest entry has the highest `@{n}`, wherever Git
+            // prints it.
+            let result = stream_command(&mut cmd, &args, 65536, false, &mut |line, cut, _| {
+                let Some(tab) = line.iter().position(|&b| b == 0) else {
+                    return;
+                };
+                let Ok(name) = std::str::from_utf8(&line[..tab]) else {
+                    return;
+                };
+                let Some((full, selector)) = name.rsplit_once("@{") else {
+                    return;
+                };
+                // A selector that isn't a number, which only `--date` gives,
+                // counts as older than all before it: the last one wins.
+                let n = selector
+                    .strip_suffix('}')
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(u64::MAX);
+                if oldest.get(full).is_some_and(|(seen, _)| *seen > n) {
+                    return;
+                }
+                let source = if cut {
+                    None
+                } else {
+                    std::str::from_utf8(&line[tab + 1..])
+                        .ok()
+                        .and_then(creation_source)
+                };
+                oldest.insert(full.to_string(), (n, source));
+            });
+            if result.is_ok() {
+                for full in batch {
+                    self.sources.insert(
+                        short_ref(full).to_string(),
+                        oldest.remove(full).and_then(|(_, source)| source),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Which branch each worktree is compared with: the one it was made from.
+///
+/// 1. What Heatblast recorded when it made the worktree ([`BASE_KEY`]).
+/// 2. Otherwise, Git's reflog for the branch, "Created from X", when X is
+///    a branch that still exists. Read the first record directly when
+///    possible so a recreated branch never inherits the previous base.
+/// 3. Otherwise the project's base. A recorded branch that has since been
+///    deleted falls back to it too, with a note saying so.
+///
+/// Fall back to Git for non-file reflogs.
+pub fn worktree_bases(
+    repo: &Path,
+    worktrees: &[WorktreeEntry],
+    project_base: Option<&str>,
+    common: Option<&Path>,
+    reflogs: &mut Reflogs,
+) -> HashMap<PathBuf, WorktreeBase> {
+    let refs = ref_commits(repo);
+    let recorded = recorded_bases(repo);
+    let tables = common.map(|dir| dir.join("reftable/tables.list"));
+    let use_git = tables
+        .as_ref()
+        .is_none_or(|path| path.try_exists().unwrap_or(true));
+    if use_git {
+        let branches: Vec<_> = worktrees
+            .iter()
+            .filter_map(|w| w.branch.as_ref())
+            .filter(|b| !recorded.contains_key(*b) && refs.contains_key(&format!("refs/heads/{b}")))
+            .cloned()
+            .collect();
+        reflogs.refresh(
+            repo,
+            &branches,
+            tables.and_then(|path| std::fs::read(path).ok()),
+        );
+    } else {
+        *reflogs = Reflogs::default();
+    }
+    // The project's base, as a ref with its commit, if it is one.
+    let as_ref = |name: &str| -> Option<String> {
+        if refs.contains_key(name) {
+            return Some(name.to_string());
+        }
+        ["refs/heads/", "refs/remotes/"]
+            .iter()
+            .map(|prefix| format!("{prefix}{name}"))
+            .find(|full| refs.contains_key(full))
+    };
+    let fallback = |note: Option<String>| WorktreeBase {
+        base: project_base.map(str::to_string),
+        commit: project_base.and_then(|base| {
+            as_ref(base)
+                .and_then(|full| refs.get(&full).cloned())
+                .or_else(|| resolve(repo, base))
+        }),
+        note,
+    };
+    let mut bases = HashMap::new();
+    for worktree in worktrees {
+        let Some(branch) = &worktree.branch else {
+            bases.insert(worktree.path.clone(), fallback(None));
+            continue;
+        };
+        let base = match recorded.get(branch) {
+            Some(full) => match refs.get(full) {
+                Some(commit) if !is_branch_itself(full, branch) => WorktreeBase {
+                    base: Some(full.clone()),
+                    commit: Some(commit.clone()),
+                    note: None,
+                },
+                _ => fallback(Some(format!(
+                    "{} no longer exists, so changes are compared with {}.",
+                    short_ref(full),
+                    project_base.map_or("the last commit", short_ref)
+                ))),
+            },
+            None => {
+                let created = if use_git {
+                    reflogs.sources.get(branch).cloned().flatten()
+                } else {
+                    common
+                        .and_then(|dir| first_reflog_message(dir, branch))
+                        .and_then(|m| creation_source(&m))
+                };
+                match created
+                    .and_then(|from| as_ref(&from))
+                    .filter(|full| !is_branch_itself(full, branch))
+                {
+                    Some(full) => WorktreeBase {
+                        commit: refs.get(&full).cloned(),
+                        base: Some(full),
+                        note: None,
+                    },
+                    None => fallback(None),
+                }
+            }
+        };
+        bases.insert(worktree.path.clone(), base);
+    }
+    bases
+}
+
+fn is_branch_itself(full: &str, branch: &str) -> bool {
+    full.strip_prefix("refs/heads/") == Some(branch)
+}
+
+/// Every branch and remote branch, by full name, with its commit.
+fn ref_commits(repo: &Path) -> HashMap<String, String> {
+    let Ok(output) = run_bytes(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    ) else {
+        return HashMap::new();
+    };
+    output
+        .split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let line = std::str::from_utf8(line).ok()?;
+            let (name, commit) = line.split_once('\0')?;
+            Some((name.to_string(), commit.to_string()))
+        })
+        .collect()
+}
+
+/// The bases Heatblast recorded, by branch.
+fn recorded_bases(repo: &Path) -> HashMap<String, String> {
+    // Exits with 1 when there are none.
+    let Ok(output) = run_bytes(
+        repo,
+        &[
+            "config",
+            "-z",
+            "--get-regexp",
+            &format!(r"^branch\..*\.{BASE_KEY}$"),
+        ],
+    ) else {
+        return HashMap::new();
+    };
+    nul_fields(&output)
+        .filter_map(|record| {
+            let record = std::str::from_utf8(record).ok()?;
+            let (key, value) = record.split_once('\n')?;
+            // Git lowercases the section and key, never the branch.
+            let branch = key
+                .strip_prefix("branch.")?
+                .strip_suffix(&format!(".{BASE_KEY}"))?;
+            Some((branch.to_string(), value.trim().to_string()))
+        })
+        .collect()
+}
+
+fn first_reflog_message(common: &Path, branch: &str) -> Option<String> {
+    use std::io::BufRead as _;
+    let path = common.join("logs/refs/heads").join(branch);
+    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let mut entry = String::new();
+    io::BufReader::new(std::fs::File::open(path).ok()?)
+        .take(65536)
+        .read_line(&mut entry)
+        .ok()?;
+    Some(entry.strip_suffix('\n')?.split_once('\t')?.1.to_string())
+}
+
+fn creation_source(first: &str) -> Option<String> {
+    let from = first.trim().strip_prefix("branch: Created from ")?.trim();
+    let is_commit = from.len() >= 7 && from.bytes().all(|b| b.is_ascii_hexdigit());
+    (!from.is_empty() && from != "HEAD" && !is_commit && !from.contains(' '))
+        .then(|| from.to_string())
 }
 
 /// Whether `name` names a commit.
@@ -827,14 +1193,23 @@ fn worktree_checkout(repo: &Path, branch: &str) -> Result<Checkout> {
     Ok(decision)
 }
 
+/// A worktree just made.
+#[derive(Debug)]
+pub struct Created {
+    pub path: PathBuf,
+    /// Set when the branch it was made from couldn't be recorded, so it's
+    /// compared with the project's base branch instead.
+    pub base_note: Option<String>,
+}
+
 pub fn create_worktree(
     repo: &Path,
     home: &Path,
     branch: &str,
     start: Option<&str>,
-) -> Result<PathBuf> {
+) -> Result<Created> {
     let checkout = worktree_checkout(repo, branch)?;
-    create_worktree_with_checkout(repo, home, branch, start, checkout)
+    create_worktree_with_checkout(repo, home, branch, start, None, checkout)
 }
 
 fn create_worktree_with_checkout(
@@ -842,25 +1217,63 @@ fn create_worktree_with_checkout(
     home: &Path,
     branch: &str,
     start: Option<&str>,
+    base: Option<&str>,
     checkout: Checkout,
-) -> Result<PathBuf> {
+) -> Result<Created> {
     let path = default_worktree_path(home, repo, checkout.branch(branch));
-    add_checkout(repo, &path, branch, start, checkout)?;
-    Ok(listed_path(repo, &path))
+    let base_note = add_checkout(repo, &path, branch, start, base, checkout)?;
+    Ok(Created {
+        path: listed_path(repo, &path),
+        base_note,
+    })
 }
 
 #[cfg(test)]
 pub fn add_worktree(repo: &Path, path: &Path, branch: &str, start: Option<&str>) -> Result<()> {
-    add_checkout(repo, path, branch, start, worktree_checkout(repo, branch)?)
+    add_checkout(
+        repo,
+        path,
+        branch,
+        start,
+        None,
+        worktree_checkout(repo, branch)?,
+    )
+    .map(|_| ())
 }
 
+/// The config key, under `branch.<name>.`, that records the branch a
+/// worktree's branch was made from, as VS Code keeps one of its own. `git
+/// branch -m` carries it over, and deleting the branch removes it.
+pub const BASE_KEY: &str = "heatblast-base";
+
+/// Records that `branch` was made from the ref `start`.
+pub fn record_base(repo: &Path, branch: &str, start: &str) -> Result<()> {
+    run(
+        repo,
+        &["config", &format!("branch.{branch}.{BASE_KEY}"), start],
+    )
+    .map(|_| ())
+}
+
+/// Adds the worktree. A new branch has the ref it started from recorded,
+/// so it's compared with that branch as it moves on; the note says when
+/// that couldn't be done. `base` names that ref when `start` is a commit.
 fn add_checkout(
     repo: &Path,
     path: &Path,
     branch: &str,
     start: Option<&str>,
+    base: Option<&str>,
     checkout: Checkout,
-) -> Result<()> {
+) -> Result<Option<String>> {
+    // The ref's name, never its commit: later commits on that branch are
+    // then left out of this one's changes. A commit id records nothing.
+    let base = match (&checkout, base, start) {
+        (Checkout::New, Some(base), _) => Some(base.to_string()),
+        (Checkout::New, None, Some(start)) => full_ref(repo, start),
+        _ => None,
+    }
+    .filter(|full| full.starts_with("refs/heads/") || full.starts_with("refs/remotes/"));
     let mut cmd = command(repo);
     cmd.args(["worktree", "add"]);
     match checkout {
@@ -892,7 +1305,16 @@ fn add_checkout(
             .with_context(|| format!("could not create {}", crate::paths::display(parent)))?;
     }
     check(execute(&mut cmd, None, TIMEOUT)?, &["worktree", "add"])?;
-    Ok(())
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    Ok(record_base(repo, branch, &base).err().map(|error| {
+        log::warn!("couldn't record where {branch} started: {error:#}");
+        format!(
+            "Couldn't record that {branch} started from {}, so it's compared with the              project's base branch.",
+            short_ref(&base)
+        )
+    }))
 }
 
 /// Git's own spelling of a worktree's path. Paths can name the same folder
@@ -1288,7 +1710,7 @@ fn commits(n: usize) -> String {
 }
 
 /// `refs/remotes/origin/dev` as `origin/dev`, for messages.
-fn short_ref(full: &str) -> &str {
+pub fn short_ref(full: &str) -> &str {
     full.strip_prefix("refs/remotes/")
         .or_else(|| full.strip_prefix("refs/heads/"))
         .unwrap_or(full)
@@ -1299,6 +1721,9 @@ fn short_ref(full: &str) -> &str {
 pub struct FreshStart {
     /// Where a new branch starts.
     start: Option<String>,
+    /// The ref `start` came from, when `start` is that ref's commit: what's
+    /// recorded as the branch it was made from.
+    base: Option<String>,
     checkout: Checkout,
     /// Something worth saying: it started somewhere other than picked, or
     /// nothing could be fetched. `None` when it simply did what was asked.
@@ -1306,7 +1731,7 @@ pub struct FreshStart {
 }
 
 impl FreshStart {
-    pub fn create_worktree(&self, repo: &Path, home: &Path, branch: &str) -> Result<PathBuf> {
+    pub fn create_worktree(&self, repo: &Path, home: &Path, branch: &str) -> Result<Created> {
         // A concurrent fetch can change which names exist. Keep the
         // checkout mode this request chose from its own fetch.
         create_worktree_with_checkout(
@@ -1314,6 +1739,7 @@ impl FreshStart {
             home,
             branch,
             self.start.as_deref(),
+            self.base.as_deref(),
             self.checkout.clone(),
         )
     }
@@ -1350,6 +1776,7 @@ pub fn fresh_start(repo: &Path, branch: &str, start: Option<&str>) -> Result<Fre
     let decision = checkout(&branches, &remotes, branch);
     let plain = |note: Option<String>| FreshStart {
         start: start.map(String::from),
+        base: None,
         checkout: decision.clone(),
         note,
     };
@@ -1483,6 +1910,7 @@ pub fn fresh_start(repo: &Path, branch: &str, start: Option<&str>) -> Result<Fre
         let tracked = short_ref(&typed.tracking).to_string();
         return Ok(FreshStart {
             start: None,
+            base: None,
             note: Some(format!(
                 "{typed_there} is already on {remote}, so it's checked out tracking {tracked} \
                  instead of starting a new branch."
@@ -1541,6 +1969,7 @@ pub fn fresh_start(repo: &Path, branch: &str, start: Option<&str>) -> Result<Fre
     if is_remote_start {
         return Ok(FreshStart {
             start: Some(oid.clone()),
+            base: Some(tracking.clone()),
             checkout: Checkout::New,
             note: None,
         });
@@ -1551,10 +1980,12 @@ pub fn fresh_start(repo: &Path, branch: &str, start: Option<&str>) -> Result<Fre
     match ahead_behind(repo, &local, oid)? {
         (0, 0) => Ok(FreshStart {
             start: Some(local),
+            base: Some(start_full.to_string()),
             ..plain(None)
         }),
         (0, behind) => Ok(FreshStart {
             start: Some(oid.clone()),
+            base: Some(tracking.clone()),
             checkout: Checkout::New,
             note: Some(format!(
                 "{mine} was {} behind {theirs}, so it starts from {theirs}. Your local {mine} \
@@ -1564,6 +1995,7 @@ pub fn fresh_start(repo: &Path, branch: &str, start: Option<&str>) -> Result<Fre
         }),
         (ahead, 0) => Ok(FreshStart {
             start: Some(local),
+            base: Some(start_full.to_string()),
             ..plain(Some(format!(
                 "{mine} has {} that aren't on {remote} yet; the worktree has them too.",
                 commits(ahead)
@@ -1716,8 +2148,9 @@ pub fn comparison(worktree: &Path, base: Option<&str>) -> Result<Comparison> {
             problem: None,
         });
     };
-    let problem = base.map(|base| {
-        if ref_exists(worktree, base) {
+    let problem = base.map(|full| {
+        let base = short_ref(full);
+        if ref_exists(worktree, full) {
             format!(
                 "{base} shares no history with this branch, so changes are compared with \
                  its last commit."
@@ -1737,7 +2170,7 @@ pub fn comparison(worktree: &Path, base: Option<&str>) -> Result<Comparison> {
 
 /// The id of a tree with nothing in it, as this repository hashes objects:
 /// SHA-1 and SHA-256 repositories name it differently.
-fn empty_tree(repo: &Path) -> Result<String> {
+pub(crate) fn empty_tree(repo: &Path) -> Result<String> {
     let args = ["hash-object", "-t", "tree", "--stdin"];
     let id = check(output_with_input(repo, &args, Vec::new())?, &args)?;
     let id = String::from_utf8_lossy(&id).trim().to_string();
@@ -1762,11 +2195,16 @@ pub struct PrivateIndex {
 
 impl PrivateIndex {
     pub fn of(worktree: &Path) -> Result<Self> {
-        let index = run(
-            worktree,
-            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-        )?;
-        let index = PathBuf::from(index.trim_end_matches(['\n', '\r']));
+        let index = match index_path(worktree) {
+            Some(index) => index,
+            None => {
+                let index = run(
+                    worktree,
+                    &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+                )?;
+                PathBuf::from(index.trim_end_matches(['\n', '\r']))
+            }
+        };
         let folder = tempfile::Builder::new()
             .prefix("heatblast-index")
             .tempdir()?;
@@ -1785,19 +2223,54 @@ impl PrivateIndex {
 
     /// `git` with the copy as its index. A split index (a rare setting) is
     /// written whole into the copy, not as a new shared file in `.git`.
+    /// Commands that only read skip writing the copy back where Git allows,
+    /// since several read it at once and it's thrown away after.
     pub fn command(&self, worktree: &Path) -> Command {
         let mut cmd = command(worktree);
         cmd.env("GIT_INDEX_FILE", self.folder.path().join("index"))
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .args(["-c", "core.splitIndex=false"]);
         cmd
     }
 }
 
+/// Where a worktree's index is, read from its `.git` without running Git:
+/// `.git/index` in a main worktree, and in a linked one the index in the
+/// folder its `.git` file points to. `None` when it's laid out otherwise,
+/// for Git to answer.
+fn index_path(worktree: &Path) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    let info = std::fs::symlink_metadata(&dot_git).ok()?;
+    if info.is_dir() {
+        return Some(dot_git.join("index"));
+    }
+    if !info.is_file() {
+        return None;
+    }
+    // `gitdir: <path>`, absolute or relative to the worktree.
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let dir = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let dir = worktree.join(dir);
+    dir.is_dir().then(|| dir.join("index"))
+}
+
 /// Every file that differs from the compare point, committed or not, plus
 /// new files Git doesn't ignore: the same set the Changes view shows.
 pub fn changed_files(worktree: &Path, base: Option<&str>) -> Result<BTreeMap<PathBuf, FileStatus>> {
-    let compared = comparison(worktree, base)?;
+    // The new files don't wait for where the branch split.
     let index = PrivateIndex::of(worktree)?;
+    let (compared, untracked) = std::thread::scope(|scope| {
+        let untracked = scope.spawn(|| untracked_with(&mut index.command(worktree)));
+        let compared = comparison(worktree, base);
+        (
+            compared,
+            untracked.join().expect("listing new files panicked"),
+        )
+    });
+    let (compared, untracked) = (compared?, untracked?);
     let args = [
         "diff",
         "--name-status",
@@ -1808,12 +2281,23 @@ pub fn changed_files(worktree: &Path, base: Option<&str>) -> Result<BTreeMap<Pat
         &compared.point,
         "--",
     ];
-    let output = execute(index.command(worktree).args(args), None, TIMEOUT)?;
-    let mut files = parse_name_status(&check(output, &args)?);
-    for path in staged_only(&index, worktree, &compared, &files)? {
+    let (output, staged) = std::thread::scope(|scope| {
+        let staged = scope.spawn(|| staged_names(&index, worktree, &compared));
+        let output = execute(index.command(worktree).args(args), None, TIMEOUT);
+        (
+            output,
+            staged.join().expect("reading staged names panicked"),
+        )
+    });
+    let mut files = parse_name_status(&check(output?, &args)?);
+    let staged_only: Vec<PathBuf> = staged?
+        .into_iter()
+        .filter(|path| !files.contains_key(path))
+        .collect();
+    for path in staged_only {
         files.insert(path, FileStatus::Staged);
     }
-    for path in untracked_with(&mut index.command(worktree))? {
+    for path in untracked {
         let status = if files.contains_key(&path) {
             FileStatus::StagedRemoval
         } else {
@@ -1824,15 +2308,15 @@ pub fn changed_files(worktree: &Path, base: Option<&str>) -> Result<BTreeMap<Pat
     Ok(files)
 }
 
-/// Files whose staged version differs from the compare point although the
-/// file on disk doesn't: an edit staged, then undone on disk. Comparing the
-/// disk with the base shows nothing for them, but `git commit` would still
-/// commit the staged edit, so they're listed on their own.
-pub fn staged_only(
+/// Every file whose staged version differs from the compare point, renames
+/// by their new name. Those the disk diff doesn't show are an edit staged,
+/// then undone on disk: comparing the disk with the base shows nothing for
+/// them, but `git commit` would still commit the staged edit, so they're
+/// listed on their own.
+pub fn staged_names(
     index: &PrivateIndex,
     worktree: &Path,
     compared: &Comparison,
-    changed: &BTreeMap<PathBuf, FileStatus>,
 ) -> Result<Vec<PathBuf>> {
     // The index against a commit reads no files and writes nothing.
     let args = [
@@ -1851,10 +2335,7 @@ pub fn staged_only(
         execute(index.command(worktree).args(args), None, TIMEOUT)?,
         &args,
     )?;
-    Ok(nul_fields(&staged)
-        .map(path_from_bytes)
-        .filter(|path| !changed.contains_key(path))
-        .collect())
+    Ok(nul_fields(&staged).map(path_from_bytes).collect())
 }
 
 /// Parses `git diff --name-status -z`: a status field, then one path, or two
@@ -2446,6 +2927,177 @@ pub mod tests {
         resolve(dir, rev).unwrap()
     }
 
+    fn bases_of(repo: &Path) -> HashMap<PathBuf, WorktreeBase> {
+        let worktrees = list_worktrees(repo).unwrap();
+        worktree_bases(
+            repo,
+            &worktrees,
+            Some("main"),
+            common_dir(repo).ok().as_deref(),
+            &mut Reflogs::default(),
+        )
+    }
+
+    fn base_for(repo: &Path, path: &Path) -> WorktreeBase {
+        let wanted = path.canonicalize().unwrap();
+        bases_of(repo)
+            .into_iter()
+            .find(|(p, _)| p.canonicalize().ok().as_ref() == Some(&wanted))
+            .map(|(_, base)| base)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_new_worktree_records_the_branch_it_started_from() {
+        let (dir, repo) = repo();
+        git(&repo, &["branch", "release/2.0"]);
+        let home = dir.path().join("worktrees");
+        let created = create_worktree(&repo, &home, "fix", Some("refs/heads/release/2.0")).unwrap();
+        assert_eq!(created.base_note, None);
+        let base = base_for(&repo, &created.path);
+        assert_eq!(base.base.as_deref(), Some("refs/heads/release/2.0"));
+        assert_eq!(base.base.as_deref().map(short_ref), Some("release/2.0"));
+        assert_eq!(base.commit, resolve(&repo, "release/2.0"));
+        assert_eq!(base.note, None);
+
+        // Later commits on release/2.0 move the base along.
+        git(&repo, &["switch", "-q", "release/2.0"]);
+        empty_commit(&repo, "on release");
+        git(&repo, &["switch", "-q", "main"]);
+        assert_eq!(
+            base_for(&repo, &created.path).commit,
+            resolve(&repo, "release/2.0")
+        );
+
+        // Renamed, the record goes with it.
+        git(&created.path, &["branch", "-m", "fix", "fix2"]);
+        assert_eq!(
+            base_for(&repo, &created.path).base.as_deref(),
+            Some("refs/heads/release/2.0")
+        );
+
+        // Deleted, it falls back with a note.
+        git(&repo, &["branch", "-D", "release/2.0"]);
+        let base = base_for(&repo, &created.path);
+        assert_eq!(base.base.as_deref(), Some("main"));
+        assert_eq!(base.commit, resolve(&repo, "main"));
+        assert!(base.note.unwrap().contains("release/2.0 no longer exists"));
+
+        // Started from a commit id, nothing is recorded.
+        let commit = head_of(&repo, "main");
+        let from_commit = create_worktree(&repo, &home, "pinned", Some(&commit)).unwrap();
+        assert!(!recorded_bases(&repo).contains_key("pinned"));
+        let _ = from_commit;
+    }
+
+    #[test]
+    fn fetch_first_records_the_fresh_remote_branch_it_used() {
+        let (dir, repo) = repo();
+        let clone = clone_of(&repo, "clone");
+        // Someone pushes to main; the clone's local main is now behind.
+        empty_commit(&repo, "pushed by someone else");
+        let fresh = fresh_start(&clone, "feat", Some("main")).unwrap();
+        let created = fresh
+            .create_worktree(&clone, &dir.path().join("worktrees"), "feat")
+            .unwrap();
+        let base = base_for(&clone, &created.path);
+        assert_eq!(base.base.as_deref(), Some("refs/remotes/origin/main"));
+        assert_eq!(head_of(&created.path, "HEAD"), head_of(&repo, "main"));
+    }
+
+    #[test]
+    fn branches_made_elsewhere_use_the_reflog_then_the_project_base() {
+        let (_dir, repo) = repo();
+        git(&repo, &["branch", "dev"]);
+        // `git branch feat dev` says "Created from dev" in feat's reflog.
+        git(&repo, &["branch", "feat", "dev"]);
+        let feat = worktree_path(&repo, "feat");
+        add_worktree(&repo, &feat, "feat", None).unwrap();
+        assert!(!recorded_bases(&repo).contains_key("feat"));
+        assert_eq!(
+            base_for(&repo, &feat).base.as_deref(),
+            Some("refs/heads/dev")
+        );
+
+        // Made from a commit: nothing to go on, so the project's base.
+        let commit = head_of(&repo, "main");
+        git(&repo, &["branch", "loose", &commit]);
+        let loose = worktree_path(&repo, "loose");
+        add_worktree(&repo, &loose, "loose", None).unwrap();
+        let base = base_for(&repo, &loose);
+        assert_eq!(base.base.as_deref(), Some("main"));
+        assert_eq!(base.note, None);
+
+        // The main worktree, on main itself, is compared with main.
+        assert_eq!(base_for(&repo, &repo).base.as_deref(), Some("main"));
+
+        git(&repo, &["worktree", "remove", feat.to_str().unwrap()]);
+        git(&repo, &["branch", "-D", "feat"]);
+        git(&repo, &["branch", "feat", "main"]);
+        add_worktree(&repo, &feat, "feat", None).unwrap();
+        assert_eq!(
+            base_for(&repo, &feat).base.as_deref(),
+            Some("refs/heads/main")
+        );
+    }
+
+    #[test]
+    fn reftable_sources_follow_recreated_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        // Older Git versions don't support reftable.
+        if run(
+            &root,
+            &["init", "-q", "-b", "main", "--ref-format=reftable"],
+        )
+        .is_err()
+        {
+            return;
+        }
+        git(&root, &["commit", "--allow-empty", "-qm", "first"]);
+        git(&root, &["branch", "release"]);
+        git(&root, &["branch", "feat", "release"]);
+        git(&root, &["switch", "-q", "feat"]);
+        let mut logs = Reflogs::default();
+        let read = |logs: &mut Reflogs| {
+            worktree_bases(
+                &root,
+                &list_worktrees(&root).unwrap(),
+                None,
+                Some(&root.join(".git")),
+                logs,
+            )[&root]
+                .base
+                .clone()
+        };
+        assert_eq!(read(&mut logs).as_deref(), Some("refs/heads/release"));
+        assert!(logs.manifest.is_some());
+        assert_eq!(read(&mut logs).as_deref(), Some("refs/heads/release"));
+        git(&root, &["switch", "-q", "main"]);
+        git(&root, &["branch", "-D", "feat"]);
+        git(&root, &["branch", "feat", "main"]);
+        git(&root, &["switch", "-q", "feat"]);
+        assert_eq!(read(&mut logs).as_deref(), Some("refs/heads/main"));
+    }
+
+    #[test]
+    fn reflog_entries_that_name_no_branch_are_ignored() {
+        let (_dir, repo) = repo();
+        git(&repo, &["branch", "a"]);
+        let commit = head_of(&repo, "main");
+        git(&repo, &["branch", "c", &commit]);
+        git(&repo, &["branch", "b", "a"]);
+        let mut logs = Reflogs::default();
+        let branches = ["b".into(), "c".into()];
+        logs.refresh(&repo, &branches, Some(vec![1]));
+        assert_eq!(logs.sources["c"], None);
+        assert_eq!(logs.sources["b"].as_deref(), Some("a"));
+        git(&repo, &["branch", "-D", "b"]);
+        git(&repo, &["branch", "b", "main"]);
+        logs.refresh(&repo, &branches, Some(vec![2]));
+        assert_eq!(logs.sources["b"].as_deref(), Some("main"));
+    }
+
     #[test]
     fn fetch_first_updates_a_remote_start() {
         let (_dir, repo) = repo();
@@ -2455,7 +3107,8 @@ pub mod tests {
         assert_eq!(fresh.note, None);
         let path = fresh
             .create_worktree(&clone, &repo.with_file_name("worktrees"), "feat")
-            .unwrap();
+            .unwrap()
+            .path;
         assert_eq!(head_of(&path, "HEAD"), head_of(&repo, "main"));
     }
 
@@ -2473,7 +3126,8 @@ pub mod tests {
 
         let path = fresh
             .create_worktree(&clone, &dir.path().join("worktrees"), "feat")
-            .unwrap();
+            .unwrap()
+            .path;
         assert_eq!(head_of(&path, "HEAD"), base);
         assert!(resolve(&path, "@{upstream}").is_none());
     }
@@ -2523,6 +3177,7 @@ pub mod tests {
             fresh,
             FreshStart {
                 start: Some(head_of(&clone, "main")),
+                base: Some("refs/heads/main".into()),
                 checkout: Checkout::New,
                 note: None
             }
@@ -2678,7 +3333,7 @@ pub mod tests {
                 .contains("tracking origin/dev")
         );
         let home = repo.with_file_name("worktrees");
-        let path = fresh.create_worktree(&clone, &home, "dev").unwrap();
+        let path = fresh.create_worktree(&clone, &home, "dev").unwrap().path;
         assert_eq!(head_of(&path, "HEAD"), head_of(&repo, "dev"));
         let upstream = run(&path, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap();
         assert_eq!(upstream.trim(), "origin/dev");
@@ -2740,7 +3395,7 @@ pub mod tests {
                 .contains("tracking origin/alias")
         );
         let home = repo.with_file_name("worktrees");
-        let path = fresh.create_worktree(&clone, &home, "dev").unwrap();
+        let path = fresh.create_worktree(&clone, &home, "dev").unwrap().path;
         assert_eq!(head_of(&path, "HEAD"), head_of(&repo, "dev"));
         let upstream = run(&path, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap();
         assert_eq!(upstream.trim(), "origin/alias");
@@ -3000,7 +3655,8 @@ pub mod tests {
             command(&repo).args(["show", "HEAD:README.md"]),
             &[],
             3,
-            &mut |line, cut| lines.push((line.to_vec(), cut)),
+            false,
+            &mut |line, cut, _| lines.push((line.to_vec(), cut)),
         )
         .unwrap();
         assert_eq!(lines, [(b"hel".to_vec(), true)]);
@@ -3011,10 +3667,14 @@ pub mod tests {
             command(&repo).args(["show", "HEAD:long.txt"]),
             &[],
             100,
-            &mut |line, cut| lines.push((line.len(), cut)),
+            true,
+            &mut |line, cut, hash| lines.push((line.len(), cut, hash)),
         )
         .unwrap();
-        assert_eq!(lines, [(100, true), (5, false)]);
+        // The cut line's hash is of all of it.
+        let whole = crate::text::fnv1a(crate::text::FNV_START, "x".repeat(10_000).as_bytes());
+        let short = crate::text::fnv1a(crate::text::FNV_START, b"short");
+        assert_eq!(lines, [(100, true, whole), (5, false, short)]);
     }
 
     #[test]

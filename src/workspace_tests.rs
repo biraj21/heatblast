@@ -60,7 +60,8 @@ fn selected_terminals(
     })
 }
 
-/// The worktree's tabs, one letter each: Terminal, Editor, Changes.
+/// The worktree's tabs, one letter each: Terminal, Editor, Changes, and
+/// the review Since the base.
 fn tab_kinds(workspace: &Entity<Workspace>, worktree: &Path, cx: &mut VisualTestContext) -> String {
     workspace.read_with(cx, |w, _| {
         w.sessions[worktree]
@@ -69,7 +70,8 @@ fn tab_kinds(workspace: &Entity<Workspace>, worktree: &Path, cx: &mut VisualTest
             .map(|item| match item {
                 Item::Terminal { .. } => 'T',
                 Item::Editor(_) => 'E',
-                Item::Changes => 'C',
+                Item::Local => 'C',
+                Item::Since => 'S',
             })
             .collect()
     })
@@ -589,25 +591,291 @@ async fn changes_show_as_a_tree_whose_folders_open_and_close(cx: &mut TestAppCon
         w.select(worktree.clone(), window, cx);
         w.show_panel(Panel::Changes, window, cx);
     });
+    // The Changes part's tree rows: folders and files.
     let rows = |cx: &mut VisualTestContext| {
         workspace.read_with(cx, |w, _| {
-            let diff = &w.sessions.get(&worktree)?.diff;
-            diff.loaded.then(|| diff.tree.len())
+            let session = w.sessions.get(&worktree)?;
+            session.local.loaded.then(|| {
+                session
+                    .scm
+                    .rows
+                    .iter()
+                    .filter(|row| {
+                        matches!(
+                            row,
+                            scm_panel::PanelRow::Folder { .. } | scm_panel::PanelRow::File { .. }
+                        )
+                    })
+                    .count()
+            })
         })
     };
     // src/, ui/, button.rs, lib.rs
     wait_for(&mut cx, "the tree", |cx| rows(cx) == Some(4));
 
     workspace.update(&mut cx, |w, cx| {
-        w.toggle_change_folder(&worktree, "src".into(), cx)
+        w.toggle_scm_folder(&worktree, crate::scm::Section::Unstaged, "src".into(), cx)
     });
     assert_eq!(rows(&mut cx), Some(1));
 
     // Asking to see a file inside a closed folder opens the folders above it.
     workspace.update_in(&mut cx, |w, window, cx| {
-        w.open_changes(&worktree, Some("src/ui/button.rs".into()), window, cx)
+        w.open_review(
+            &worktree,
+            Review::Local,
+            Some(("src/ui/button.rs".into(), false)),
+            window,
+            cx,
+        )
     });
     wait_for(&mut cx, "the folders to open", |cx| rows(cx) == Some(4));
+}
+
+/// The staged and unstaged files' names, once read and with nothing
+/// pending.
+fn local_parts(
+    workspace: &Entity<Workspace>,
+    worktree: &Path,
+    cx: &mut VisualTestContext,
+) -> Option<(Vec<String>, Vec<String>)> {
+    workspace.read_with(cx, |w, _| {
+        let session = w.sessions.get(worktree)?;
+        let local = &session.local;
+        let names = |files: &[FileDiff]| files.iter().map(|f| f.label()).collect::<Vec<_>>();
+        (local.loaded && !session.scm.running && !session.diff.loading).then(|| {
+            (
+                names(&local.files[..local.staged]),
+                names(&local.files[local.staged..]),
+            )
+        })
+    })
+}
+
+#[gpui::test]
+async fn the_changes_panel_stages_unstages_and_discards(cx: &mut TestAppContext) {
+    use scm_panel::{Part, Target, Verb};
+    let (dir, root) = repo();
+    fs::write(root.join("README.md"), "hello\nmore\n").unwrap();
+    fs::write(root.join("new.txt"), "new\n").unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let worktree = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(worktree.clone(), window, cx);
+        w.show_panel(Panel::Changes, window, cx);
+    });
+    let parts = |cx: &mut VisualTestContext| local_parts(&workspace, &worktree, cx);
+    let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let both = |staged: &[&str], unstaged: &[&str]| Some((strings(staged), strings(unstaged)));
+    wait_for(&mut cx, "the changes", |cx| {
+        parts(cx) == both(&[], &["new.txt", "README.md"])
+    });
+    workspace.read_with(&cx, |w, _| {
+        let session = &w.sessions[&worktree];
+        assert_eq!(session.diff.since(), "main");
+        let headers: Vec<_> = session
+            .scm
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                scm_panel::PanelRow::Header(part) => Some(*part),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers, [Part::Unstaged, Part::Since]);
+    });
+
+    // Staging one file: pending at once, then staged.
+    let act = |cx: &mut VisualTestContext, part: Part, target: Target, verb: Verb| {
+        workspace.update_in(cx, |w, window, cx| {
+            w.act(&worktree, part, target, verb, window, cx)
+        });
+    };
+    act(
+        &mut cx,
+        Part::Unstaged,
+        Target::File("new.txt".into()),
+        Verb::Stage,
+    );
+    workspace.read_with(&cx, |w, _| {
+        assert!(
+            w.sessions[&worktree]
+                .scm
+                .is_pending(Part::Unstaged, Path::new("new.txt"))
+        );
+    });
+    wait_for(&mut cx, "new.txt staged", |cx| {
+        parts(cx) == both(&["new.txt"], &["README.md"])
+    });
+    workspace.read_with(&cx, |w, _| {
+        let session = &w.sessions[&worktree];
+        assert!(!session.scm.is_pending(Part::Unstaged, Path::new("new.txt")));
+        assert!(
+            session
+                .scm
+                .rows
+                .contains(&scm_panel::PanelRow::Header(Part::Staged))
+        );
+    });
+
+    act(&mut cx, Part::Unstaged, Target::All, Verb::Stage);
+    wait_for(&mut cx, "everything staged", |cx| {
+        parts(cx) == both(&["new.txt", "README.md"], &[])
+    });
+    act(&mut cx, Part::Staged, Target::All, Verb::Unstage);
+    wait_for(&mut cx, "everything unstaged", |cx| {
+        parts(cx) == both(&[], &["new.txt", "README.md"])
+    });
+
+    // Discarding asks first, then puts the file back as it was.
+    act(
+        &mut cx,
+        Part::Unstaged,
+        Target::File("README.md".into()),
+        Verb::Discard,
+    );
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Discard Changes");
+    wait_for(&mut cx, "README.md discarded", |cx| {
+        parts(cx) == both(&[], &["new.txt"])
+    });
+    assert_eq!(
+        fs::read_to_string(root.join("README.md")).unwrap(),
+        "hello\n"
+    );
+    // A new file goes to the Trash; Cancel leaves it.
+    act(
+        &mut cx,
+        Part::Unstaged,
+        Target::File("new.txt".into()),
+        Verb::Discard,
+    );
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert!(root.join("new.txt").exists());
+    act(
+        &mut cx,
+        Part::Unstaged,
+        Target::File("new.txt".into()),
+        Verb::Discard,
+    );
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Move to Trash");
+    wait_for(&mut cx, "new.txt trashed", |cx| parts(cx) == both(&[], &[]));
+    assert!(!root.join("new.txt").exists());
+
+    // A hunk, staged from the Changes tab that Cmd-Shift-G opens.
+    let lines: String = (0..30).map(|i| format!("line {i}\n")).collect();
+    fs::write(root.join("f.txt"), &lines).unwrap();
+    run_git(&root, &["add", "f.txt"]);
+    run_git(&root, &["commit", "-qm", "f"]);
+    let edited = lines
+        .replace("line 1\n", "one\n")
+        .replace("line 25\n", "twenty-five\n");
+    fs::write(root.join("f.txt"), &edited).unwrap();
+    cx.dispatch_action(ShowChanges);
+    wait_for(&mut cx, "the edit", |cx| parts(cx) == both(&[], &["f.txt"]));
+    workspace.read_with(&cx, |w, _| {
+        let session = &w.sessions[&worktree];
+        assert!(matches!(session.active_item(), Some(Item::Local)));
+        assert_eq!(session.local.files[0].hunks.len(), 2);
+        assert!(matches!(
+            session.local.rows[0],
+            Row::Section(crate::scm::Section::Unstaged, 0)
+        ));
+    });
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.act_on_hunk(&worktree, 0, 1, crate::scm::HunkAction::Stage, window, cx)
+    });
+    wait_for(&mut cx, "one hunk staged", |cx| {
+        parts(cx) == both(&["f.txt"], &["f.txt"])
+    });
+    let staged = run_git_output(&root, &["diff", "--cached"]);
+    assert!(
+        staged.contains("+twenty-five") && !staged.contains("+one"),
+        "{staged}"
+    );
+    workspace.read_with(&cx, |w, _| {
+        let local = &w.sessions[&worktree].local;
+        // Both headings now, and the staged one first.
+        let sections: Vec<_> = local
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Section(section, _) => Some(*section),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sections,
+            [crate::scm::Section::Staged, crate::scm::Section::Unstaged]
+        );
+        // One file in both parts counts once in the tab.
+        assert_eq!(w.sessions[&worktree].scm.changed_files, 1);
+    });
+
+    // Lines picked: a click, then Shift-click to the other end.
+    let changed = workspace.read_with(&cx, |w, _| {
+        let local = &w.sessions[&worktree].local;
+        assert_eq!(local.staged, 1);
+        local.files[1].hunks[0]
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| matches!(l.kind, LineKind::Added | LineKind::Removed))
+            .map(|(ix, _)| ix)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(changed.len(), 2, "-line 1 and +one");
+    workspace.update(&mut cx, |w, cx| {
+        w.pick_line(&worktree, 1, 0, changed[0], false, cx);
+        w.pick_line(&worktree, 1, 0, changed[1], true, cx);
+        // Context isn't picked, and a pick is one hunk's.
+        w.pick_line(&worktree, 1, 0, 0, false, cx);
+    });
+    let picked = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| {
+            let session = &w.sessions[&worktree];
+            session
+                .scm
+                .picked_in(&session.local, 1, 0)
+                .map(|p| p.lines.iter().copied().collect::<Vec<_>>())
+        })
+    };
+    assert_eq!(picked(&mut cx), Some(changed.clone()));
+    // Discarding them asks first; Cancel keeps the pick and the file.
+    let discard = |cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |w, window, cx| {
+            w.act_on_hunk(&worktree, 1, 0, crate::scm::HunkAction::Discard, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+    };
+    discard(&mut cx);
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert_eq!(fs::read_to_string(root.join("f.txt")).unwrap(), edited);
+    assert_eq!(picked(&mut cx), Some(changed.clone()));
+    discard(&mut cx);
+    cx.simulate_prompt_answer("Discard 2 Lines");
+    wait_for(&mut cx, "the picked lines discarded", |cx| {
+        parts(cx) == both(&["f.txt"], &[])
+    });
+    assert_eq!(
+        fs::read_to_string(root.join("f.txt")).unwrap(),
+        lines.replace("line 25\n", "twenty-five\n")
+    );
+    assert_eq!(picked(&mut cx), None);
+}
+
+fn run_git_output(dir: &Path, args: &[&str]) -> String {
+    crate::git::run(dir, args).unwrap()
 }
 
 #[gpui::test]
@@ -639,6 +907,7 @@ async fn big_files_wait_behind_show_diff(cx: &mut TestAppContext) {
                         Row::Hunk(..) => 'H',
                         Row::Line(..) => 'L',
                         Row::Hidden(_) => 'X',
+                        Row::Section(..) => 'S',
                     })
                     .collect::<String>()
             })
@@ -654,7 +923,7 @@ async fn big_files_wait_behind_show_diff(cx: &mut TestAppContext) {
     });
 
     workspace.update(&mut cx, |w, cx| {
-        w.toggle_file_diff(&worktree, "big.lock".into(), cx)
+        w.toggle_file_diff(&worktree, Review::Since, "big.lock".into(), cx)
     });
     wait_for(&mut cx, "the big file", |cx| {
         rows(cx).is_some_and(|rows| rows.len() > 3000)
@@ -875,7 +1144,7 @@ async fn the_file_tree_shows_the_worktree_as_it_changes(cx: &mut TestAppContext)
             session.showing_changes() && session.diff.loaded && session.diff.reveal.is_none()
         })
     });
-    assert_eq!(tab_kinds(&workspace, &worktree, &mut cx), "ECE");
+    assert_eq!(tab_kinds(&workspace, &worktree, &mut cx), "ESE");
     assert_eq!(saved(&mut cx), Panel::Changes);
 }
 
@@ -1193,10 +1462,10 @@ async fn tabs_dialogs_and_vanished_worktrees_behave(cx: &mut TestAppContext) {
     }
     cx.run_until_parked();
 
-    // Closing one worktree's Changes tab leaves the other's.
+    // Closing one worktree's review tab leaves the other's.
     workspace.update_in(&mut cx, |w, window, cx| w.close_item(&main, 0, window, cx));
     assert_eq!(tab_kinds(&workspace, &main, &mut cx), "");
-    assert_eq!(tab_kinds(&workspace, &other, &mut cx), "C");
+    assert_eq!(tab_kinds(&workspace, &other, &mut cx), "S");
 
     // The Changes tab hidden behind a file while an agent works, then shown
     // by closing the file: it shows what changed meanwhile.
@@ -1222,7 +1491,7 @@ async fn tabs_dialogs_and_vanished_worktrees_behave(cx: &mut TestAppContext) {
     });
     cx.dispatch_action(CloseTab);
     cx.run_until_parked();
-    assert_eq!(tab_kinds(&workspace, &other, &mut cx), "C");
+    assert_eq!(tab_kinds(&workspace, &other, &mut cx), "S");
 
     // Closing the dialog before the worktree is made, as during a slow
     // fetch, cancels it: nothing is made, and the dialog open now is left
@@ -1882,7 +2151,7 @@ fn tabs_move_and_close_like_other_editors() {
     // Indices only, so one kind of tab stands for any.
     let mut session = Session::new();
     for _ in 0..4 {
-        session.items.push(Item::Changes);
+        session.items.push(Item::Since);
     }
     session.active = 1;
     // Dragging the shown tab keeps it shown.
@@ -1910,9 +2179,9 @@ fn tabs_move_and_close_like_other_editors() {
     session.remove(0);
     assert!(session.items.is_empty());
     // A new tab goes after the shown one.
-    session.items = vec![Item::Changes, Item::Changes];
+    session.items = vec![Item::Since, Item::Local];
     session.active = 0;
-    assert_eq!(session.insert(Item::Changes), 1);
+    assert_eq!(session.insert(Item::Since), 1);
 }
 
 #[gpui::test]
@@ -1977,7 +2246,7 @@ fn bare_locked_and_vanished_worktrees_load_without_errors() {
         git::main_worktree(&work).unwrap(),
         bare.canonicalize().unwrap()
     );
-    let state = load_project(&bare, None).unwrap();
+    let state = load_project(&bare, None, &mut git::Reflogs::default()).unwrap();
     assert_eq!(state.base.as_deref(), Some("main"));
     let paths: Vec<_> = state
         .worktrees
@@ -2005,7 +2274,7 @@ fn bare_locked_and_vanished_worktrees_load_without_errors() {
     let gone = git::tests::worktree_path(&repo, "gone");
     git::add_worktree(&repo, &gone, "gone", Some("main")).unwrap();
     fs::remove_dir_all(&gone).unwrap();
-    let state = load_project(&repo, None).unwrap();
+    let state = load_project(&repo, None, &mut git::Reflogs::default()).unwrap();
     let find = |name: &str| {
         state
             .worktrees
@@ -2024,7 +2293,13 @@ fn bare_locked_and_vanished_worktrees_load_without_errors() {
     assert!(!format!("{error:#}").is_empty());
     // And it can still be removed.
     git::remove_worktree(&repo, &find("gone").path, false).unwrap();
-    assert_eq!(load_project(&repo, None).unwrap().worktrees.len(), 2);
+    assert_eq!(
+        load_project(&repo, None, &mut git::Reflogs::default())
+            .unwrap()
+            .worktrees
+            .len(),
+        2
+    );
 }
 
 #[test]
@@ -2484,6 +2759,54 @@ fn screenshots() {
     wait(&mut cx, 800);
     shoot(&mut cx, "2-changes");
 
+    // Something staged, something not, and a new file: the Changes tab.
+    fs::write(
+        sync.join("src/queue.ts"),
+        "export const queue: string[] = [];\n",
+    )
+    .unwrap();
+    run_git(&sync, &["add", "src/queue.ts"]);
+    fs::write(
+        sync.join("notes.md"),
+        "# Notes\n\nSync merges both sides.\n",
+    )
+    .unwrap();
+    update(&mut cx, &mut |w, window, cx| {
+        w.open_review(&sync, Review::Local, None, window, cx);
+        w.load_diff(&sync, cx);
+    });
+    wait(&mut cx, 800);
+    shoot(&mut cx, "2-changes-local");
+    // Over a row of the panel: its buttons.
+    mouse_to(&mut cx, 1100., 150.);
+    wait(&mut cx, 200);
+    shoot(&mut cx, "2-changes-panel-hover");
+    // Two lines of sync.ts picked, to take on their own.
+    update(&mut cx, &mut |w, _, cx| {
+        let local = &w.sessions[&sync].local;
+        let Some(f) = local
+            .files
+            .iter()
+            .position(|f| f.path == Path::new("src/sync.ts"))
+        else {
+            return;
+        };
+        let changed: Vec<usize> = local.files[f].hunks[0]
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| matches!(l.kind, LineKind::Added | LineKind::Removed))
+            .map(|(ix, _)| ix)
+            .collect();
+        for &l in changed.iter().take(1).chain(changed.iter().skip(2).take(1)) {
+            w.pick_line(&sync, f, 0, l, false, cx);
+        }
+    });
+    wait(&mut cx, 200);
+    shoot(&mut cx, "2-changes-picked");
+    mouse_to(&mut cx, 700., 600.);
+    wait(&mut cx, 100);
+
     update(&mut cx, &mut |w, window, cx| {
         w.open_settings(root.clone(), window, cx);
     });
@@ -2527,6 +2850,50 @@ fn screenshots() {
     shoot(&mut cx, "5-nothing-selected");
 }
 
+/// Times reading the CHANGES panel on a big repository: the old review
+/// alone against the panel's one read (status, staged, unstaged and the
+/// review, on one index copy). Point `HEATBLAST_BENCH_REPO` at one; it's
+/// only read.
+#[test]
+#[ignore = "measures; needs HEATBLAST_BENCH_REPO"]
+fn bench_changes_panel() {
+    let Some(repo) = std::env::var_os("HEATBLAST_BENCH_REPO").map(PathBuf::from) else {
+        return;
+    };
+    let median = |mut times: Vec<Duration>| {
+        times.sort();
+        times[times.len() / 2].as_secs_f64() * 1000.
+    };
+    let base = git::detect_base(&repo);
+    let none = HashSet::new();
+    let (mut review, mut panel) = (vec![], vec![]);
+    let mut counts = (0, 0, 0);
+    for _ in 0..7 {
+        let started = Instant::now();
+        diff::collect(&repo, base.as_deref(), &none, diff::Limits::DEFAULT).unwrap();
+        review.push(started.elapsed());
+        let started = Instant::now();
+        let read =
+            crate::scm::read(&repo, base.as_deref(), &none, &none, diff::Limits::DEFAULT).unwrap();
+        panel.push(started.elapsed());
+        counts = (
+            read.local.staged,
+            read.local.files.len() - read.local.staged,
+            read.since.unwrap().files.len(),
+        );
+    }
+    println!(
+        "{}: review alone {:.1} ms, whole panel {:.1} ms ({} staged, {} unstaged, {} since {:?})",
+        crate::paths::display(&repo),
+        median(review),
+        median(panel),
+        counts.0,
+        counts.1,
+        counts.2,
+        base
+    );
+}
+
 /// Times refreshing a big project: the list of worktrees, then each
 /// worktree's changes, one after another and through the app's queue's
 /// parallelism. Point `HEATBLAST_BENCH_REPO` at one.
@@ -2540,13 +2907,13 @@ fn bench_refresh() {
         times.sort();
         times[times.len() / 2].as_secs_f64() * 1000.
     };
-    let state = load_project(&repo, None).unwrap();
+    let state = load_project(&repo, None, &mut git::Reflogs::default()).unwrap();
     let paths: Vec<PathBuf> = state.worktrees.iter().map(|w| w.path.clone()).collect();
     let (mut list, mut one, mut serial, mut parallel, mut ignored) =
         (vec![], vec![], vec![], vec![], vec![]);
     for _ in 0..5 {
         let started = Instant::now();
-        load_project(&repo, None).unwrap();
+        load_project(&repo, None, &mut git::Reflogs::default()).unwrap();
         list.push(started.elapsed());
 
         let started = Instant::now();
@@ -2785,8 +3152,8 @@ fn bench_huge_diff() {
     for i in 0..100 {
         update(&mut cx, &mut |w, _, _| {
             w.sessions[&worktree]
-                .diff
-                .files_scroll
+                .scm
+                .scroll
                 .scroll_to_item_strict(files * i / 100, ScrollStrategy::Top)
         });
         frames.push(draw(&mut cx));
@@ -2877,4 +3244,596 @@ fn new_worktree_dialog_screenshots() {
             .save(out.join(format!("new-worktree-{name}.png")))
             .unwrap();
     }
+}
+
+fn screen(terminal: &Entity<TerminalView>, cx: &mut VisualTestContext) -> String {
+    terminal.read_with(cx, |t, _| t.screen_text())
+}
+
+fn load_project_and_saves(
+    workspace: &Entity<Workspace>,
+    root: &Path,
+    cx: &mut VisualTestContext,
+) -> PathBuf {
+    if workspace.read_with(cx, |w, _| w.project(root).is_none()) {
+        workspace.update(cx, |w, cx| w.insert_project(root.to_path_buf(), cx));
+    }
+    wait_for(cx, "the project and saved terminals to load", |cx| {
+        workspace.read_with(cx, |w, _| {
+            w.saves.is_loaded() && w.project(root).is_some_and(|p| p.loaded)
+        })
+    });
+    workspace.read_with(cx, |w, _| {
+        w.project(root).unwrap().worktrees[0].entry.path.clone()
+    })
+}
+
+#[gpui::test]
+async fn terminals_come_back_after_a_restart(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::create_dir(root.join("sub")).unwrap();
+    let config_path = dir.path().join("config.json");
+    let (window, mut first) = open(cx, config_path.clone());
+    let workspace = window.root(&mut first).unwrap();
+    let worktree = load_project_and_saves(&workspace, &root, &mut first);
+    workspace.update_in(&mut first, |w, window, cx| {
+        w.select(worktree.clone(), window, cx)
+    });
+
+    // Two terminals: the first moves into a folder and prints something.
+    first.dispatch_action(NewTerminal);
+    first.simulate_keystrokes("c d space s u b enter");
+    first.simulate_keystrokes("e c h o space m a r k e r - $ ( ( 6 * 7 ) ) enter");
+    let terminal = selected_terminals(&workspace, &mut first).remove(0);
+    wait_for(&mut first, "the marker", |cx| {
+        screen(&terminal, cx).lines().any(|l| l == "marker-42")
+    });
+    wait_for(&mut first, "the shell to be in sub", |cx| {
+        terminal
+            .read_with(cx, |t, _| t.current_dir())
+            .is_some_and(|d| d.ends_with("sub"))
+    });
+    first.dispatch_action(NewTerminal);
+    first.dispatch_action(ActivateTab(0));
+    let file = workspace.read_with(&first, |w, _| {
+        crate::saved_terminals::file(w.saves.folder(), &worktree)
+    });
+    workspace.update(&mut first, |w, cx| w.save_terminals(true, cx));
+    assert!(file.exists());
+    // Nothing changed, so nothing is written again.
+    let written = fs::metadata(&file).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    workspace.update(&mut first, |w, cx| w.save_terminals(true, cx));
+    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), written);
+    first.update(|window, _| window.remove_window());
+    first.run_until_parked();
+
+    // Started again: both come back when the worktree is selected, the
+    // first one shown, in its folder, with its lines above the new prompt.
+    let (window, mut second) = open(cx, config_path.clone());
+    let workspace = window.root(&mut second).unwrap();
+    let worktree = load_project_and_saves(&workspace, &root, &mut second);
+    assert!(selected_terminals(&workspace, &mut second).is_empty());
+    workspace.update_in(&mut second, |w, window, cx| {
+        w.select(worktree.clone(), window, cx)
+    });
+    wait_for(&mut second, "two restored shells", |cx| {
+        selected_terminals(&workspace, cx).len() == 2
+    });
+    let terminals = selected_terminals(&workspace, &mut second);
+    assert_eq!(terminals.len(), 2);
+    workspace.read_with(&second, |w, _| {
+        let session = &w.sessions[&worktree];
+        assert_eq!(session.active, 0);
+        let numbers: Vec<usize> = session
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Terminal { number, .. } => Some(*number),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(numbers, [1, 2]);
+        assert_eq!(session.terminals_opened, 2);
+    });
+    let restored = screen(&terminals[0], &mut second);
+    assert!(restored.lines().any(|l| l == "marker-42"), "{restored}");
+    assert!(restored.contains("[Restored · "), "{restored}");
+    second.simulate_keystrokes("p w d enter");
+    wait_for(&mut second, "pwd to print sub", |cx| {
+        screen(&terminals[0], cx)
+            .lines()
+            .any(|l| l.ends_with("/sub"))
+    });
+    // A third terminal is numbered after them.
+    second.dispatch_action(NewTerminal);
+    workspace.read_with(&second, |w, _| {
+        assert_eq!(w.sessions[&worktree].terminals_opened, 3)
+    });
+
+    // Closing every terminal removes the file.
+    wait_for(&mut second, "the shells to be idle", |cx| {
+        selected_terminals(&workspace, cx)
+            .iter()
+            .all(|t| t.read_with(cx, |t, _| !t.has_running_process()))
+    });
+    for _ in 0..3 {
+        second.dispatch_action(CloseTab);
+    }
+    wait_for(&mut second, "the terminals to close", |cx| {
+        selected_terminals(&workspace, cx).is_empty()
+    });
+    workspace.update(&mut second, |w, cx| w.save_terminals(true, cx));
+    assert!(!file.exists());
+}
+
+#[gpui::test]
+async fn saved_terminals_are_left_alone_until_visited_and_pruned_once_gone(
+    cx: &mut TestAppContext,
+) {
+    use crate::saved_terminals::{self as saved, SavedTerminal, SavedWorktree};
+    let (dir, root) = repo();
+    let config_path = dir.path().join("config.json");
+    let folder = saved::folder(&config_path);
+    let main = root.canonicalize().unwrap();
+    let saved_for = |path: &Path, project: &Path, cwd: Option<PathBuf>| SavedWorktree {
+        version: saved::VERSION,
+        path: path.to_path_buf(),
+        project: project.to_path_buf(),
+        saved_at: 1_797_000_000,
+        shown: None,
+        terminals: vec![SavedTerminal {
+            number: 4,
+            cwd,
+            lines: "\x1b[0;32mold output\x1b[0m\r\n".into(),
+            running: None,
+        }],
+    };
+    // The main worktree, whose terminal was in a folder since deleted; a
+    // worktree of this project that's gone; and one of another project.
+    saved::save(&folder, &saved_for(&main, &main, Some(main.join("gone")))).unwrap();
+    let missing = dir.path().join("missing-worktree");
+    saved::save(&folder, &saved_for(&missing, &main, None)).unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    saved::save(&folder, &saved_for(&elsewhere, Path::new("/other"), None)).unwrap();
+    let before = fs::read(saved::file(&folder, &main)).unwrap();
+
+    let (window, mut cx) = open(cx, config_path.clone());
+    let workspace = window.root(&mut cx).unwrap();
+    let worktree = load_project_and_saves(&workspace, &root, &mut cx);
+    assert!(same_path(&worktree, &main));
+    let worktree = main.clone();
+
+    // Once the project loads, the gone worktree's file goes; the other
+    // project's stays, since that project never loaded here.
+    wait_for(&mut cx, "the gone worktree's file to go", |_| {
+        !saved::file(&folder, &missing).exists()
+    });
+    assert!(saved::file(&folder, &elsewhere).exists());
+
+    // Not visited: saving leaves its file as it was.
+    workspace.update(&mut cx, |w, cx| w.save_terminals(true, cx));
+    assert_eq!(fs::read(saved::file(&folder, &main)).unwrap(), before);
+
+    // A focus change during restoration belongs to the user.
+    let other = workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(worktree.clone(), window, cx);
+        let other = cx.focus_handle();
+        window.focus(&other, cx);
+        other
+    });
+    wait_for(&mut cx, "restored shell", |cx| {
+        !selected_terminals(&workspace, cx).is_empty()
+    });
+    let terminal = selected_terminals(&workspace, &mut cx).remove(0);
+    let shown = screen(&terminal, &mut cx);
+    assert!(cx.update(|window, _| other.is_focused(window)));
+    assert!(shown.contains("old output"), "{shown}");
+    assert!(
+        shown.contains("gone, so this starts in the worktree's folder"),
+        "{shown}"
+    );
+    wait_for(&mut cx, "the shell to start in the worktree", |cx| {
+        terminal
+            .read_with(cx, |t, _| t.current_dir())
+            .is_some_and(|d| same_path(&d, &main))
+    });
+    workspace.read_with(&cx, |w, _| {
+        assert_eq!(w.sessions[&worktree].terminals_opened, 4)
+    });
+}
+
+#[gpui::test]
+async fn tampered_lines_are_not_shown(cx: &mut TestAppContext) {
+    use crate::saved_terminals::{self as saved, SavedTerminal, SavedWorktree};
+    let (dir, root) = repo();
+    let config_path = dir.path().join("config.json");
+    let main = root.canonicalize().unwrap();
+    let worktree = SavedWorktree {
+        version: saved::VERSION,
+        path: main.clone(),
+        project: main.clone(),
+        saved_at: 1_797_000_000,
+        shown: Some(0),
+        terminals: vec![SavedTerminal {
+            number: 1,
+            cwd: None,
+            // Asks the terminal where its cursor is, which would type the
+            // answer into the shell.
+            lines: "evil\x1b[6n\r\n".into(),
+            running: None,
+        }],
+    };
+    saved::save(&saved::folder(&config_path), &worktree).unwrap();
+    let (window, mut cx) = open(cx, config_path);
+    let workspace = window.root(&mut cx).unwrap();
+    load_project_and_saves(&workspace, &root, &mut cx);
+    workspace.update_in(&mut cx, |w, window, cx| w.select(main.clone(), window, cx));
+    wait_for(&mut cx, "restored shell", |cx| {
+        !selected_terminals(&workspace, cx).is_empty()
+    });
+    let terminal = selected_terminals(&workspace, &mut cx).remove(0);
+    let shown = screen(&terminal, &mut cx);
+    assert!(!shown.contains("evil"), "{shown}");
+    assert!(shown.contains("[Restored · "), "{shown}");
+}
+
+#[gpui::test]
+async fn what_was_running_is_saved_and_typed_back(cx: &mut TestAppContext) {
+    use crate::agents::Running;
+    use crate::saved_terminals as saved;
+    let (dir, root) = repo();
+    let config_path = dir.path().join("config.json");
+    let (window, mut first) = open(cx, config_path.clone());
+    let workspace = window.root(&mut first).unwrap();
+    let worktree = load_project_and_saves(&workspace, &root, &mut first);
+    workspace.update_in(&mut first, |w, window, cx| {
+        w.select(worktree.clone(), window, cx)
+    });
+    first.dispatch_action(NewTerminal);
+    let terminal = selected_terminals(&workspace, &mut first).remove(0);
+    first.simulate_keystrokes(
+        "p e r l space - e space ' s l e e p space 3 0 ' space r e s t o r e d enter",
+    );
+    let want = Running::Command {
+        line: "perl -e 'sleep 30' restored".into(),
+    };
+    wait_for(&mut first, "perl to be in the foreground", |cx| {
+        terminal.update(cx, |t, _| t.running_to_save()) == Some(want.clone())
+    });
+    workspace.update(&mut first, |w, cx| w.save_terminals(true, cx));
+    let folder = saved::folder(&config_path);
+    let loaded = saved::load_all(&folder);
+    assert_eq!(loaded[&worktree].terminals[0].running, Some(want.clone()));
+    first.update(|window, _| window.remove_window());
+    first.run_until_parked();
+
+    // Restored: the note says what ran, and it's at the prompt, not running.
+    let (window, mut second) = open(cx, config_path);
+    let workspace = window.root(&mut second).unwrap();
+    let worktree = load_project_and_saves(&workspace, &root, &mut second);
+    workspace.update_in(&mut second, |w, window, cx| {
+        w.select(worktree.clone(), window, cx)
+    });
+    wait_for(&mut second, "restored shell", |cx| {
+        !selected_terminals(&workspace, cx).is_empty()
+    });
+    let terminal = selected_terminals(&workspace, &mut second).remove(0);
+    let typed = "perl -e 'sleep 30' restored";
+    wait_for(&mut second, "the command at the prompt", |cx| {
+        screen(&terminal, cx)
+            .lines()
+            .any(|l| l.ends_with(typed) && !l.starts_with(typed))
+    });
+    let shown = screen(&terminal, &mut second);
+    assert!(
+        shown.contains("perl -e 'sleep 30' restored was running]"),
+        "{shown}"
+    );
+    // Not run: the shell is still in the foreground.
+    std::thread::sleep(Duration::from_millis(300));
+    second.run_until_parked();
+    assert!(terminal.read_with(&second, |t, _| t.foreground().is_none()));
+    // Quitting again before Enter keeps it.
+    assert_eq!(
+        terminal.update(&mut second, |t, _| t.running_to_save()),
+        Some(want)
+    );
+}
+
+/// A process named `claude`, with its own Claude home, gets the transcript
+/// written since it started. The test binary stands in for Claude, linked
+/// as `claude`, since macOS hides its own programs' environment.
+#[cfg(unix)]
+#[gpui::test]
+async fn an_agents_session_is_found_from_its_files(cx: &mut TestAppContext) {
+    use crate::agents::{Agent, Running};
+    let (dir, root) = repo();
+    let config_path = dir.path().join("config.json");
+    let (window, mut cx) = open(cx, config_path);
+    let workspace = window.root(&mut cx).unwrap();
+    let worktree = load_project_and_saves(&workspace, &root, &mut cx);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(worktree.clone(), window, cx)
+    });
+    cx.dispatch_action(NewTerminal);
+    let terminal = selected_terminals(&workspace, &mut cx).remove(0);
+
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), bin.join("claude")).unwrap();
+    let home = dir.path().join("claude-home");
+    let command = format!(
+        "CLAUDE_CONFIG_DIR={} HEATBLAST_SLEEPER=1 {} --ignored --exact agents::tests::sleeper_for_tests\r",
+        shlex::try_quote(home.to_str().unwrap()).unwrap(),
+        shlex::try_quote(bin.join("claude").to_str().unwrap()).unwrap(),
+    );
+    wait_for(&mut cx, "the shell's line editor", |cx| {
+        terminal.read_with(cx, |t, _| t.is_ready_for_input())
+    });
+    terminal.read_with(&cx, |t, _| t.type_text(&command));
+    wait_for(&mut cx, "claude to be in the foreground", |cx| {
+        terminal.update(cx, |t, _| {
+            t.poll_foreground();
+            t.foreground()
+                .and_then(|f| f.running.as_ref())
+                .is_some_and(|r| {
+                    matches!(
+                        r,
+                        Running::Agent {
+                            agent: Agent::Claude,
+                            ..
+                        }
+                    )
+                })
+        })
+    });
+
+    // Its transcript, written after it started, in its project folder.
+    let cwd = terminal
+        .read_with(&cx, |t, _| t.foreground().map(|f| f.process.pid))
+        .and_then(crate::terminal::foreground::current_dir)
+        .unwrap();
+    let project = crate::agents::claude_project_dir(&home, &cwd).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    let id = "4f1e2d3c-1111-2222-3333-444455556666";
+    fs::write(project.join(format!("{id}.jsonl")), "{}\n").unwrap();
+
+    let done = workspace.read_with(&cx, |w, _| w.agent_watch.lookups_done);
+    workspace.update(&mut cx, |w, cx| w.watch_agents(cx));
+    wait_for(&mut cx, "the lookup", |cx| {
+        workspace.read_with(cx, |w, _| w.agent_watch.lookups_done > done)
+    });
+    assert_eq!(
+        terminal.update(&mut cx, |t, _| t.running_to_save()),
+        Some(Running::Agent {
+            agent: Agent::Claude,
+            session: Some(id.into()),
+            flags: Vec::new(),
+        })
+    );
+    terminal.read_with(&cx, |t, _| t.type_text("\x03"));
+}
+
+#[test]
+fn a_partial_file_keeps_its_section_when_scrolling_and_review_errors_stay_local() {
+    use scm_panel::PanelRow;
+    let mut session = Session::new();
+    let path = PathBuf::from("file");
+    let file = FileDiff::new(path.clone(), FileStatus::Modified);
+    session.local.files = Arc::new(vec![file.clone(), file]);
+    session.local.staged = 1;
+    let mut anchor = ScrollAnchor {
+        file: path,
+        staged: false,
+        row: 0,
+        within: px(0.),
+        row_height: px(20.),
+    };
+    assert_eq!(anchored_file(&session.local, &anchor), Some(1));
+    anchor.staged = true;
+    assert_eq!(anchored_file(&session.local, &anchor), Some(0));
+    session.diff.error = Some("comparison failed".into());
+    session.rebuild_panel();
+    for file in 0..2 {
+        assert!(
+            session
+                .scm
+                .rows
+                .contains(&PanelRow::File { file, depth: 0 })
+        );
+    }
+    assert!(
+        session
+            .scm
+            .rows
+            .contains(&PanelRow::Empty("comparison failed".into()))
+    );
+}
+
+#[gpui::test]
+async fn failed_shell_restore_survives_a_save(cx: &mut TestAppContext) {
+    use crate::saved_terminals as saved;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing");
+    let config = dir.path().join("config.json");
+    let folder = saved::folder(&config);
+    let tab = saved::SavedTerminal {
+        number: 2,
+        cwd: None,
+        running: None,
+        lines: "keep me".into(),
+    };
+    saved::save(
+        &folder,
+        &saved::SavedWorktree {
+            version: saved::VERSION,
+            path: path.clone(),
+            project: path.clone(),
+            saved_at: 0,
+            shown: Some(0),
+            terminals: vec![tab.clone()],
+        },
+    )
+    .unwrap();
+    let (window, mut cx) = open(cx, config);
+    let workspace = window.root(&mut cx).unwrap();
+    wait_for(&mut cx, "saves", |cx| {
+        workspace.read_with(cx, |w, _| w.saves.is_loaded())
+    });
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.restore_terminals(&path, window, cx);
+        w.save_terminals(true, cx);
+    });
+    assert_eq!(
+        saved::load_all(&folder)[&path].terminals.as_slice(),
+        std::slice::from_ref(&tab)
+    );
+    wait_for(&mut cx, "restore error", |cx| {
+        workspace.read_with(cx, |w, _| {
+            w.notice
+                .as_ref()
+                .is_some_and(|n| n.text.contains("Couldn't restore"))
+        })
+    });
+    workspace.update(&mut cx, |w, cx| w.save_terminals(true, cx));
+    assert_eq!(saved::load_all(&folder)[&path].terminals, [tab]);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.manage_failed_restores(&path, window, cx)
+    });
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert_eq!(workspace.read_with(&cx, |w, _| w.failed_restores(&path)), 1);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.manage_failed_restores(&path, window, cx)
+    });
+    cx.simulate_prompt_answer("Forget Saved Tabs");
+    wait_for(&mut cx, "explicitly forgotten tabs", |_| {
+        !saved::file(&folder, &path).exists()
+    });
+}
+
+#[gpui::test]
+async fn quitting_while_restoring_keeps_old_and_new_tabs(cx: &mut TestAppContext) {
+    use crate::saved_terminals as saved;
+    let (dir, root) = repo();
+    let config = dir.path().join("config.json");
+    let folder = saved::folder(&config);
+    let path = root.canonicalize().unwrap();
+    let old = saved::SavedTerminal {
+        number: 4,
+        cwd: None,
+        running: None,
+        lines: "old shell".into(),
+    };
+    saved::save(
+        &folder,
+        &saved::SavedWorktree {
+            version: saved::VERSION,
+            path: path.clone(),
+            project: path.clone(),
+            saved_at: 0,
+            shown: Some(0),
+            terminals: vec![old.clone()],
+        },
+    )
+    .unwrap();
+    let (window, mut cx) = open(cx, config);
+    let workspace = window.root(&mut cx).unwrap();
+    load_project_and_saves(&workspace, &root, &mut cx);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(path.clone(), window, cx);
+        w.open_terminal(&path, window, cx);
+        w.save_terminals(true, cx);
+    });
+    let loaded = saved::load_all(&folder);
+    let state = &loaded[&path];
+    assert_eq!(state.terminals.len(), 2);
+    assert_eq!(state.terminals[0], old);
+    assert_eq!(state.terminals[1].number, 5);
+    assert_eq!(state.shown, Some(1));
+}
+
+#[gpui::test]
+async fn a_failed_restore_can_be_retried_after_a_folder_returns(cx: &mut TestAppContext) {
+    use crate::saved_terminals as saved;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("offline");
+    let config = dir.path().join("config.json");
+    saved::save(
+        &saved::folder(&config),
+        &saved::SavedWorktree {
+            version: saved::VERSION,
+            path: root.clone(),
+            project: root.clone(),
+            saved_at: 0,
+            shown: None,
+            terminals: vec![saved::SavedTerminal {
+                number: 1,
+                cwd: None,
+                running: None,
+                lines: "retained text\r\n".into(),
+            }],
+        },
+    )
+    .unwrap();
+    let (window, mut cx) = open(cx, config);
+    let workspace = window.root(&mut cx).unwrap();
+    wait_for(&mut cx, "saves loaded", |cx| {
+        workspace.read_with(cx, |w, _| w.saves.is_loaded())
+    });
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.restore_terminals(&root, window, cx)
+    });
+    wait_for(&mut cx, "failed restore", |cx| {
+        workspace.read_with(cx, |w, _| w.failed_restores(&root) == 1)
+    });
+    fs::create_dir(&root).unwrap();
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.manage_failed_restores(&root, window, cx)
+    });
+    cx.simulate_prompt_answer("Retry");
+    wait_for(&mut cx, "retry", |cx| {
+        workspace.read_with(cx, |w, _| w.sessions[&root].terminals().count() == 1)
+    });
+    workspace.read_with(&cx, |w, cx| {
+        assert_eq!(w.failed_restores(&root), 0);
+        assert!(
+            w.sessions[&root]
+                .terminals()
+                .next()
+                .unwrap()
+                .read(cx)
+                .screen_text()
+                .contains("retained text")
+        );
+    });
+}
+
+#[gpui::test]
+async fn corrupt_terminal_save_is_reported_and_replaced_after_opening_a_shell(
+    cx: &mut TestAppContext,
+) {
+    use crate::saved_terminals as saved;
+    let (dir, root) = repo();
+    let config = dir.path().join("config.json");
+    let folder = saved::folder(&config);
+    fs::create_dir(&folder).unwrap();
+    let path = saved::file(&folder, &root);
+    fs::write(&path, b"{broken").unwrap();
+    let (window, mut cx) = open(cx, config);
+    let workspace = window.root(&mut cx).unwrap();
+    load_project_and_saves(&workspace, &root, &mut cx);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        assert!(
+            w.notice
+                .as_ref()
+                .is_some_and(|n| n.text.contains("Couldn't load saved terminals"))
+        );
+        w.select(root.clone(), window, cx);
+        w.open_terminal(&root, window, cx);
+        w.save_terminals(true, cx);
+        assert!(w.notice.as_ref().is_some_and(|n| n.text.contains(".bad")));
+    });
+    assert_eq!(saved::load_all(&folder)[&root].terminals.len(), 1);
 }

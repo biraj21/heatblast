@@ -13,9 +13,11 @@
 
 pub mod colors;
 pub mod env;
+pub mod foreground;
 pub mod glyphs;
 pub mod keys;
 pub mod mouse;
+pub mod snapshot;
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -54,6 +56,10 @@ use gpui::{
 use gpui::{Entity, Keystroke};
 use unicode_width::UnicodeWidthStr;
 
+#[cfg(unix)]
+use foreground::{children, open_file};
+
+use crate::agents::{self, Running};
 use crate::file_tree::DraggedFile;
 use crate::text::{clamp_utf16, utf16_len, utf16_slice};
 use crate::{paths, theme};
@@ -219,6 +225,21 @@ pub struct TerminalView {
     mouse_cell: Option<(usize, usize)>,
     /// Whether the program was last told the terminal has focus.
     has_focus: bool,
+    /// The main screen's last lines as last copied, to save with it, and
+    /// when they were copied. While a full-screen program has the screen,
+    /// the copy from before it opened is kept.
+    lines: Option<(Arc<str>, Instant)>,
+    copying: bool,
+    /// The program in the foreground, as last looked at; `None` at the
+    /// shell's prompt.
+    foreground: Option<Foreground>,
+    /// What a restored terminal had running, typed back at its prompt. It's
+    /// saved again until something is typed, so quitting before pressing
+    /// Enter doesn't lose it.
+    restored: Option<Running>,
+    /// A command waiting for the shell's line editor, and until when it may
+    /// wait.
+    type_back: Option<(String, Instant)>,
     #[cfg(unix)]
     process: (i32, std::fs::File),
     _events: Task<()>,
@@ -233,6 +254,19 @@ impl Focusable for TerminalView {
     }
 }
 
+/// The program in a terminal's foreground, and what to type to get it back.
+#[derive(Clone, Debug)]
+pub struct Foreground {
+    pub process: foreground::Process,
+    /// `None` for a program that can't be typed back, such as one whose
+    /// arguments aren't text.
+    pub running: Option<Running>,
+}
+
+/// How long a restored terminal waits for its shell's line editor before
+/// giving up on typing back what was running.
+const TYPE_BACK_WITHIN: Duration = Duration::from_secs(10);
+
 /// A shell running in a PTY, before it has a view.
 pub struct Spawned {
     term: Arc<FairMutex<Term<EventProxy>>>,
@@ -243,9 +277,44 @@ pub struct Spawned {
     process: (i32, std::fs::File),
 }
 
+impl Spawned {
+    pub fn stop(self) {
+        let _ = self.sender.send(Msg::Shutdown);
+    }
+}
+
 /// Starts the user's login shell in `cwd`. This is separate from creating
 /// the view so a failure can be reported before any view exists.
 pub fn spawn(cwd: &Path) -> anyhow::Result<Spawned> {
+    spawn_with(cwd, None, login_shell())
+}
+
+/// Starts `program` with `args` instead of the login shell, for tests that
+/// need a particular shell.
+#[cfg(test)]
+pub fn spawn_shell(cwd: &Path, program: &str, args: &[&str]) -> anyhow::Result<Spawned> {
+    let args = args.iter().map(|a| a.to_string()).collect();
+    spawn_with(cwd, None, Some(tty::Shell::new(program.into(), args)))
+}
+
+/// Starts a shell like [`spawn`], with a restored terminal's saved lines
+/// (from [`snapshot::capture`], already checked with [`snapshot::is_safe`])
+/// above its prompt, then `note` as a dim line of Heatblast's own.
+pub fn spawn_restored(cwd: &Path, lines: &str, note: &str) -> anyhow::Result<Spawned> {
+    debug_assert!(snapshot::is_safe(lines));
+    let note: String = note.chars().filter(|c| !c.is_control()).collect();
+    spawn_with(
+        cwd,
+        Some(format!("{lines}\x1b[0;2m[{note}]\x1b[0m\r\n")),
+        login_shell(),
+    )
+}
+
+fn spawn_with(
+    cwd: &Path,
+    preface: Option<String>,
+    shell: Option<tty::Shell>,
+) -> anyhow::Result<Spawned> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
     // The PTY's child ignores a failed `chdir`, so a missing folder would
@@ -260,7 +329,12 @@ pub fn spawn(cwd: &Path) -> anyhow::Result<Spawned> {
         replies: replies.clone(),
     };
     let grid = GridSize { cols: 80, rows: 24 };
-    let term = Term::new(TermConfig::default(), &grid, proxy.clone());
+    let mut term = Term::new(TermConfig::default(), &grid, proxy.clone());
+    // Before the PTY thread starts, so the shell's first output lands below.
+    if let Some(preface) = preface {
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, preface.as_bytes());
+    }
     let term = Arc::new(FairMutex::new(term));
 
     let env = HashMap::from([
@@ -275,7 +349,7 @@ pub fn spawn(cwd: &Path) -> anyhow::Result<Spawned> {
     // Windows has one more field, so the default fills it in there.
     #[allow(clippy::needless_update)]
     let options = tty::Options {
-        shell: login_shell(),
+        shell,
         working_directory: Some(cwd.to_path_buf()),
         drain_on_exit: true,
         env,
@@ -331,6 +405,7 @@ impl TerminalView {
                     for event in batch {
                         this.handle_event(event, cx);
                     }
+                    this.try_type_back();
                 });
                 if updated.is_err() {
                     break;
@@ -367,6 +442,11 @@ impl TerminalView {
             mouse_buttons: Vec::new(),
             mouse_cell: None,
             has_focus: false,
+            lines: None,
+            copying: false,
+            foreground: None,
+            restored: None,
+            type_back: None,
             #[cfg(unix)]
             process,
             _events: events,
@@ -408,6 +488,162 @@ impl TerminalView {
         }
         #[cfg(not(unix))]
         true
+    }
+
+    /// The folder the shell is in now, as the OS sees it. `None` if it
+    /// can't be known, as on Windows, or once the shell has ended.
+    pub fn current_dir(&self) -> Option<PathBuf> {
+        if self.exited {
+            return None;
+        }
+        #[cfg(unix)]
+        return foreground::current_dir(self.process.0);
+        #[cfg(not(unix))]
+        None
+    }
+
+    fn needs_snapshot(&self) -> bool {
+        self.lines
+            .as_ref()
+            .is_none_or(|(_, copied)| self.last_output.is_some_and(|at| at > *copied))
+    }
+
+    /// Coalesce output while one copy is in flight. Never queue behind a
+    /// busy PTY on the UI thread or keep a closed view alive for a copy.
+    pub fn copy_lines(&mut self, cx: &mut Context<Self>) {
+        if self.copying || !self.needs_snapshot() {
+            return;
+        }
+        self.copying = true;
+        let term = self.term.clone();
+        let at = Instant::now();
+        cx.spawn(async move |this, cx| {
+            let lines = cx
+                .background_spawn(async move {
+                    let text = snapshot::capture(&*term.try_lock_unfair()?);
+                    text.map(|s| Arc::<str>::from(snapshot::redact(&s)))
+                })
+                .await;
+            let _ = this.update(cx, |view, _| {
+                view.copying = false;
+                if let Some(lines) = lines
+                    && view.lines.as_ref().is_none_or(|(_, last)| *last < at)
+                {
+                    view.lines = Some((lines, at));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Looks at what's in the foreground again. A program seen before costs
+    /// two system calls; a new one is read and classed once. Returns whether
+    /// it changed.
+    pub fn poll_foreground(&mut self) -> bool {
+        #[cfg(unix)]
+        if !self.exited {
+            let (shell, file) = &self.process;
+            if let Some(group) = foreground::foreground_group(file).filter(|g| g != shell) {
+                // Never clone a long argv or environment for an unchanged job.
+                if let Some(known) = &self.foreground
+                    && known.process.pid == group
+                    && foreground::start_time(group) == Some(known.process.started)
+                {
+                    return false;
+                }
+                if let Some(process) = foreground::process(group) {
+                    let running = agents::classify(
+                        &process.argv,
+                        process.exe.as_deref(),
+                        process.env("PATH").map(|p| p.as_os_str()),
+                    );
+                    self.foreground = Some(Foreground { process, running });
+                    return true;
+                }
+            }
+        }
+        self.foreground.take().is_some()
+    }
+
+    /// The program in the foreground, as last looked at.
+    pub fn foreground(&self) -> Option<&Foreground> {
+        self.foreground.as_ref()
+    }
+
+    /// Records the session an agent is in, found from its files, if it's
+    /// still the same process.
+    pub fn set_session(&mut self, pid: i32, started: std::time::SystemTime, id: String) {
+        if let Some(Foreground {
+            process,
+            running: Some(Running::Agent { agent, session, .. }),
+        }) = &mut self.foreground
+            && process.pid == pid
+            && process.started == started
+            && agent.valid_session(&id)
+        {
+            *session = Some(id);
+        }
+    }
+
+    /// What to type back if this terminal is restored: what runs now, or
+    /// what was typed back and not yet replaced. Nothing at a prompt.
+    pub fn running_to_save(&mut self) -> Option<Running> {
+        self.poll_foreground();
+        match &self.foreground {
+            Some(foreground) => foreground.running.clone(),
+            None => self.restored.clone(),
+        }
+    }
+
+    /// Types `running`'s command at the prompt once the shell's line editor
+    /// is ready, as a paste: the shell shows it and waits for Enter.
+    pub fn type_back(&mut self, running: Running) {
+        if let Some(line) = running.command_line() {
+            self.type_back = Some((line, Instant::now() + TYPE_BACK_WITHIN));
+            self.restored = Some(running);
+        }
+    }
+
+    /// Sends the waiting command once the shell turns bracketed paste on,
+    /// which zsh, bash 5.1 and later and fish do when their line editor
+    /// starts. A shell that never does (macOS's own bash 3.2) gets nothing.
+    fn try_type_back(&mut self) {
+        let Some((_, until)) = &self.type_back else {
+            return;
+        };
+        if self.exited || Instant::now() > *until {
+            self.type_back = None;
+            return;
+        }
+        if !self.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
+            return;
+        }
+        if let Some((line, _)) = self.type_back.take() {
+            // Checked once more: nothing but printable text is pasted.
+            let line: String = line.chars().filter(|c| !c.is_control()).collect();
+            self.write(pasted(line.into_bytes(), true));
+        }
+    }
+
+    /// Keep the old screen if the shell immediately opens a full-screen app.
+    pub fn seed_history(&mut self, lines: Arc<str>) {
+        self.lines = Some((lines, self.started));
+    }
+
+    /// Periodic saves share the background copy. Only the final flush
+    /// needs to synchronously catch output since the last tick.
+    pub fn saved_lines(&mut self, flush: bool) -> Arc<str> {
+        if flush && self.needs_snapshot() {
+            let now = Instant::now();
+            let text = snapshot::capture(&self.term.lock());
+            if let Some(text) = text {
+                self.lines = Some((snapshot::redact(&text).into(), now));
+            }
+        }
+        self.lines
+            .as_ref()
+            .map(|(text, _)| text.clone())
+            .unwrap_or_default()
     }
 
     /// The terminal's background: the theme's, or one a program set.
@@ -536,6 +772,19 @@ impl TerminalView {
         self.write(text.as_bytes().to_vec());
     }
 
+    /// Whether the shell's line editor is ready: it turns bracketed paste
+    /// on when it starts.
+    #[cfg(test)]
+    pub fn is_ready_for_input(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// Sends text the way keys typed by the user are sent.
+    #[cfg(test)]
+    pub fn type_keys(&mut self, text: &str) {
+        self.send_input(text.as_bytes().to_vec());
+    }
+
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.term.lock().selection_to_string() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -623,6 +872,10 @@ impl TerminalView {
     /// Sends what the user typed: jumps back to the live screen and drops
     /// any selection, as terminals do.
     fn send_input(&mut self, bytes: Vec<u8>) {
+        // Typing first means the command isn't wanted: it's neither typed
+        // back nor saved again.
+        self.type_back = None;
+        self.restored = None;
         {
             let mut term = self.term.lock();
             term.scroll_display(Scroll::Bottom);
@@ -1070,84 +1323,6 @@ fn background_job(shell: i32, terminal: Option<(u64, u64)>) -> bool {
             None => true,
         }
     })
-}
-
-/// The process's children.
-#[cfg(target_os = "macos")]
-fn children(pid: i32) -> Vec<i32> {
-    let mut children = vec![0 as libc::pid_t; 64];
-    loop {
-        let size = std::mem::size_of_val(children.as_slice()) as libc::c_int;
-        // SAFETY: the buffer is valid for `size` bytes. It returns how many
-        // children it wrote, or how many there are if more than fit.
-        let count = unsafe { libc::proc_listchildpids(pid, children.as_mut_ptr().cast(), size) };
-        let Ok(count) = usize::try_from(count) else {
-            return Vec::new();
-        };
-        if count < children.len() {
-            children.truncate(count);
-            return children;
-        }
-        children.resize(children.len() * 2, 0);
-    }
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn children(pid: i32) -> Vec<i32> {
-    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-        .map(|list| {
-            list.split_whitespace()
-                .filter_map(|p| p.parse().ok())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Which file a process has open as `fd`, by device and inode, if it's a
-/// file at all.
-#[cfg(target_os = "macos")]
-fn open_file(pid: i32, fd: i32) -> Option<(u64, u64)> {
-    // From <sys/proc_info.h>, which the libc crate doesn't have.
-    const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
-    #[repr(C)]
-    struct ProcFileInfo {
-        open_flags: u32,
-        status: u32,
-        offset: libc::off_t,
-        kind: i32,
-        guard_flags: u32,
-    }
-    #[repr(C)]
-    struct VnodeFdInfoWithPath {
-        file: ProcFileInfo,
-        vnode: libc::vnode_info_path,
-    }
-    let mut info = std::mem::MaybeUninit::<VnodeFdInfoWithPath>::zeroed();
-    let size = std::mem::size_of::<VnodeFdInfoWithPath>() as libc::c_int;
-    // SAFETY: the buffer is valid for `size` bytes; the kernel fills it in
-    // and says how many bytes it wrote.
-    let written = unsafe {
-        libc::proc_pidfdinfo(
-            pid,
-            fd,
-            PROC_PIDFDVNODEPATHINFO,
-            info.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    if written != size {
-        return None;
-    }
-    // SAFETY: the kernel wrote all of it, and every bit pattern is valid.
-    let stat = unsafe { info.assume_init() }.vnode.vip_vi.vi_stat;
-    Some((u64::from(stat.vst_dev), stat.vst_ino))
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn open_file(pid: i32, fd: i32) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::metadata(format!("/proc/{pid}/fd/{fd}")).ok()?;
-    Some((metadata.dev(), metadata.ino()))
 }
 
 impl Drop for TerminalView {
@@ -1760,6 +1935,32 @@ mod tests {
         (view, cx)
     }
 
+    #[gpui::test]
+    async fn background_snapshots_share_the_same_buffer_until_output_changes(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, mut cx) = open(cx).await;
+        view.update(&mut cx, |view, _| {
+            view.type_text("echo snapshot-$((21+21))\r")
+        });
+        wait_for_screen(&view, &mut cx, "echo", |s| {
+            s.lines().any(|line| line == "snapshot-42")
+        });
+        let start = Instant::now();
+        let first = loop {
+            view.update(&mut cx, |v, cx| v.copy_lines(cx));
+            cx.run_until_parked();
+            let lines = view.update(&mut cx, |v, _| v.saved_lines(false));
+            if lines.contains("snapshot-42") {
+                break lines;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let second = view.update(&mut cx, |v, _| v.saved_lines(false));
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
     fn wait_for_screen(
         view: &Entity<TerminalView>,
         cx: &mut VisualTestContext,
@@ -2087,5 +2288,162 @@ mod tests {
         wait_for_screen(&view, &mut cx, "the path", |s| {
             s.contains("[/tmp/a b/it's.txt]")
         });
+    }
+
+    /// A window holding one focused terminal running `program`.
+    async fn open_shell(
+        cx: &mut TestAppContext,
+        program: &str,
+        args: &[&str],
+    ) -> (Entity<TerminalView>, VisualTestContext) {
+        cx.executor().allow_parking();
+        let path = tempfile::tempdir().unwrap().keep();
+        let (program, args) = (
+            program.to_string(),
+            args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        );
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), move |window, cx| {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    let spawned = spawn_shell(&path, &program, &args).unwrap();
+                    let view = cx.new(|cx| TerminalView::new(spawned, window, cx));
+                    window.focus(&view.read(cx).focus_handle.clone(), cx);
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut cx).unwrap();
+        (view, cx)
+    }
+
+    fn command(line: &str) -> Running {
+        Running::Command { line: line.into() }
+    }
+
+    /// The command is typed at the prompt, not run, and runs on Enter.
+    async fn types_back_without_running(view: Entity<TerminalView>, mut cx: VisualTestContext) {
+        view.update(&mut cx, |view, _| {
+            view.type_back(command("echo typed-$((6*7))"))
+        });
+        wait_for_screen(&view, &mut cx, "the command at the prompt", |s| {
+            s.contains("echo typed-$((6*7))")
+        });
+        // Given time to run, it doesn't.
+        std::thread::sleep(Duration::from_millis(300));
+        cx.run_until_parked();
+        let screen = view.read_with(&cx, |view, _| view.screen_text());
+        assert_eq!(lines_equal(&screen, "typed-42"), 0, "{screen}");
+        // Kept to save again, since nothing was typed yet.
+        assert_eq!(
+            view.update(&mut cx, |view, _| view.running_to_save()),
+            Some(command("echo typed-$((6*7))"))
+        );
+        view.update(&mut cx, |view, _| view.type_keys("\r"));
+        wait_for_screen(&view, &mut cx, "it to run", |s| {
+            lines_equal(s, "typed-42") == 1
+        });
+        assert_eq!(view.update(&mut cx, |view, _| view.running_to_save()), None);
+    }
+
+    #[gpui::test]
+    async fn zsh_gets_the_command_typed_back(cx: &mut TestAppContext) {
+        if !Path::new("/bin/zsh").exists() {
+            return;
+        }
+        let (view, cx) = open_shell(cx, "/bin/zsh", &["-f", "-i"]).await;
+        types_back_without_running(view, cx).await;
+    }
+
+    /// bash turns bracketed paste on from 5.1. macOS's own is 3.2, which
+    /// never does, so a newer one is looked for.
+    #[gpui::test]
+    async fn bash_gets_the_command_typed_back(cx: &mut TestAppContext) {
+        let bash = [
+            "/opt/homebrew/bin/bash",
+            "/usr/local/bin/bash",
+            "/usr/bin/bash",
+            "/bin/bash",
+        ]
+        .into_iter()
+        .find(|bash| {
+            std::process::Command::new(bash)
+                .args([
+                    "-c",
+                    "(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 501 ))",
+                ])
+                .status()
+                .is_ok_and(|s| s.success())
+        });
+        let Some(bash) = bash else {
+            eprintln!("no bash 5.1 or later; skipping");
+            return;
+        };
+        let (view, cx) = open_shell(cx, bash, &["--norc", "--noprofile", "-i"]).await;
+        types_back_without_running(view, cx).await;
+    }
+
+    #[gpui::test]
+    async fn typing_first_skips_the_command(cx: &mut TestAppContext) {
+        if !Path::new("/bin/zsh").exists() {
+            return;
+        }
+        let (view, mut cx) = open_shell(cx, "/bin/zsh", &["-f", "-i"]).await;
+        view.update(&mut cx, |view, _| {
+            view.type_back(command("echo typed-back"));
+            view.type_keys("echo first-$((1+1))\r");
+        });
+        wait_for_screen(&view, &mut cx, "the typed command", |s| {
+            lines_equal(s, "first-2") == 1
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        cx.run_until_parked();
+        let screen = view.read_with(&cx, |view, _| view.screen_text());
+        assert!(!screen.contains("typed-back"), "{screen}");
+        assert_eq!(view.update(&mut cx, |view, _| view.running_to_save()), None);
+    }
+
+    #[gpui::test]
+    async fn knows_the_program_in_the_foreground(cx: &mut TestAppContext) {
+        if !Path::new("/bin/zsh").exists() {
+            return;
+        }
+        let (view, mut cx) = open_shell(cx, "/bin/zsh", &["-f", "-i"]).await;
+        // The line editor is ready once it turns bracketed paste on.
+        let started = Instant::now();
+        while !view.read_with(&cx, |view, _| {
+            view.term.lock().mode().contains(TermMode::BRACKETED_PASTE)
+        }) {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(25));
+            cx.run_until_parked();
+        }
+        assert_eq!(view.update(&mut cx, |view, _| view.running_to_save()), None);
+        view.update(&mut cx, |view, _| {
+            view.type_keys("perl -e 'sleep 30' 'a b'\r")
+        });
+        let started = Instant::now();
+        loop {
+            cx.run_until_parked();
+            let running = view.update(&mut cx, |view, _| view.running_to_save());
+            if running == Some(command("perl -e 'sleep 30' 'a b'")) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "{running:?}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Ctrl-C: back at the prompt, nothing to type back.
+        view.update(&mut cx, |view, _| view.type_keys("\x03"));
+        let started = Instant::now();
+        while view
+            .update(&mut cx, |view, _| view.running_to_save())
+            .is_some()
+        {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(25));
+            cx.run_until_parked();
+        }
     }
 }

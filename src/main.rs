@@ -4,6 +4,7 @@
 // Tests may print paths however suits them; the app uses paths::display.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+mod agents;
 mod change_tree;
 mod config;
 mod copy;
@@ -25,6 +26,8 @@ mod refresh;
 #[cfg(test)]
 mod repo_cases_tests;
 mod safe_write;
+mod saved_terminals;
+mod scm;
 mod shared_files;
 mod terminal;
 mod text;

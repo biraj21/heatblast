@@ -11,6 +11,10 @@ pub const MONO_FONT: &str = if cfg!(target_os = "macos") {
     "DejaVu Sans Mono"
 };
 
+/// The interface's own font, GPUI's default: for text in a monospace
+/// view that isn't code, such as the diff's buttons.
+pub const UI_FONT: &str = ".SystemUIFont";
+
 pub const TERMINAL_BG: u32 = 0x0e0f12;
 pub const TERMINAL_FG: u32 = 0xd5d7dd;
 pub const TERMINAL_CURSOR: u32 = 0xd5d7dd;

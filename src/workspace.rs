@@ -49,6 +49,7 @@ use crate::highlight;
 use crate::history::{self, History};
 use crate::icons::Icon;
 use crate::refresh::{self, Job};
+use crate::scm;
 use crate::shared_files::{self, ShareMode, SharedFile};
 use crate::terminal::{self, TerminalEvent, TerminalView};
 use crate::text_input::{TextInput, TextInputEvent};
@@ -98,6 +99,7 @@ const SETTLE: Duration = Duration::from_millis(200);
 const SETTLE_AT_MOST: Duration = Duration::from_secs(1);
 
 struct Project {
+    reflogs: Arc<Mutex<git::Reflogs>>,
     root: PathBuf,
     name: SharedString,
     expanded: bool,
@@ -113,6 +115,8 @@ struct Project {
 
 struct Worktree {
     entry: WorktreeEntry,
+    /// The branch it's compared with: the one it was made from.
+    base: git::WorktreeBase,
     /// Files changed since the base branch, if Git could tell.
     files: Option<Arc<BTreeMap<PathBuf, FileStatus>>>,
     /// Git no longer lists it (removed or moved from a terminal), but it
@@ -141,8 +145,21 @@ enum Item {
         number: usize,
     },
     Editor(Entity<FileEditor>),
-    /// Everything changed since the base branch. At most one per worktree.
-    Changes,
+    /// The uncommitted changes, Staged then not: the Changes tab. At most
+    /// one per worktree.
+    Local,
+    /// Everything changed since the branch it was made from, committed or
+    /// not: the review. At most one per worktree.
+    Since,
+}
+
+/// Which of a worktree's two reviews.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Review {
+    /// What isn't committed, Staged and not.
+    Local,
+    /// Everything since the branch it was made from.
+    Since,
 }
 
 impl Item {
@@ -151,7 +168,7 @@ impl Item {
         match (self, other) {
             (Item::Terminal { view: a, .. }, Item::Terminal { view: b, .. }) => a == b,
             (Item::Editor(a), Item::Editor(b)) => a == b,
-            (Item::Changes, Item::Changes) => true,
+            (Item::Local, Item::Local) | (Item::Since, Item::Since) => true,
             _ => false,
         }
     }
@@ -160,7 +177,7 @@ impl Item {
         match self {
             Item::Terminal { view, .. } => Some(view.read(cx).focus_handle(cx)),
             Item::Editor(editor) => Some(editor.read(cx).focus_handle(cx)),
-            Item::Changes => None,
+            Item::Local | Item::Since => None,
         }
     }
 }
@@ -174,7 +191,11 @@ struct Session {
     /// When you last looked at this worktree, for the "needs you" dot.
     seen_at: Instant,
     bell: bool,
+    /// The review since the branch it was made from.
     diff: DiffState,
+    /// The uncommitted changes, for the Changes tab and the panel.
+    local: DiffState,
+    scm: scm_panel::ScmState,
     /// Made when the worktree is first shown with the files panel open.
     tree: Option<(Entity<FileTree>, Subscription)>,
     /// The tree may be out of date (a refresh or new ignore rules while it
@@ -188,6 +209,9 @@ struct Session {
     search_stale: bool,
     /// The read under way, by number, so an older one can't replace it.
     search_reading: Option<u64>,
+    /// Whether its saved terminals were looked for, and brought back if it
+    /// had any. Until then this copy of Heatblast leaves its file alone.
+    restore_checked: bool,
 }
 
 impl Session {
@@ -200,12 +224,15 @@ impl Session {
             seen_at: Instant::now(),
             bell: false,
             diff: DiffState::default(),
+            local: DiffState::default(),
+            scm: scm_panel::ScmState::default(),
             tree: None,
             tree_stale: false,
             history: History::default(),
             search_files: None,
             search_stale: true,
             search_reading: None,
+            restore_checked: false,
         }
     }
 
@@ -228,7 +255,21 @@ impl Session {
     }
 
     fn showing_changes(&self) -> bool {
-        matches!(self.active_item(), Some(Item::Changes))
+        matches!(self.active_item(), Some(Item::Local | Item::Since))
+    }
+
+    fn review(&self, review: Review) -> &DiffState {
+        match review {
+            Review::Local => &self.local,
+            Review::Since => &self.diff,
+        }
+    }
+
+    fn review_mut(&mut self, review: Review) -> &mut DiffState {
+        match review {
+            Review::Local => &mut self.local,
+            Review::Since => &mut self.diff,
+        }
     }
 
     /// Where a new tab goes: after the one shown, as in other editors.
@@ -323,9 +364,8 @@ impl Render for NoPreview {
 
 impl DiffState {
     /// What to show instead of the files when there are none to show, and
-    /// whether it's an error: one answer for the CHANGES panel and the
-    /// Changes tab.
-    fn placeholder(&self) -> Option<(SharedString, bool)> {
+    /// whether it's an error.
+    fn placeholder(&self, review: Review) -> Option<(SharedString, bool)> {
         if let Some(error) = &self.error {
             return Some((error.clone(), true));
         }
@@ -334,6 +374,9 @@ impl DiffState {
         }
         if !self.files.is_empty() {
             return None;
+        }
+        if review == Review::Local {
+            return Some(("No uncommitted changes.".into(), false));
         }
         let text = match &self.problem {
             Some(problem) => format!("No changes since {}. {problem}", self.since()),
@@ -368,7 +411,6 @@ struct DiffState {
     loading: bool,
     error: Option<SharedString>,
     scroll: UniformListScrollHandle,
-    files_scroll: UniformListScrollHandle,
     base: Option<String>,
     /// Why the changes aren't since the base, when they can't be.
     problem: Option<String>,
@@ -376,12 +418,11 @@ struct DiffState {
     stale: bool,
     /// Big files the person asked to see.
     expanded: HashSet<PathBuf>,
-    /// The CHANGES tree's rows, rebuilt when the files or `collapsed` change.
-    tree: Rc<Vec<ChangeRow>>,
-    /// Folders closed in the CHANGES tree, kept across reloads.
-    collapsed: HashSet<PathBuf>,
-    /// A file to scroll to once the diff has loaded.
-    reveal: Option<PathBuf>,
+    /// In the Changes tab, how many of `files` are staged: they come first.
+    staged: usize,
+    /// A file to scroll to once the diff has loaded, and in the Changes
+    /// tab whether it's the staged one.
+    reveal: Option<(PathBuf, bool)>,
     /// The widest row, which sets how far the diff scrolls sideways.
     widest_row: Option<usize>,
     /// A colour job is running, and another was asked for meanwhile.
@@ -392,6 +433,7 @@ struct DiffState {
 /// Where the diff is scrolled to: a file, a row of it, and how far into
 /// that row, with the rows' height.
 struct ScrollAnchor {
+    staged: bool,
     file: PathBuf,
     row: usize,
     within: gpui::Pixels,
@@ -416,6 +458,7 @@ fn scroll_anchor(diff: &DiffState) -> Option<ScrollAnchor> {
     let file = row_file(&diff.rows[ix]);
     let start = *diff.file_rows.get(file)?;
     Some(ScrollAnchor {
+        staged: file < diff.staged,
         file: diff.files.get(file)?.path.clone(),
         row: ix.saturating_sub(start),
         within: top - row_height * ix as f32,
@@ -423,10 +466,23 @@ fn scroll_anchor(diff: &DiffState) -> Option<ScrollAnchor> {
     })
 }
 
+fn anchored_file(diff: &DiffState, anchor: &ScrollAnchor) -> Option<usize> {
+    let split = diff.staged.min(diff.files.len());
+    let range = if anchor.staged {
+        0..split
+    } else {
+        split..diff.files.len()
+    };
+    range
+        .into_iter()
+        .find(|&i| diff.files[i].path == anchor.file)
+        .or_else(|| diff.files.iter().position(|f| f.path == anchor.file))
+}
+
 /// Scrolls the reloaded diff back to `anchor`'s file and row in it, as
 /// near as it still has. A file that's gone leaves the scroll as it was.
 fn restore_anchor(diff: &DiffState, anchor: ScrollAnchor) {
-    let Some(file) = diff.files.iter().position(|f| f.path == anchor.file) else {
+    let Some(file) = anchored_file(diff, &anchor) else {
         return;
     };
     let start = diff.file_rows[file];
@@ -445,13 +501,20 @@ fn restore_anchor(diff: &DiffState, anchor: ScrollAnchor) {
 /// The file a diff row belongs to.
 fn row_file(row: &Row) -> usize {
     match row {
-        Row::File(f) | Row::Note(f) | Row::Hidden(f) | Row::Hunk(f, _) | Row::Line(f, _, _) => *f,
+        Row::File(f)
+        | Row::Note(f)
+        | Row::Hidden(f)
+        | Row::Hunk(f, _)
+        | Row::Line(f, _, _)
+        | Row::Section(_, f) => *f,
     }
 }
 
 /// One line of the diff view. Rows point into `DiffState::files` rather than
 /// copying it, as a big diff has hundreds of thousands of them.
 enum Row {
+    /// The Changes tab's Staged or Changes heading, before its first file.
+    Section(scm::Section, usize),
     File(usize),
     /// Why a file's lines aren't shown: binary, too large, or collapsed.
     Note(usize),
@@ -574,6 +637,10 @@ pub struct Workspace {
     /// What the status dots showed when last checked, so the window is
     /// drawn again only when one changes.
     activity: u64,
+    /// Each worktree's terminals, as saved and to save.
+    saves: restore::Saves,
+    /// What each terminal runs, and agents' sessions.
+    agent_watch: agent_watch::AgentWatch,
     /// How many times a worktree's changes were read, for tests.
     #[cfg(test)]
     worktree_loads: usize,
@@ -618,13 +685,30 @@ impl Workspace {
         // dot changes, so an idle window isn't drawn every second.
         let ticker = cx.spawn(async move |this, cx| {
             let mut last_poll = Instant::now();
+            let mut last_save = Instant::now();
+            let mut last_watch = Instant::now();
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let poll = last_poll.elapsed() >= POLL_EVERY;
                 if poll {
                     last_poll = Instant::now();
                 }
+                let save = last_save.elapsed() >= restore::SAVE_EVERY;
+                if save {
+                    last_save = Instant::now();
+                }
+                let watch = last_watch.elapsed() >= agent_watch::WATCH_EVERY;
+                if watch {
+                    last_watch = Instant::now();
+                }
                 let alive = this.update(cx, |this, cx| {
+                    this.copy_terminal_lines(cx);
+                    if watch {
+                        this.watch_agents(cx);
+                    }
+                    if save {
+                        this.save_terminals(false, cx);
+                    }
                     if poll {
                         // Without a watcher, the poll is all that notices
                         // files coming and going.
@@ -679,8 +763,16 @@ impl Workspace {
                 .unwrap_or(true)
         });
 
+        // A quit that skipped `confirm_quit` still saves the terminals.
+        cx.on_app_quit(|this, cx| {
+            this.save_terminals(true, cx);
+            async {}
+        })
+        .detach();
+
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let saves = restore::Saves::new(&config_path);
 
         // Tests make worktrees beside their own config, never in ~.
         let worktrees_home = if cfg!(test) {
@@ -717,6 +809,8 @@ impl Workspace {
             watcher,
             watch_failed: false,
             activity: 0,
+            saves,
+            agent_watch: Default::default(),
             #[cfg(test)]
             worktree_loads: 0,
             _ticker: ticker,
@@ -735,6 +829,7 @@ impl Workspace {
             }
         })
         .detach();
+        workspace.load_saved_terminals(window, cx);
         workspace.refresh_all(cx);
         workspace
     }
@@ -882,6 +977,7 @@ impl Workspace {
             .project(root)
             .map(|p| p.worktrees.iter().map(|w| w.entry.path.clone()).collect())
             .unwrap_or_default();
+        self.forget_saved_project(root, &worktrees);
         for path in &worktrees {
             self.sessions.remove(path);
             self.queue.cancel(&Job::Worktree(path.clone()));
@@ -1190,6 +1286,7 @@ impl Workspace {
     }
 
     /// Shows the Changes tab, opening it if need be, scrolled to `file`.
+    /// Opens the review since the base, scrolled to `file` if given.
     fn open_changes(
         &mut self,
         worktree: &Path,
@@ -1197,67 +1294,43 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self.diff_on_screen(worktree);
-        let session = self
-            .sessions
-            .entry(worktree.to_path_buf())
-            .or_insert_with(Session::new);
-        if file.is_some() {
-            session.diff.reveal = file;
-        }
-        let ix = match session
-            .items
-            .iter()
-            .position(|i| matches!(i, Item::Changes))
-        {
-            Some(ix) => {
-                session.active = ix;
-                ix
-            }
-            None => session.insert(Item::Changes),
-        };
-        session.tab_scroll.scroll_to_item(ix);
-        let loaded = session.diff.loaded;
-        window.focus(&self.focus_handle, cx);
-        if current && loaded {
-            self.reveal_in_diff(worktree);
-        } else {
-            self.load_diff(worktree, cx);
-        }
-        cx.notify();
+        let file = file.map(|file| (file, false));
+        self.open_review(worktree, Review::Since, file, window, cx);
     }
 
-    fn reveal_in_diff(&mut self, worktree: &Path) {
-        let Some(diff) = self.sessions.get_mut(worktree).map(|s| &mut s.diff) else {
+    /// Scrolls a review, and the panel, to the file it was asked to show.
+    fn reveal_in_diff(&mut self, worktree: &Path, review: Review) {
+        let Some(diff) = self
+            .sessions
+            .get_mut(worktree)
+            .map(|s| s.review_mut(review))
+        else {
             return;
         };
         if !diff.loaded {
             return;
         }
-        let Some(file) = diff.reveal.take() else {
+        let Some((file, staged)) = diff.reveal.take() else {
             return;
         };
-        if let Some(ix) = diff.files.iter().position(|f| f.path == file) {
-            // Open every folder it's in, so it has a row to scroll to.
-            let mut opened = false;
-            for folder in change_tree::ancestors(&file) {
-                opened |= diff.collapsed.remove(folder);
-            }
-            if opened {
-                diff.tree = Rc::new(change_tree::rows(&diff.files, &diff.collapsed));
-            }
-            let tree_row = diff
-                .tree
-                .iter()
-                .position(|row| matches!(row, ChangeRow::File { file, .. } if *file == ix));
-            if let Some(tree_row) = tree_row {
-                diff.files_scroll
-                    .scroll_to_item(tree_row, ScrollStrategy::Nearest);
-            }
-            if let Some(&row) = diff.file_rows.get(ix) {
-                diff.scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
-            }
+        let part = match (review, staged) {
+            (Review::Local, true) => 0..diff.staged,
+            (Review::Local, false) => diff.staged..diff.files.len(),
+            (Review::Since, _) => 0..diff.files.len(),
+        };
+        let found = diff.files[part.clone()]
+            .iter()
+            .position(|f| f.path == file)
+            .map(|ix| ix + part.start)
+            // A file staged meanwhile, or the other way round.
+            .or_else(|| diff.files.iter().position(|f| f.path == file));
+        let Some(ix) = found else {
+            return;
+        };
+        if let Some(&row) = diff.file_rows.get(ix) {
+            diff.scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
         }
+        self.reveal_in_panel(worktree, review, ix);
     }
 
     // ---------- Refreshing ----------
@@ -1315,6 +1388,10 @@ impl Workspace {
     }
 
     fn start_project_job(&mut self, root: PathBuf, job: Job, cx: &mut Context<Self>) {
+        let reflogs = self
+            .project(&root)
+            .map(|p| p.reflogs.clone())
+            .unwrap_or_default();
         let base_override = self
             .config
             .project(&root)
@@ -1322,7 +1399,13 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let task_root = root.clone();
             let result = cx
-                .background_spawn(async move { load_project(&task_root, base_override) })
+                .background_spawn(async move {
+                    load_project(
+                        &task_root,
+                        base_override,
+                        &mut reflogs.lock().unwrap_or_else(|e| e.into_inner()),
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.queue.finished(&job);
@@ -1375,7 +1458,7 @@ impl Workspace {
             }
         };
         project.error = None;
-        let base_moved = project.base != state.base || project.base_commit != state.base_commit;
+        let mut bases = state.bases;
         let mut old: HashMap<PathBuf, Worktree> = project
             .worktrees
             .drain(..)
@@ -1384,17 +1467,21 @@ impl Workspace {
         let mut stale = Vec::new();
         for entry in state.worktrees {
             let previous = old.remove(&entry.path);
-            // Only worktrees whose commit or branch moved need Git again, or
-            // all of them when the base moved, since what they're compared
-            // against did.
+            let base = bases.remove(&entry.path).unwrap_or_default();
+            // Only worktrees whose commit, branch or base moved need Git
+            // again: what they're compared against is all that changes.
             let unchanged = previous.as_ref().is_some_and(|w| {
-                w.files.is_some() && w.entry.head == entry.head && w.entry.branch == entry.branch
+                w.files.is_some()
+                    && w.entry.head == entry.head
+                    && w.entry.branch == entry.branch
+                    && w.base == base
             });
-            if (base_moved || !unchanged) && !entry.prunable {
+            if !unchanged && !entry.prunable {
                 stale.push(entry.path.clone());
             }
             project.worktrees.push(Worktree {
                 files: previous.and_then(|w| w.files),
+                base,
                 entry,
                 gone: false,
             });
@@ -1427,6 +1514,7 @@ impl Workspace {
         for path in stale {
             self.refresh_worktree(path, None);
         }
+        self.prune_saved_terminals(root);
         // A commit, checkout or rebase moved HEAD: the history follows.
         if let Some(path) = self.selected.clone() {
             self.follow_history(&path, cx);
@@ -1730,6 +1818,7 @@ impl Workspace {
     // ---------- Worktrees ----------
 
     fn select(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_terminals(&path, window, cx);
         let session = self
             .sessions
             .entry(path.clone())
@@ -1796,7 +1885,7 @@ impl Workspace {
         window.focus(&focus, cx);
 
         // The project's base branch is the usual start, so it's chosen.
-        let base = self.base_of(&project);
+        let base = self.project(&project).and_then(|p| p.base.clone());
         let root = project.clone();
         let field = start.clone();
         let id = self.open_modal(Modal::NewWorktree {
@@ -1911,7 +2000,7 @@ impl Workspace {
         *error = None;
         let root = project.clone();
         let home = self.worktrees_home.clone();
-        let start = start.or_else(|| self.base_of(&root));
+        let start = start.or_else(|| self.project(&root).and_then(|p| p.base.clone()));
         let config_path = self.config_path.clone();
         let config_ready = self.config_ready();
         let id = self.modal_id;
@@ -1940,15 +2029,19 @@ impl Workspace {
                     if cancelled() {
                         return Ok(None);
                     }
-                    let (path, fetched) = match fresh {
-                        Some(fresh) => {
-                            let path = fresh.create_worktree(&root, &home, &branch)?;
-                            (path, fresh.note)
-                        }
+                    let (created, fetched) = match fresh {
+                        Some(fresh) => (fresh.create_worktree(&root, &home, &branch)?, fresh.note),
                         None => (
                             git::create_worktree(&root, &home, &branch, start.as_deref())?,
                             None,
                         ),
+                    };
+                    let path = created.path;
+                    // Where it started couldn't be recorded: worth saying
+                    // with whatever the fetch had to say.
+                    let fetched = match (fetched, created.base_note) {
+                        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+                        (a, b) => a.or(b),
                     };
                     if !settings_saved {
                         return Ok(Some((
@@ -1971,6 +2064,9 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(None) => {}
                 Ok(Some((path, fetched, note))) => {
+                    // Terminals saved for an old worktree at the same path
+                    // aren't this one's.
+                    this.forget_saved_terminals(&path);
                     this.refresh_project(&root, cx);
                     if this.modal_for(id).is_some() {
                         this.modal = None;
@@ -2114,6 +2210,7 @@ impl Workspace {
             }
             let _ = this.update(cx, |this, cx| {
                 this.sessions.remove(&path);
+                this.forget_saved_terminals(&path);
                 if this.selected.as_ref() == Some(&path) {
                     this.selected = None;
                 }
@@ -2160,6 +2257,8 @@ impl Workspace {
     // ---------- Terminals ----------
 
     fn open_terminal(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        // Saved ones come back first, so the new one follows them.
+        self.restore_terminals(path, window, cx);
         let spawned = match terminal::spawn(path) {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -2168,6 +2267,29 @@ impl Workspace {
                 return;
             }
         };
+        let view = self.terminal_view(spawned, window, cx);
+        let focus = view.read(cx).focus_handle(cx);
+        let session = self
+            .sessions
+            .entry(path.to_path_buf())
+            .or_insert_with(Session::new);
+        session.terminals_opened = session.terminals_opened.saturating_add(1);
+        let number = session.terminals_opened;
+        let ix = session.insert(Item::Terminal { view, number });
+        session.tab_scroll.scroll_to_item(ix);
+        self.saves.own(path);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// A view for a shell just started, wired to close its tab when it ends
+    /// and to mark its worktree when it rings.
+    fn terminal_view(
+        &mut self,
+        spawned: terminal::Spawned,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalView> {
         let view = cx.new(|cx| TerminalView::new(spawned, window, cx));
         cx.subscribe_in(&view, window, |this, view, event, window, cx| match event {
             TerminalEvent::Exited => {
@@ -2185,17 +2307,7 @@ impl Workspace {
             }
         })
         .detach();
-        let focus = view.read(cx).focus_handle(cx);
-        let session = self
-            .sessions
-            .entry(path.to_path_buf())
-            .or_insert_with(Session::new);
-        session.terminals_opened += 1;
-        let number = session.terminals_opened;
-        let ix = session.insert(Item::Terminal { view, number });
-        session.tab_scroll.scroll_to_item(ix);
-        window.focus(&focus, cx);
-        cx.notify();
+        view
     }
 
     /// Opens a worktree's file in a tab, or shows the tab it's already in.
@@ -2669,7 +2781,7 @@ impl Workspace {
         };
         match item.clone() {
             // Each worktree has its own; this one's goes.
-            Item::Changes => self.remove_item_at(worktree, ix, window, cx),
+            Item::Local | Item::Since => self.remove_item_at(worktree, ix, window, cx),
             Item::Terminal { view, .. } => {
                 if !view.read(cx).has_running_process() {
                     self.remove_item(&item, window, cx);
@@ -2808,12 +2920,14 @@ impl Workspace {
     /// asked already; otherwise it asks, and quits if told to.
     fn confirm_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.quit_confirmed {
+            self.save_terminals(true, cx);
             crate::quit::allow();
             return true;
         }
         let busy = self.running_in(|_| true, cx);
         let dirty = self.dirty_in(|_| true, cx);
         if busy == 0 && dirty.is_empty() {
+            self.save_terminals(true, cx);
             crate::quit::allow();
             return true;
         }
@@ -2882,6 +2996,8 @@ impl Workspace {
                         return;
                     }
                     this.quit_confirmed = true;
+                    // Before the terminals stop, so what they show is saved.
+                    this.save_terminals(true, cx);
                     crate::quit::allow();
                     cx.quit();
                 });
@@ -2893,13 +3009,21 @@ impl Workspace {
 
     // ---------- Changes ----------
 
+    /// Reads the worktree's changes again: the uncommitted ones and the
+    /// review since its base, from one copy of the index. One read at a
+    /// time; one asked for meanwhile runs after it. None while an action
+    /// runs there, which reads again when it's done.
     fn load_diff(&mut self, path: &Path, cx: &mut Context<Self>) {
         let base = self.base_of(path);
+        let base_note = self.base_note(path).map(str::to_string);
         // Only a worktree that's been shown has a diff to load: a refresh
         // arriving while one is deleted mustn't bring back its session.
         let Some(session) = self.sessions.get_mut(path) else {
             return;
         };
+        if session.scm.running {
+            return;
+        }
         let diff = &mut session.diff;
         if diff.loading {
             diff.stale = true;
@@ -2907,83 +3031,116 @@ impl Workspace {
         }
         diff.loading = true;
         diff.stale = false;
-        let expanded = diff.expanded.clone();
-        // The first time, the diff shows as plain text while it's coloured.
+        let since_expanded = diff.expanded.clone();
+        let local_expanded = session.local.expanded.clone();
+        // The first time, a diff shows as plain text while it's coloured.
         // After that it's coloured before it replaces the one on screen,
         // mostly from the cache, so it doesn't flash plain as agents work.
-        let colour_now = diff.loaded && !diff.colors.is_empty();
-        let cache = diff.color_cache.clone();
+        let colour = |d: &DiffState| (d.loaded && !d.colors.is_empty(), d.color_cache.clone());
+        let ((since_now, since_cache), (local_now, local_cache)) =
+            (colour(&session.diff), colour(&session.local));
+        let actions_done = session.scm.actions_done;
         let path = path.to_path_buf();
         cx.spawn(async move |this, cx| {
             let (task_path, task_base) = (path.clone(), base.clone());
             let result = cx
                 .background_spawn(async move {
-                    let changes = diff::collect(
+                    let read = scm::read(
                         &task_path,
                         task_base.as_deref(),
-                        &expanded,
+                        &since_expanded,
+                        &local_expanded,
                         diff::Limits::DEFAULT,
                     )?;
-                    let rows = build_rows(&changes.files);
-                    let colors =
-                        colour_now.then(|| diff::syntax_colors(&task_path, &changes.files, &cache));
-                    anyhow::Ok((changes, rows, colors))
+                    let since = read.since.map(|since| {
+                        let rows = build_rows(&since.files, None);
+                        let colors = since_now
+                            .then(|| diff::syntax_colors(&task_path, &since.files, &since_cache));
+                        (since, rows, colors)
+                    });
+                    let local_rows = build_rows(&read.local.files, Some(read.local.staged));
+                    let local_colors = local_now
+                        .then(|| diff::syntax_colors(&task_path, &read.local.files, &local_cache));
+                    anyhow::Ok((since, read.local, local_rows, local_colors))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let Some(session) = this.sessions.get_mut(&path) else {
                     return;
                 };
-                let diff = &mut session.diff;
-                diff.loading = false;
-                diff.loaded = true;
-                diff.base = base;
-                let mut colour_later = false;
+                session.diff.loading = false;
+                // An action finished, or started, while this read: it may
+                // show files as they were before it, so it's read again.
+                if session.scm.running || session.scm.actions_done != actions_done {
+                    session.diff.stale = false;
+                    this.load_diff(&path, cx);
+                    return;
+                }
+                let mut colour_later = Vec::new();
                 let mut statuses = None;
                 match result {
-                    Ok((changes, rows, colors)) => {
-                        statuses = Some(Arc::new(changes.statuses()));
-                        // Kept on the line being read, wherever it moved.
-                        let anchor = scroll_anchor(diff);
-                        diff.tree = Rc::new(change_tree::rows(&changes.files, &diff.collapsed));
-                        diff.problem = changes.compared.problem;
-                        diff.files = Arc::new(changes.files);
-                        diff.rows = Rc::new(rows.rows);
-                        diff.file_rows = rows.file_rows;
-                        diff.widest_row = rows.widest;
-                        diff.error = None;
-                        diff.generation += 1;
-                        colour_later = colors.is_none();
-                        diff.colors = Arc::new(colors.unwrap_or_default());
-                        if let Some(anchor) = anchor {
-                            restore_anchor(diff, anchor);
+                    Ok((since, local, local_rows, local_colors)) => {
+                        session.diff.base = base.as_deref().map(|b| git::short_ref(b).to_string());
+                        match since {
+                            Ok((since, rows, colors)) => {
+                                statuses = Some(Arc::new(since.statuses()));
+                                session.diff.problem = since.compared.problem.or(base_note);
+                                if take_files(&mut session.diff, since.files, 0, rows, colors) {
+                                    colour_later.push(Review::Since);
+                                }
+                            }
+                            Err(error) => {
+                                session.diff.loaded = true;
+                                session.diff.error =
+                                    Some(format!("Couldn't compare branches. {error:#}").into());
+                                session.diff.problem = None;
+                            }
+                        }
+                        session.scm.status = local.status;
+                        if take_files(
+                            &mut session.local,
+                            local.files,
+                            local.staged,
+                            local_rows,
+                            local_colors,
+                        ) {
+                            colour_later.push(Review::Local);
+                        }
+                        session.scm.read_landed(&session.local);
+                    }
+                    Err(error) => {
+                        let error: SharedString = format!("{error:#}").into();
+                        for diff in [&mut session.diff, &mut session.local] {
+                            diff.loaded = true;
+                            diff.error = Some(error.clone());
                         }
                     }
-                    Err(error) => diff.error = Some(format!("{error:#}").into()),
                 }
-                let stale = diff.stale;
+                session.rebuild_panel();
+                let stale = session.diff.stale;
                 if let Some(statuses) = statuses {
                     this.set_files(&path, Some(statuses), cx);
                 }
-                if colour_later {
-                    this.color_diff(&path, cx);
+                for review in colour_later {
+                    this.color_diff(&path, review, cx);
                 }
                 if stale {
                     this.load_diff(&path, cx);
                 }
-                this.reveal_in_diff(&path);
+                this.reveal_in_diff(&path, Review::Since);
+                this.reveal_in_diff(&path, Review::Local);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    /// Highlights the diff on screen in the background. One job at a time
-    /// per worktree: passes run at once would each start from an empty
-    /// cache, and all but the last be thrown away. One asked for while
-    /// another runs runs after it, for the newest diff.
-    fn color_diff(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let Some(diff) = self.sessions.get_mut(path).map(|s| &mut s.diff) else {
+    /// Highlights a diff on screen in the background. One job at a time per
+    /// review: passes run at once would each start from an empty cache, and
+    /// all but the last be thrown away. One asked for while another runs
+    /// runs after it, for the newest diff.
+    fn color_diff(&mut self, path: &Path, review: Review, cx: &mut Context<Self>) {
+        let Some(diff) = self.sessions.get_mut(path).map(|s| s.review_mut(review)) else {
             return;
         };
         if diff.coloring {
@@ -3003,7 +3160,7 @@ impl Workspace {
                 .background_spawn(async move { diff::syntax_colors(&task_path, &files, &cache) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let Some(diff) = this.sessions.get_mut(&path).map(|s| &mut s.diff) else {
+                let Some(diff) = this.sessions.get_mut(&path).map(|s| s.review_mut(review)) else {
                     return;
                 };
                 diff.coloring = false;
@@ -3012,7 +3169,7 @@ impl Workspace {
                     diff.colors = Arc::new(colors);
                     cx.notify();
                 } else if again || diff.colors.is_empty() {
-                    this.color_diff(&path, cx);
+                    this.color_diff(&path, review, cx);
                 }
             });
         })
@@ -3451,11 +3608,21 @@ impl Workspace {
         self.projects.iter().find(|p| p.root == root)
     }
 
-    /// The branch `worktree`'s changes are compared with.
+    /// The branch `worktree`'s changes are compared with: the one it was
+    /// made from, else the project's base. A project's root, which may not
+    /// be a worktree Git lists, gets the project's base.
     fn base_of(&self, worktree: &Path) -> Option<String> {
+        if let Some(found) = self.worktree(worktree) {
+            return found.base.base.clone();
+        }
         self.project_of(worktree)
             .and_then(|root| self.project(root))
             .and_then(|p| p.base.clone())
+    }
+
+    /// Why `worktree` isn't compared with the branch it was made from.
+    fn base_note(&self, worktree: &Path) -> Option<&str> {
+        self.worktree(worktree).and_then(|w| w.base.note.as_deref())
     }
 
     fn project_of(&self, worktree: &Path) -> Option<&Path> {
@@ -3548,6 +3715,7 @@ impl Project {
             base: None,
             base_commit: None,
             git_dir: None,
+            reflogs: Arc::default(),
             worktrees: Vec::new(),
             error: None,
             loaded: false,
@@ -3560,24 +3728,39 @@ struct ProjectState {
     base_commit: Option<String>,
     git_dir: Option<PathBuf>,
     worktrees: Vec<WorktreeEntry>,
+    bases: HashMap<PathBuf, git::WorktreeBase>,
 }
 
-/// A project's worktrees and base branch: a few quick Git commands.
-fn load_project(root: &Path, base_override: Option<String>) -> anyhow::Result<ProjectState> {
+/// A project's worktrees, its base branch, and the branch each worktree is
+/// compared with: a few quick Git commands.
+fn load_project(
+    root: &Path,
+    base_override: Option<String>,
+    reflogs: &mut git::Reflogs,
+) -> anyhow::Result<ProjectState> {
     if !root.exists() {
         anyhow::bail!("{} no longer exists", crate::paths::display(root));
     }
-    let worktrees = git::list_worktrees(root)?
+    let worktrees: Vec<WorktreeEntry> = git::list_worktrees(root)?
         .into_iter()
         .filter(|entry| !entry.is_bare)
         .collect();
     let base = base_override.or_else(|| git::detect_base(root));
     let base_commit = base.as_deref().and_then(|base| git::resolve(root, base));
+    let git_dir = git::common_dir(root).ok();
+    let bases = git::worktree_bases(
+        root,
+        &worktrees,
+        base.as_deref(),
+        git_dir.as_deref(),
+        reflogs,
+    );
     Ok(ProjectState {
         base,
         base_commit,
-        git_dir: git::common_dir(root).ok(),
+        git_dir,
         worktrees,
+        bases,
     })
 }
 
@@ -3686,11 +3869,47 @@ struct DiffRows {
     widest: Option<usize>,
 }
 
-fn build_rows(files: &[FileDiff]) -> DiffRows {
+/// Puts newly read files in a review, keeping the reader's place. Returns
+/// whether they still need colouring.
+fn take_files(
+    diff: &mut DiffState,
+    files: Vec<FileDiff>,
+    staged: usize,
+    rows: DiffRows,
+    colors: Option<diff::DiffColors>,
+) -> bool {
+    // Kept on the line being read, wherever it moved.
+    let anchor = scroll_anchor(diff);
+    diff.loaded = true;
+    diff.files = Arc::new(files);
+    diff.staged = staged;
+    diff.rows = Rc::new(rows.rows);
+    diff.file_rows = rows.file_rows;
+    diff.widest_row = rows.widest;
+    diff.error = None;
+    diff.generation += 1;
+    let colour_later = colors.is_none();
+    diff.colors = Arc::new(colors.unwrap_or_default());
+    if let Some(anchor) = anchor {
+        restore_anchor(diff, anchor);
+    }
+    colour_later
+}
+
+/// The diff's rows. With `staged`, the Changes tab's: a heading before
+/// the staged files and one before the rest.
+fn build_rows(files: &[FileDiff], staged: Option<usize>) -> DiffRows {
     let mut rows = Vec::new();
     let mut file_rows = Vec::new();
     let mut widest = (0, None);
     for (f, file) in files.iter().enumerate() {
+        match staged {
+            Some(staged) if f == 0 && staged > 0 => {
+                rows.push(Row::Section(scm::Section::Staged, f))
+            }
+            Some(staged) if f == staged => rows.push(Row::Section(scm::Section::Unstaged, f)),
+            _ => {}
+        }
         file_rows.push(rows.len());
         rows.push(Row::File(f));
         if file.binary
@@ -4134,7 +4353,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(|this, _: &ShowChanges, window, cx| {
                         this.show_panel(Panel::Changes, window, cx);
                         if let Some(path) = this.selected.clone() {
-                            this.open_changes(&path, None, window, cx);
+                            this.open_review(&path, Review::Local, None, window, cx);
                         }
                     }))
                     .on_action(cx.listener(|this, _: &ShowHistory, window, cx| {
@@ -4462,55 +4681,6 @@ impl Workspace {
                     ),
             )
             .child(body)
-    }
-
-    /// The changed files, each opening the diff at that file.
-    fn render_changes_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(path) = self.selected.clone() else {
-            return sidebar_hint("Pick a worktree to see its changes.").into_any_element();
-        };
-        let empty = DiffState::default();
-        let diff = self.sessions.get(&path).map(|s| &s.diff).unwrap_or(&empty);
-        if let Some((text, is_error)) = diff.placeholder() {
-            return sidebar_hint(text)
-                .when(is_error, |el| el.text_color(theme::red()))
-                .into_any_element();
-        }
-        let list_path = path.clone();
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .when_some(diff.problem.clone(), |el, problem| {
-                el.child(sidebar_hint(problem).text_color(theme::yellow()))
-            })
-            .child(
-                div()
-                    .px_4()
-                    .pb_2()
-                    .text_xs()
-                    .text_color(theme::faint())
-                    .truncate()
-                    .child(format!(
-                        "{} since {}",
-                        plural(diff.files.len(), "file"),
-                        diff.since()
-                    )),
-            )
-            .child(
-                uniform_list(
-                    "changed-files",
-                    diff.tree.len(),
-                    cx.processor(move |this, range: Range<usize>, _window, cx| {
-                        this.render_file_rows(&list_path, range, cx)
-                    }),
-                )
-                .track_scroll(&diff.files_scroll)
-                .flex_1()
-                .pb_1(),
-            )
-            .into_any_element()
     }
 
     /// The worktree's commits, newest first, a page at a time.
@@ -5030,6 +5200,26 @@ impl Workspace {
             .flex_col()
             .child(header)
             .child(tab_bar)
+            .when(self.failed_restores(&path) > 0, |el| {
+                let count = self.failed_restores(&path);
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px_2()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(theme::yellow())
+                        .child(format!("Couldn't restore {}.", plural(count, "terminal")))
+                        .child(
+                            button("manage-failed-restores", "Retry or forget…").on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.manage_failed_restores(&path, window, cx);
+                                }),
+                            ),
+                        ),
+                )
+            })
             .children(notice)
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
@@ -5091,16 +5281,36 @@ impl Workspace {
                         editor.is_dirty(),
                     )
                 }
-                Item::Changes => (
-                    Some(CHANGES_ICON.view(theme::yellow()).into_any_element()),
-                    match changes {
-                        Some(n) if n > 0 => format!("Changes ({n})").into(),
-                        _ => "Changes".into(),
-                    },
-                    None,
-                    false,
-                    false,
-                ),
+                Item::Local => {
+                    let n = self.sessions.get(path).map_or(0, |s| s.scm.changed_files);
+                    (
+                        Some(CHANGES_ICON.view(theme::yellow()).into_any_element()),
+                        match n {
+                            0 => "Changes".into(),
+                            n => format!("Changes ({n})").into(),
+                        },
+                        None,
+                        false,
+                        false,
+                    )
+                }
+                Item::Since => {
+                    let since = self
+                        .sessions
+                        .get(path)
+                        .map_or("the base", |s| s.diff.since())
+                        .to_string();
+                    (
+                        Some(CHANGES_ICON.view(theme::muted()).into_any_element()),
+                        match changes {
+                            Some(n) if n > 0 => format!("Since {since} ({n})").into(),
+                            _ => format!("Since {since}").into(),
+                        },
+                        None,
+                        false,
+                        false,
+                    )
+                }
             };
             let group: SharedString = format!("tab-{ix}").into();
             let worktree = path.to_path_buf();
@@ -5275,7 +5485,8 @@ impl Workspace {
                 .child(view)
                 .into_any_element(),
             Some(Item::Editor(editor)) => editor.into_any_element(),
-            Some(Item::Changes) => self.render_changes(path, cx),
+            Some(Item::Local) => self.render_changes(path, Review::Local, cx),
+            Some(Item::Since) => self.render_changes(path, Review::Since, cx),
             None => {
                 let (terminal_path, changes_path) = (path.to_path_buf(), path.to_path_buf());
                 div()
@@ -5307,7 +5518,7 @@ impl Workspace {
                         .text_color(theme::accent())
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                this.open_changes(&changes_path, None, window, cx)
+                                this.open_review(&changes_path, Review::Local, None, window, cx)
                             },
                         )),
                     )
@@ -5334,9 +5545,10 @@ impl Workspace {
             .on_click(cx.listener(move |this, _, window, cx| this.toggle_sidebar(edge, window, cx)))
     }
 
-    fn render_changes(&self, path: &Path, cx: &mut Context<Self>) -> AnyElement {
+    fn render_changes(&self, path: &Path, review: Review, cx: &mut Context<Self>) -> AnyElement {
         let empty = DiffState::default();
-        let diff = self.sessions.get(path).map(|s| &s.diff).unwrap_or(&empty);
+        let session = self.sessions.get(path);
+        let diff = session.map(|s| s.review(review)).unwrap_or(&empty);
 
         let message = |text: SharedString, color: Hsla| {
             div()
@@ -5348,11 +5560,24 @@ impl Workspace {
                 .child(text)
                 .into_any_element()
         };
-        if let Some((text, is_error)) = diff.placeholder() {
+        if let Some((text, is_error)) = diff.placeholder(review) {
             let color = if is_error {
                 theme::red()
             } else {
                 theme::muted()
+            };
+            let conflicts = session.map_or(0, |s| s.scm.status.conflicts.len());
+            let text = match conflicts {
+                0 => text,
+                _ if review == Review::Since || is_error || !diff.loaded => text,
+                1 => "One file has merge conflicts. Resolve it, then stage it from the CHANGES \
+                      panel."
+                    .into(),
+                n => format!(
+                    "{n} files have merge conflicts. Resolve them, then stage them from the \
+                     CHANGES panel."
+                )
+                .into(),
             };
             return message(text, color);
         }
@@ -5361,10 +5586,13 @@ impl Workspace {
         // thousands of lines.
         let path = path.to_path_buf();
         let list = uniform_list(
-            "diff",
+            match review {
+                Review::Local => "local-diff",
+                Review::Since => "diff",
+            },
             diff.rows.len(),
             cx.processor(move |this, range: Range<usize>, _window, cx| {
-                this.render_diff_rows(&path, range, cx)
+                this.render_diff_rows(&path, review, range, cx)
             }),
         )
         .track_scroll(&diff.scroll)
@@ -5381,132 +5609,35 @@ impl Workspace {
             .size_full()
             .flex()
             .flex_col()
-            .when_some(diff.problem.clone(), |el, problem| {
-                el.child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .text_xs()
-                        .text_color(theme::yellow())
-                        .border_b_1()
-                        .border_color(theme::border())
-                        .child(problem),
-                )
-            })
+            .when_some(
+                diff.problem.clone().filter(|_| review == Review::Since),
+                |el, problem| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .text_xs()
+                            .text_color(theme::yellow())
+                            .border_b_1()
+                            .border_color(theme::border())
+                            .child(problem),
+                    )
+                },
+            )
             .child(list)
             .into_any_element()
     }
 
-    /// The CHANGES tree's rows: folders open and close, a file shows its
-    /// change in the review.
-    fn render_file_rows(
-        &self,
-        path: &Path,
-        range: Range<usize>,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let Some(diff) = self.sessions.get(path).map(|s| &s.diff) else {
-            return Vec::new();
-        };
-        range
-            .filter_map(|ix| diff.tree.get(ix).map(|row| (ix, row)))
-            .filter_map(|(ix, row)| match row {
-                ChangeRow::Folder {
-                    path: folder,
-                    label,
-                    depth,
-                    expanded,
-                } => {
-                    let (worktree, folder) = (path.to_path_buf(), folder.clone());
-                    Some(
-                        tree_row(("change", ix), *depth)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::hover()))
-                            .child(tree_chevron(Some(*expanded)))
-                            .child(file_icons::folder_icon(&folder, *expanded))
-                            .child(div().min_w_0().truncate().child(label.clone()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_change_folder(&worktree, folder.clone(), cx)
-                            }))
-                            .into_any_element(),
-                    )
-                }
-                ChangeRow::File { file, depth } => {
-                    let file = diff.files.get(*file)?;
-                    let (worktree, file_path) = (path.to_path_buf(), file.path.clone());
-                    let full_path: SharedString = file.label().into();
-                    let name = file.name();
-                    let counts = match file.unread {
-                        Some(unread) => div()
-                            .text_color(theme::faint())
-                            .child(file_size(unread.bytes())),
-                        None => div()
-                            .flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_color(theme::green())
-                                    .child(format!("+{}", file.additions)),
-                            )
-                            .child(
-                                div()
-                                    .text_color(theme::red())
-                                    .child(format!("−{}", file.deletions)),
-                            ),
-                    };
-                    Some(
-                        tree_row(("change", ix), *depth)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::hover()))
-                            .child(tree_chevron(None))
-                            .child(file_icons::file_icon(&file.path))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(status_color(file.status))
-                                    .child(name),
-                            )
-                            .child(counts.flex_none().text_xs())
-                            .child(
-                                div()
-                                    .w_6()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(status_color(file.status))
-                                    .child(file.status.letter()),
-                            )
-                            .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(full_path.clone())
-                                    .build(window, cx)
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_changes(&worktree, Some(file_path.clone()), window, cx)
-                            }))
-                            .into_any_element(),
-                    )
-                }
-            })
-            .collect()
-    }
-
-    /// Opens or closes a folder in the CHANGES tree.
-    fn toggle_change_folder(&mut self, worktree: &Path, folder: PathBuf, cx: &mut Context<Self>) {
-        let Some(diff) = self.sessions.get_mut(worktree).map(|s| &mut s.diff) else {
-            return;
-        };
-        if !diff.collapsed.remove(&folder) {
-            diff.collapsed.insert(folder);
-        }
-        diff.tree = Rc::new(change_tree::rows(&diff.files, &diff.collapsed));
-        cx.notify();
-    }
-
     /// Shows a large file or releases its share of the expansion budget.
-    fn toggle_file_diff(&mut self, worktree: &Path, file: PathBuf, cx: &mut Context<Self>) {
+    fn toggle_file_diff(
+        &mut self,
+        worktree: &Path,
+        review: Review,
+        file: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(session) = self.sessions.get_mut(worktree) {
-            let expanded = &mut session.diff.expanded;
+            let expanded = &mut session.review_mut(review).expanded;
             if !expanded.remove(&file) {
                 expanded.insert(file);
             }
@@ -5518,11 +5649,32 @@ impl Workspace {
     fn render_diff_rows(
         &self,
         path: &Path,
+        review: Review,
         range: Range<usize>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let Some(diff) = self.sessions.get(path).map(|s| &s.diff) else {
+        let Some(session) = self.sessions.get(path) else {
             return Vec::new();
+        };
+        let diff = session.review(review);
+        // In the Changes tab, what can be done to a file or a hunk, by
+        // where it is: staged or not.
+        let local = review == Review::Local;
+        let section = |f: usize| {
+            if f < diff.staged {
+                scm::Section::Staged
+            } else {
+                scm::Section::Unstaged
+            }
+        };
+        let part = |f: usize| match section(f) {
+            scm::Section::Staged => scm_panel::Part::Staged,
+            scm::Section::Unstaged => scm_panel::Part::Unstaged,
+        };
+        let pending = |f: usize| {
+            diff.files
+                .get(f)
+                .is_some_and(|file| session.scm.is_pending(part(f), &file.path))
         };
         let number = |n: Option<u32>| {
             div()
@@ -5545,32 +5697,114 @@ impl Workspace {
                     .min_w_full()
                     .whitespace_nowrap();
                 match row {
+                    Row::Section(section, _) => {
+                        let (title, count) = match section {
+                            scm::Section::Staged => ("Staged Changes", diff.staged),
+                            scm::Section::Unstaged => {
+                                ("Changes", diff.files.len().saturating_sub(diff.staged))
+                            }
+                        };
+                        let worktree = path.to_path_buf();
+                        let actions: &[(&'static str, scm_panel::Verb)] = match section {
+                            scm::Section::Staged => &[("Unstage All", scm_panel::Verb::Unstage)],
+                            scm::Section::Unstaged => &[
+                                ("Discard All", scm_panel::Verb::Discard),
+                                ("Stage All", scm_panel::Verb::Stage),
+                            ],
+                        };
+                        let part = match section {
+                            scm::Section::Staged => scm_panel::Part::Staged,
+                            scm::Section::Unstaged => scm_panel::Part::Unstaged,
+                        };
+                        base.px_3()
+                            .gap_2()
+                            .bg(theme::sidebar_bg())
+                            .border_t_1()
+                            .border_color(theme::border())
+                            .font_family(theme::UI_FONT)
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::muted())
+                                    .child(format!("{title} · {}", plural(count, "file"))),
+                            )
+                            .children(actions.iter().enumerate().map(|(n, &(label, verb))| {
+                                let worktree = worktree.clone();
+                                let make = if verb == scm_panel::Verb::Discard {
+                                    danger_button
+                                } else {
+                                    button
+                                };
+                                make(("section-action", ix * 4 + n), label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.act(
+                                            &worktree,
+                                            part,
+                                            scm_panel::Target::All,
+                                            verb,
+                                            window,
+                                            cx,
+                                        )
+                                    }))
+                                    .into_any_element()
+                            }))
+                            .into_any_element()
+                    }
                     Row::File(file_ix) => {
                         let file = &diff.files[*file_ix];
                         let name = match &file.old_path {
                             Some(old) => format!("{} → {}", old.to_string_lossy(), file.label()),
                             None => file.label(),
                         };
+                        let busy = local && pending(*file_ix);
+                        let file_actions: &[(&'static str, scm_panel::Verb)] = if !local || busy {
+                            &[]
+                        } else if section(*file_ix) == scm::Section::Staged {
+                            &[("Unstage", scm_panel::Verb::Unstage)]
+                        } else if session.scm.status.submodules.contains(&file.path) {
+                            &[("Stage", scm_panel::Verb::Stage)]
+                        } else {
+                            &[
+                                ("Discard", scm_panel::Verb::Discard),
+                                ("Stage", scm_panel::Verb::Stage),
+                            ]
+                        };
                         base.px_3()
                             .gap_2()
                             .bg(theme::panel_bg())
                             .border_t_1()
                             .border_color(theme::border())
-                            .child(
-                                div()
-                                    .text_color(status_color(file.status))
-                                    .child(file.status.letter()),
-                            )
+                            .child(div().text_color(status_color(file.status)).child(if busy {
+                                "…"
+                            } else {
+                                file.status.letter()
+                            }))
                             .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
                             .when(diff.expanded.contains(&file.path), |el| {
                                 let worktree = path.to_path_buf();
                                 let file = file.path.clone();
                                 el.child(button(("collapse-diff", ix), "Collapse").on_click(
                                     cx.listener(move |this, _, _, cx| {
-                                        this.toggle_file_diff(&worktree, file.clone(), cx)
+                                        this.toggle_file_diff(&worktree, review, file.clone(), cx)
                                     }),
                                 ))
                             })
+                            .children(file_actions.iter().enumerate().map(|(n, &(label, verb))| {
+                                let (worktree, verb, part) =
+                                    (path.to_path_buf(), verb, part(*file_ix));
+                                let target = scm_panel::Target::File(file.path.clone());
+                                let make = if verb == scm_panel::Verb::Discard {
+                                    danger_button
+                                } else {
+                                    button
+                                };
+                                make(("file-action", ix * 4 + n), label)
+                                    .font_family(theme::UI_FONT)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.act(&worktree, part, target.clone(), verb, window, cx)
+                                    }))
+                                    .into_any_element()
+                            }))
                             .into_any_element()
                     }
                     Row::Note(f) => {
@@ -5622,7 +5856,12 @@ impl Workspace {
                                 } else {
                                     button(("show-diff", ix), "Show diff")
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_file_diff(&worktree, name.clone(), cx)
+                                            this.toggle_file_diff(
+                                                &worktree,
+                                                review,
+                                                name.clone(),
+                                                cx,
+                                            )
                                         }))
                                         .into_any_element()
                                 })
@@ -5637,12 +5876,63 @@ impl Workspace {
                             diff.files[*f].hidden_lines
                         ))
                         .into_any_element(),
-                    Row::Hunk(f, h) => base
-                        .px_3()
-                        .bg(theme::hunk_bg())
-                        .text_color(theme::accent().opacity(0.8))
-                        .child(display_text(&diff.files[*f].hunks[*h].header))
-                        .into_any_element(),
+                    Row::Hunk(f, h) => {
+                        let file = &diff.files[*f];
+                        let verbs: &[(&'static str, scm::HunkAction)] =
+                            if !local || pending(*f) || !scm::hunks_allowed(file) {
+                                &[]
+                            } else if section(*f) == scm::Section::Staged {
+                                &[("Unstage", scm::HunkAction::Unstage)]
+                            } else {
+                                &[
+                                    ("Discard", scm::HunkAction::Discard),
+                                    ("Stage", scm::HunkAction::Stage),
+                                ]
+                            };
+                        // With lines picked, the buttons take only those.
+                        let picked = session
+                            .scm
+                            .picked_in(diff, *f, *h)
+                            .map_or(0, |p| p.lines.len());
+                        let what = match picked {
+                            0 => "Hunk".to_string(),
+                            n => plural(n, "Line"),
+                        };
+                        base.px_3()
+                            .gap_2()
+                            .bg(theme::hunk_bg())
+                            .text_color(theme::accent().opacity(0.8))
+                            .child(display_text(&file.hunks[*h].header))
+                            .children(verbs.iter().enumerate().map(|(n, &(verb, action))| {
+                                let (worktree, action, f, h) = (path.to_path_buf(), action, *f, *h);
+                                let make = if action == scm::HunkAction::Discard {
+                                    danger_button
+                                } else {
+                                    button
+                                };
+                                make(("hunk-action", ix * 4 + n), format!("{verb} {what}"))
+                                    .py_0()
+                                    .text_xs()
+                                    .font_family(theme::UI_FONT)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.act_on_hunk(&worktree, f, h, action, window, cx)
+                                    }))
+                                    .into_any_element()
+                            }))
+                            .when(picked > 0, |el| {
+                                let worktree = path.to_path_buf();
+                                el.child(
+                                    button(("hunk-action", ix * 4 + 3), "Clear")
+                                        .py_0()
+                                        .text_xs()
+                                        .font_family(theme::UI_FONT)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.clear_picked(&worktree, cx)
+                                        })),
+                                )
+                            })
+                            .into_any_element()
+                    }
                     Row::Line(f, h, l) => {
                         let line = &diff.files[*f].hunks[*h].lines[*l];
                         let (sign, bg, color, word_bg) = match line.kind {
@@ -5687,14 +5977,59 @@ impl Workspace {
                         });
                         let highlights: Vec<_> = gpui::combine_highlights(syntax, words).collect();
                         let (text, highlights) = display_line(&line.text, line.cut, &highlights);
+                        // In the Changes tab a changed line can be picked,
+                        // to take it on its own: click, or Shift-click for
+                        // a range.
+                        let pickable = local
+                            && matches!(line.kind, LineKind::Added | LineKind::Removed)
+                            && !pending(*f)
+                            && scm::hunks_allowed(&diff.files[*f]);
+                        let picked = pickable
+                            && session
+                                .scm
+                                .picked_in(diff, *f, *h)
+                                .is_some_and(|p| p.lines.contains(l));
+                        let base = if pickable {
+                            let (worktree, f, h, l) = (path.to_path_buf(), *f, *h, *l);
+                            base.cursor_pointer().on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, _, cx| {
+                                    let range = event.modifiers().shift;
+                                    this.pick_line(&worktree, f, h, l, range, cx)
+                                },
+                            ))
+                        } else {
+                            base
+                        };
+                        let sign_color = if picked {
+                            theme::accent()
+                        } else {
+                            theme::faint()
+                        };
+                        let bg = if picked {
+                            Some(match line.kind {
+                                LineKind::Added => theme::added_word_bg(),
+                                _ => theme::removed_word_bg(),
+                            })
+                        } else {
+                            bg
+                        };
                         base.when_some(bg, |el, bg| el.bg(bg))
+                            // Every line has the bar's room, so a pick
+                            // doesn't move its text.
+                            .when(local, |el| {
+                                el.border_l_2().border_color(if picked {
+                                    theme::accent()
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                            })
                             .child(number(line.old))
                             .child(number(line.new))
                             .child(
                                 div()
                                     .w(px(16.))
                                     .flex_none()
-                                    .text_color(theme::faint())
+                                    .text_color(sign_color)
                                     .child(sign),
                             )
                             .child(
@@ -6122,6 +6457,15 @@ pub fn shortcut_shift(key: &str) -> String {
         format!("Ctrl+Shift+{key}")
     }
 }
+
+#[path = "workspace_restore.rs"]
+mod restore;
+
+#[path = "workspace_agents.rs"]
+mod agent_watch;
+
+#[path = "workspace_scm.rs"]
+mod scm_panel;
 
 #[cfg(test)]
 #[path = "workspace_tests.rs"]

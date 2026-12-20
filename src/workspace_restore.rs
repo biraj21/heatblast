@@ -16,7 +16,7 @@
 //!   old path starts clean. Otherwise a file goes only once its project has
 //!   loaded and the worktree's folder is really gone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,6 +43,8 @@ enum Written {
 
 pub(super) struct Saves {
     folder: PathBuf,
+    /// Where each terminal's shell history goes.
+    pub(super) history_folder: PathBuf,
     /// What was saved, by worktree, until it's restored. `None` until the
     /// files have been read.
     loaded: Option<HashMap<PathBuf, SavedWorktree>>,
@@ -66,6 +68,7 @@ impl Saves {
     pub(super) fn new(config_path: &Path) -> Self {
         Self {
             folder: saved_terminals::folder(config_path),
+            history_folder: terminal::shell_history::folder(config_path),
             loaded: None,
             owned: HashMap::new(),
             newest: Arc::default(),
@@ -182,6 +185,7 @@ fn unchanged(a: &SavedWorktree, b: &SavedWorktree) -> bool {
             a.number == b.number
                 && a.cwd == b.cwd
                 && a.running == b.running
+                && a.history == b.history
                 && Arc::ptr_eq(&a.lines, &b.lines)
         })
 }
@@ -190,6 +194,7 @@ fn start_saved(
     worktree: &Path,
     terminal: &SavedTerminal,
     when: &str,
+    history_folder: &Path,
 ) -> anyhow::Result<terminal::Spawned> {
     let mut note = format!("Restored · {when}");
     let cwd = match &terminal.cwd {
@@ -206,11 +211,13 @@ fn start_saved(
     if let Some(running) = &terminal.running {
         note.push_str(&format!(" · {} was running", running.label()));
     }
-    terminal::spawn_restored(cwd, &terminal.lines, &note)
+    // A save from before terminals had their own history starts a new one.
+    let history = terminal::ShellHistory::open(history_folder, terminal.history.as_deref());
+    terminal::spawn_restored(cwd, &terminal.lines, &note, Some(history))
 }
 
 /// Shells started for a worktree deleted during restore must be hung up.
-struct PendingShell(Option<terminal::Spawned>);
+pub(super) struct PendingShell(pub(super) Option<terminal::Spawned>);
 impl Drop for PendingShell {
     fn drop(&mut self) {
         if let Some(shell) = self.0.take() {
@@ -232,6 +239,34 @@ fn saved_when(seconds: i64) -> String {
 }
 
 impl Workspace {
+    /// Deletes the shell histories of terminals that are neither open nor
+    /// saved (see `terminal::shell_history::prune`).
+    fn prune_shell_histories(&self, cx: &mut Context<Self>) {
+        let mut keep = HashSet::new();
+        let saved = self.saves.loaded.iter().flat_map(|loaded| loaded.values());
+        for tab in saved.flat_map(|worktree| &worktree.terminals).chain(
+            self.saves
+                .preserved_tabs
+                .values()
+                .flatten()
+                .map(|(_, tab)| tab),
+        ) {
+            keep.extend(tab.history.clone());
+        }
+        for session in self.sessions.values() {
+            for item in &session.items {
+                if let Item::Terminal { view, .. } = item {
+                    keep.extend(view.read(cx).history_id().map(String::from));
+                }
+            }
+        }
+        let folder = self.saves.history_folder.clone();
+        cx.background_spawn(async move {
+            terminal::shell_history::prune(&folder, &keep, terminal::shell_history::UNUSED_KEPT);
+        })
+        .detach();
+    }
+
     /// Reads the saved terminals in the background, then restores the
     /// worktree shown if it was selected meanwhile.
     pub(super) fn load_saved_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -271,6 +306,11 @@ impl Workspace {
                     .collect();
                 for root in roots {
                     this.prune_saved_terminals(&root);
+                }
+                // A save that couldn't be read may name histories too: none
+                // is deleted until every save reads.
+                if warnings.is_empty() {
+                    this.prune_shell_histories(cx);
                 }
                 // Worktrees that opened a terminal before the files were
                 // read get theirs back too, ahead of the new one.
@@ -414,6 +454,7 @@ impl Workspace {
         // Until the restored views are attached, a quit must preserve
         // both the original tabs and any newly opened meanwhile.
         self.saves.preserved_tabs.insert(path.clone(), tabs.clone());
+        let history_folder = self.saves.history_folder.clone();
         cx.spawn_in(window, async move |this, cx| {
             let when = saved_when(saved_at);
             let mut restored = Vec::new();
@@ -421,10 +462,11 @@ impl Workspace {
             let mut shown = None;
             for (ix, tab) in tabs {
                 let (root, when) = (path.clone(), when.clone());
+                let history_folder = history_folder.clone();
                 let (tab, result) = cx
                     .background_spawn(async move {
-                        let result =
-                            start_saved(&root, &tab, &when).map(|shell| PendingShell(Some(shell)));
+                        let result = start_saved(&root, &tab, &when, &history_folder)
+                            .map(|shell| PendingShell(Some(shell)));
                         (tab, result)
                     })
                     .await;
@@ -504,6 +546,10 @@ impl Workspace {
                 {
                     window.focus(&focus, cx);
                 }
+                // Saved now, not at the next tick, so a terminal that got a
+                // new history id (see `ShellHistory::open`) keeps it after a
+                // crash.
+                this.save_terminals(false, cx);
                 cx.notify();
             });
         })
@@ -558,6 +604,7 @@ impl Workspace {
                     cwd: view.current_dir(),
                     lines: view.saved_lines(flush),
                     running: view.running_to_save(),
+                    history: view.history_id().map(String::from),
                 })
             })
             .collect::<Vec<_>>();
@@ -761,6 +808,7 @@ mod tests {
             saved_at: 0,
             shown: None,
             terminals: vec![SavedTerminal {
+                history: None,
                 number: 1,
                 cwd: None,
                 lines: lines.into(),

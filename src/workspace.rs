@@ -2326,14 +2326,45 @@ impl Workspace {
     fn open_terminal(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         // Saved ones come back first, so the new one follows them.
         self.restore_terminals(path, window, cx);
-        let spawned = match terminal::spawn(path) {
-            Ok(spawned) => spawned,
-            Err(error) => {
-                self.show_error(format!("Couldn't start a terminal: {error:#}"));
-                cx.notify();
-                return;
-            }
-        };
+        // The shell starts in the background, with its history set up
+        // there, since both touch the disk, as restored shells do.
+        let folder = self.saves.history_folder.clone();
+        let worktree = path.to_path_buf();
+        cx.spawn_in(window, async move |this, cx| {
+            let cwd = worktree.clone();
+            let started = cx
+                .background_spawn(async move {
+                    let history = terminal::ShellHistory::open(&folder, None);
+                    terminal::spawn(&cwd, Some(history))
+                        .map(|shell| restore::PendingShell(Some(shell)))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match started {
+                Ok(mut shell) => {
+                    // A worktree deleted meanwhile gets none; the shell is
+                    // hung up as `shell` goes.
+                    if this.worktree(&worktree).is_some() || this.sessions.contains_key(&worktree) {
+                        let spawned = shell.0.take().expect("a new shell");
+                        this.attach_new_terminal(&worktree, spawned, window, cx);
+                    }
+                }
+                Err(error) => {
+                    this.show_error(format!("Couldn't start a terminal: {error:#}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Adds a tab for a new terminal's shell, started by `open_terminal`.
+    fn attach_new_terminal(
+        &mut self,
+        path: &Path,
+        spawned: terminal::Spawned,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let view = self.terminal_view(spawned, window, cx);
         let focus = view.read(cx).focus_handle(cx);
         let session = self
@@ -2345,7 +2376,14 @@ impl Workspace {
         let ix = session.insert(Item::Terminal { view, number });
         session.tab_scroll.scroll_to_item(ix);
         self.saves.own(path);
-        window.focus(&focus, cx);
+        // Saved now, not at the next tick, so after a crash it comes back,
+        // with whatever its history holds by then.
+        self.save_terminals(false, cx);
+        // Started a moment after it was asked for: it takes the keyboard
+        // only if its worktree is still the one shown.
+        if self.selected.as_deref() == Some(path) {
+            window.focus(&focus, cx);
+        }
         cx.notify();
     }
 

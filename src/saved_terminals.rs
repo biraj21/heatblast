@@ -60,6 +60,10 @@ pub struct SavedTerminal {
     /// What it was running, to type back at its prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<Running>,
+    /// The id of its own shell history (see `terminal::shell_history`).
+    /// Saves from before there was one have none, and get a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<String>,
 }
 
 /// Where the files go: a `terminals` folder beside the config.
@@ -168,6 +172,15 @@ fn load(path: &Path) -> Result<Option<(SavedWorktree, Option<Stamp>)>> {
     }
     worktree.terminals.truncate(MAX_TERMINALS);
     for terminal in &mut worktree.terminals {
+        // Only one Heatblast could have made, so it names a file in the
+        // history folder and no other.
+        if terminal
+            .history
+            .as_deref()
+            .is_some_and(|id| !crate::terminal::shell_history::is_id(id))
+        {
+            terminal.history = None;
+        }
         if !snapshot::is_safe(&terminal.lines) {
             log::warn!(
                 "dropping the saved lines of terminal {} in {}: they hold more than text",
@@ -403,6 +416,7 @@ mod tests {
             shown: Some(1),
             terminals: vec![
                 SavedTerminal {
+                    history: None,
                     number: 1,
                     cwd: Some("/src/app/web".into()),
                     lines: "\x1b[0;1mhello\x1b[0m\r\n".into(),
@@ -411,6 +425,7 @@ mod tests {
                     }),
                 },
                 SavedTerminal {
+                    history: None,
                     number: 3,
                     cwd: None,
                     lines: Default::default(),
@@ -609,6 +624,7 @@ mod tests {
         let mut saved = worktree("/a");
         saved.terminals = (0..100)
             .map(|number| SavedTerminal {
+                history: None,
                 number,
                 cwd: None,
                 lines: Default::default(),

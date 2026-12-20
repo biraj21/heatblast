@@ -68,7 +68,7 @@ impl Harness {
             gpui_platform::current_headless_renderer,
         );
         cx.allow_parking();
-        let spawned = spawn(cwd).unwrap();
+        let spawned = spawn(cwd, None).unwrap();
         let window = cx
             .open_window(frame, move |window, cx| {
                 let terminal = cx.new(|cx| TerminalView::new(spawned, window, cx));

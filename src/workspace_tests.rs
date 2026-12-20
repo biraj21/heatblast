@@ -2545,6 +2545,86 @@ fn tabs_move_and_close_like_other_editors() {
     assert_eq!(session.insert(Item::Since), 1);
 }
 
+/// A crash soon after a terminal opens, before the periodic save: it's
+/// saved as it opens, so it comes back after the restart with its history.
+#[gpui::test]
+async fn a_new_terminal_survives_a_crash_with_its_history(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let config_path = dir.path().join("config.json");
+    let (window, mut first) = open(cx, config_path.clone());
+    let workspace = window.root(&mut first).unwrap();
+    let worktree = load_project_and_saves(&workspace, &root, &mut first);
+    workspace.update_in(&mut first, |w, window, cx| {
+        w.select(worktree.clone(), window, cx);
+        w.open_terminal(&worktree, window, cx);
+    });
+    wait_for(&mut first, "the terminal", |cx| {
+        !selected_terminals(&workspace, cx).is_empty()
+    });
+    let terminal = selected_terminals(&workspace, &mut first).remove(0);
+    let id = terminal.read_with(&first, |t, _| t.history_id().unwrap().to_string());
+    // What its shell wrote, whatever the shell.
+    let history_folder = crate::terminal::shell_history::folder(&config_path);
+    fs::write(history_folder.join(&id), "echo typed\n").unwrap();
+    let file = workspace.read_with(&first, |w, _| {
+        crate::saved_terminals::file(w.saves.folder(), &worktree)
+    });
+    wait_for(&mut first, "the save", |_| {
+        fs::read_to_string(&file).is_ok_and(|text| text.contains(&id))
+    });
+    // The crash: no save at quit.
+    first.update(|window, _| window.remove_window());
+    drop((terminal, workspace));
+    first.run_until_parked();
+
+    let (window, mut second) = open(cx, config_path);
+    let workspace = window.root(&mut second).unwrap();
+    let worktree = load_project_and_saves(&workspace, &root, &mut second);
+    workspace.update_in(&mut second, |w, window, cx| {
+        w.select(worktree.clone(), window, cx)
+    });
+    wait_for(&mut second, "the restored terminal", |cx| {
+        !selected_terminals(&workspace, cx).is_empty()
+    });
+    let terminal = selected_terminals(&workspace, &mut second).remove(0);
+    assert_eq!(
+        terminal.read_with(&second, |t, _| t.history_id().map(String::from)),
+        Some(id.clone())
+    );
+    second.run_until_parked();
+    assert_eq!(
+        fs::read_to_string(history_folder.join(&id)).unwrap(),
+        "echo typed\n"
+    );
+}
+
+/// A new terminal starts in the background, and one whose worktree goes
+/// meanwhile gets no tab.
+#[gpui::test]
+async fn a_new_terminal_starts_in_the_background(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let worktree = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(worktree.clone(), window, cx);
+        w.open_terminal(&worktree, window, cx);
+        // Not there yet: the shell is still starting.
+        assert!(
+            w.sessions
+                .get(&worktree)
+                .is_none_or(|s| s.terminals().next().is_none())
+        );
+        w.forget_worktree(&worktree, cx);
+    });
+    cx.run_until_parked();
+    workspace.read_with(&cx, |w, _| assert!(!w.sessions.contains_key(&worktree)));
+}
+
 #[gpui::test]
 async fn sidebars_close_give_their_room_and_are_remembered(cx: &mut TestAppContext) {
     let (dir, root) = repo();
@@ -2559,6 +2639,9 @@ async fn sidebars_close_give_their_room_and_are_remembered(cx: &mut TestAppConte
     workspace.update_in(&mut cx, |w, window, cx| {
         w.select(worktree.clone(), window, cx);
         w.open_terminal(&worktree, window, cx);
+    });
+    wait_for(&mut cx, "the terminal", |cx| {
+        !selected_terminals(&workspace, cx).is_empty()
     });
     let terminal = selected_terminals(&workspace, &mut cx).remove(0);
     let columns = |cx: &mut VisualTestContext| {
@@ -3672,6 +3755,13 @@ async fn terminals_come_back_after_a_restart(cx: &mut TestAppContext) {
     });
     first.dispatch_action(NewTerminal);
     first.dispatch_action(ActivateTab(0));
+    // Each has its own shell history.
+    let histories: Vec<String> = selected_terminals(&workspace, &mut first)
+        .iter()
+        .map(|t| t.read_with(&first, |t, _| t.history_id().unwrap().to_string()))
+        .collect();
+    assert_eq!(histories.len(), 2);
+    assert_ne!(histories[0], histories[1]);
     let file = workspace.read_with(&first, |w, _| {
         crate::saved_terminals::file(w.saves.folder(), &worktree)
     });
@@ -3683,13 +3773,37 @@ async fn terminals_come_back_after_a_restart(cx: &mut TestAppContext) {
     workspace.update(&mut first, |w, cx| w.save_terminals(true, cx));
     assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), written);
     first.update(|window, _| window.remove_window());
+    // Quit: the views go, and with them their hold on their histories.
+    drop((terminal, workspace));
     first.run_until_parked();
+
+    // A history no terminal names, as a closed one leaves.
+    // Histories no terminal names: one a terminal closed long ago left, and
+    // a recent one, as a terminal whose first save failed leaves.
+    let history_folder = crate::terminal::shell_history::folder(&config_path);
+    fs::write(history_folder.join("00000000000000aa"), "echo closed\n").unwrap();
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+    fs::File::options()
+        .write(true)
+        .open(history_folder.join("00000000000000aa"))
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    fs::write(history_folder.join("00000000000000bb"), "echo unsaved\n").unwrap();
 
     // Started again: both come back when the worktree is selected, the
     // first one shown, in its folder, with its lines above the new prompt.
     let (window, mut second) = open(cx, config_path.clone());
     let workspace = window.root(&mut second).unwrap();
     let worktree = load_project_and_saves(&workspace, &root, &mut second);
+    // Every save read, so it goes, and the saved terminals' stay.
+    wait_for(&mut second, "the closed terminal's history to go", |_| {
+        !history_folder.join("00000000000000aa").exists()
+    });
+    assert!(history_folder.join("00000000000000bb").exists(), "recent");
+    for id in &histories {
+        assert!(history_folder.join(format!("{id}.claim")).exists());
+    }
     assert!(selected_terminals(&workspace, &mut second).is_empty());
     workspace.update_in(&mut second, |w, window, cx| {
         w.select(worktree.clone(), window, cx)
@@ -3713,8 +3827,26 @@ async fn terminals_come_back_after_a_restart(cx: &mut TestAppContext) {
         assert_eq!(numbers, [1, 2]);
         assert_eq!(session.terminals_opened, 2);
     });
+    // With the same histories as before.
+    let restored_histories: Vec<String> = terminals
+        .iter()
+        .map(|t| t.read_with(&second, |t, _| t.history_id().unwrap().to_string()))
+        .collect();
+    assert_eq!(restored_histories, histories);
     let restored = screen(&terminals[0], &mut second);
     assert!(restored.lines().any(|l| l == "marker-42"), "{restored}");
+    // Up brings back that terminal's own last command (with zsh, whose
+    // history Heatblast sets up), which prints the marker again.
+    if std::env::var("SHELL").is_ok_and(|shell| shell.ends_with("/zsh")) {
+        second.simulate_keystrokes("up enter");
+        wait_for(&mut second, "the marker again", |cx| {
+            screen(&terminals[0], cx)
+                .lines()
+                .filter(|l| *l == "marker-42")
+                .count()
+                == 2
+        });
+    }
     assert!(restored.contains("[Restored · "), "{restored}");
     second.simulate_keystrokes("p w d enter");
     wait_for(&mut second, "pwd to print sub", |cx| {
@@ -3727,6 +3859,12 @@ async fn terminals_come_back_after_a_restart(cx: &mut TestAppContext) {
     workspace.read_with(&second, |w, _| {
         assert_eq!(w.sessions[&worktree].terminals_opened, 3)
     });
+    // It has a history of its own.
+    let all: std::collections::HashSet<String> = selected_terminals(&workspace, &mut second)
+        .iter()
+        .map(|t| t.read_with(&second, |t, _| t.history_id().unwrap().to_string()))
+        .collect();
+    assert_eq!(all.len(), 3);
 
     // Closing every terminal removes the file.
     wait_for(&mut second, "the shells to be idle", |cx| {
@@ -3760,6 +3898,7 @@ async fn saved_terminals_are_left_alone_until_visited_and_pruned_once_gone(
         saved_at: 1_797_000_000,
         shown: None,
         terminals: vec![SavedTerminal {
+            history: None,
             number: 4,
             cwd,
             lines: "\x1b[0;32mold output\x1b[0m\r\n".into(),
@@ -3833,6 +3972,7 @@ async fn tampered_lines_are_not_shown(cx: &mut TestAppContext) {
         saved_at: 1_797_000_000,
         shown: Some(0),
         terminals: vec![SavedTerminal {
+            history: None,
             number: 1,
             cwd: None,
             // Asks the terminal where its cursor is, which would type the
@@ -4036,6 +4176,7 @@ async fn failed_shell_restore_survives_a_save(cx: &mut TestAppContext) {
     let config = dir.path().join("config.json");
     let folder = saved::folder(&config);
     let tab = saved::SavedTerminal {
+        history: None,
         number: 2,
         cwd: None,
         running: None,
@@ -4098,6 +4239,7 @@ async fn quitting_while_restoring_keeps_old_and_new_tabs(cx: &mut TestAppContext
     let folder = saved::folder(&config);
     let path = root.canonicalize().unwrap();
     let old = saved::SavedTerminal {
+        history: None,
         number: 4,
         cwd: None,
         running: None,
@@ -4118,9 +4260,11 @@ async fn quitting_while_restoring_keeps_old_and_new_tabs(cx: &mut TestAppContext
     let (window, mut cx) = open(cx, config);
     let workspace = window.root(&mut cx).unwrap();
     load_project_and_saves(&workspace, &root, &mut cx);
+    // A new terminal added while the old one is still being restored.
     workspace.update_in(&mut cx, |w, window, cx| {
         w.select(path.clone(), window, cx);
-        w.open_terminal(&path, window, cx);
+        let shell = crate::terminal::spawn(&path, None).unwrap();
+        w.attach_new_terminal(&path, shell, window, cx);
         w.save_terminals(true, cx);
     });
     let loaded = saved::load_all(&folder);
@@ -4146,6 +4290,7 @@ async fn a_failed_restore_can_be_retried_after_a_folder_returns(cx: &mut TestApp
             saved_at: 0,
             shown: None,
             terminals: vec![saved::SavedTerminal {
+                history: None,
                 number: 1,
                 cwd: None,
                 running: None,
@@ -4198,9 +4343,15 @@ async fn corrupt_terminal_save_is_reported_and_replaced_after_opening_a_shell(
     fs::create_dir(&folder).unwrap();
     let path = saved::file(&folder, &root);
     fs::write(&path, b"{broken").unwrap();
+    // A history the broken save may name is kept.
+    let histories = crate::terminal::shell_history::folder(&config);
+    fs::create_dir(&histories).unwrap();
+    fs::write(histories.join("00000000000000aa"), "echo kept\n").unwrap();
     let (window, mut cx) = open(cx, config);
     let workspace = window.root(&mut cx).unwrap();
     load_project_and_saves(&workspace, &root, &mut cx);
+    cx.run_until_parked();
+    assert!(histories.join("00000000000000aa").exists());
     workspace.update_in(&mut cx, |w, window, cx| {
         assert!(
             w.notice
@@ -4209,6 +4360,11 @@ async fn corrupt_terminal_save_is_reported_and_replaced_after_opening_a_shell(
         );
         w.select(root.clone(), window, cx);
         w.open_terminal(&root, window, cx);
+    });
+    wait_for(&mut cx, "the terminal", |cx| {
+        !selected_terminals(&workspace, cx).is_empty()
+    });
+    workspace.update_in(&mut cx, |w, _, cx| {
         w.save_terminals(true, cx);
         assert!(w.notice.as_ref().is_some_and(|n| n.text.contains(".bad")));
     });

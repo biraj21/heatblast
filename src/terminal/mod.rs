@@ -17,6 +17,7 @@ pub mod foreground;
 pub mod glyphs;
 pub mod keys;
 pub mod mouse;
+pub mod shell_history;
 pub mod snapshot;
 
 use std::borrow::Cow;
@@ -58,6 +59,7 @@ use unicode_width::UnicodeWidthStr;
 
 #[cfg(unix)]
 use foreground::{children, open_file};
+pub use shell_history::ShellHistory;
 
 use crate::agents::{self, Running};
 use crate::file_tree::DraggedFile;
@@ -230,6 +232,9 @@ pub struct TerminalView {
     /// the copy from before it opened is kept.
     lines: Option<(Arc<str>, Instant)>,
     copying: bool,
+    /// The terminal's own shell history (see [`shell_history`]), whose
+    /// lock is held while the view lives.
+    history: Option<ShellHistory>,
     /// The program in the foreground, as last looked at; `None` at the
     /// shell's prompt.
     foreground: Option<Foreground>,
@@ -275,6 +280,7 @@ pub struct Spawned {
     replies: Arc<AtomicUsize>,
     #[cfg(unix)]
     process: (i32, std::fs::File),
+    history: Option<ShellHistory>,
 }
 
 impl Spawned {
@@ -285,8 +291,10 @@ impl Spawned {
 
 /// Starts the user's login shell in `cwd`. This is separate from creating
 /// the view so a failure can be reported before any view exists.
-pub fn spawn(cwd: &Path) -> anyhow::Result<Spawned> {
-    spawn_with(cwd, None, login_shell())
+/// With `history`, the shell keeps its own history there (see
+/// [`shell_history`]).
+pub fn spawn(cwd: &Path, history: Option<ShellHistory>) -> anyhow::Result<Spawned> {
+    spawn_with(cwd, None, login_shell(), history)
 }
 
 /// Starts `program` with `args` instead of the login shell, for tests that
@@ -294,19 +302,25 @@ pub fn spawn(cwd: &Path) -> anyhow::Result<Spawned> {
 #[cfg(test)]
 pub fn spawn_shell(cwd: &Path, program: &str, args: &[&str]) -> anyhow::Result<Spawned> {
     let args = args.iter().map(|a| a.to_string()).collect();
-    spawn_with(cwd, None, Some(tty::Shell::new(program.into(), args)))
+    spawn_with(cwd, None, Some(tty::Shell::new(program.into(), args)), None)
 }
 
 /// Starts a shell like [`spawn`], with a restored terminal's saved lines
 /// (from [`snapshot::capture`], already checked with [`snapshot::is_safe`])
 /// above its prompt, then `note` as a dim line of Heatblast's own.
-pub fn spawn_restored(cwd: &Path, lines: &str, note: &str) -> anyhow::Result<Spawned> {
+pub fn spawn_restored(
+    cwd: &Path,
+    lines: &str,
+    note: &str,
+    history: Option<ShellHistory>,
+) -> anyhow::Result<Spawned> {
     debug_assert!(snapshot::is_safe(lines));
     let note: String = note.chars().filter(|c| !c.is_control()).collect();
     spawn_with(
         cwd,
         Some(format!("{lines}\x1b[0;2m[{note}]\x1b[0m\r\n")),
         login_shell(),
+        history,
     )
 }
 
@@ -314,6 +328,7 @@ fn spawn_with(
     cwd: &Path,
     preface: Option<String>,
     shell: Option<tty::Shell>,
+    history: Option<ShellHistory>,
 ) -> anyhow::Result<Spawned> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -337,7 +352,7 @@ fn spawn_with(
     }
     let term = Arc::new(FairMutex::new(term));
 
-    let env = HashMap::from([
+    let mut env = HashMap::from([
         ("TERM".to_string(), "xterm-256color".to_string()),
         ("COLORTERM".to_string(), "truecolor".to_string()),
         ("TERM_PROGRAM".to_string(), "Heatblast".to_string()),
@@ -346,6 +361,17 @@ fn spawn_with(
             env!("CARGO_PKG_VERSION").to_string(),
         ),
     ]);
+    // A history that can't be set up leaves the shell's usual one; the
+    // terminal still opens.
+    if let Some(history) = &history
+        && cfg!(unix)
+    {
+        let user_zdotdir = std::env::var("ZDOTDIR").ok();
+        match history.env(&user_shell(), user_zdotdir.as_deref()) {
+            Ok(vars) => env.extend(vars),
+            Err(error) => log::warn!("couldn't give a terminal its own history: {error:#}"),
+        }
+    }
     // Windows has one more field, so the default fills it in there.
     #[allow(clippy::needless_update)]
     let options = tty::Options {
@@ -380,6 +406,7 @@ fn spawn_with(
         replies,
         #[cfg(unix)]
         process,
+        history,
     })
 }
 
@@ -392,6 +419,7 @@ impl TerminalView {
             replies,
             #[cfg(unix)]
             process,
+            history,
         } = spawned;
 
         let events = cx.spawn(async move |this, cx| {
@@ -444,6 +472,7 @@ impl TerminalView {
             has_focus: false,
             lines: None,
             copying: false,
+            history,
             foreground: None,
             restored: None,
             type_back: None,
@@ -623,6 +652,11 @@ impl TerminalView {
             let line: String = line.chars().filter(|c| !c.is_control()).collect();
             self.write(pasted(line.into_bytes(), true));
         }
+    }
+
+    /// The id of the terminal's own shell history, to save with it.
+    pub fn history_id(&self) -> Option<&str> {
+        self.history.as_ref().map(|history| history.id.as_str())
     }
 
     /// Keep the old screen if the shell immediately opens a full-screen app.
@@ -1332,18 +1366,23 @@ impl Drop for TerminalView {
     }
 }
 
-fn login_shell() -> Option<tty::Shell> {
-    if cfg!(windows) {
-        return None;
-    }
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| {
+/// The user's shell: `SHELL`, or the system's usual one.
+fn user_shell() -> String {
+    std::env::var("SHELL").unwrap_or_else(|_| {
         if cfg!(target_os = "macos") {
             "/bin/zsh"
         } else {
             "/bin/bash"
         }
         .into()
-    });
+    })
+}
+
+fn login_shell() -> Option<tty::Shell> {
+    if cfg!(windows) {
+        return None;
+    }
+    let shell = user_shell();
     // `env -u` removes variables that would mislead programs here (see
     // `env.rs`), then replaces itself with the shell, so the shell keeps the
     // process ID the PTY was opened for. A login shell reads the user's
@@ -1923,7 +1962,8 @@ mod tests {
         let window = cx
             .update(|cx| {
                 cx.open_window(Default::default(), move |window, cx| {
-                    let view = cx.new(|cx| TerminalView::new(spawn(&path).unwrap(), window, cx));
+                    let view =
+                        cx.new(|cx| TerminalView::new(spawn(&path, None).unwrap(), window, cx));
                     window.focus(&view.read(cx).focus_handle.clone(), cx);
                     view
                 })
@@ -2196,8 +2236,19 @@ mod tests {
     #[test]
     fn a_missing_folder_gets_no_terminal() {
         let dir = tempfile::tempdir().unwrap();
-        let error = spawn(&dir.path().join("gone")).err().unwrap();
+        let error = spawn(&dir.path().join("gone"), None).err().unwrap();
         assert!(format!("{error}").contains("no folder"), "{error}");
+    }
+
+    /// A history folder that can't be made leaves the shell its usual
+    /// history; the terminal still opens.
+    #[test]
+    fn an_unusable_history_folder_still_opens_a_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("shell-history");
+        std::fs::write(&blocked, "a file, not a folder").unwrap();
+        let history = ShellHistory::open(&blocked, None);
+        spawn(dir.path(), Some(history)).unwrap().stop();
     }
 
     #[cfg(unix)]

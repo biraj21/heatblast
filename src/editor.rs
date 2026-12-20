@@ -261,6 +261,9 @@ pub struct FileEditor {
     /// The SVG preview's picture, and a hash of the text it's of, so it's
     /// decoded again only when the text changes.
     svg: Option<(u64, Arc<gpui::Image>)>,
+    /// A match to select once the text has loaded: its line, and its bytes
+    /// in that line.
+    go_to: Option<(usize, std::ops::Range<usize>)>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
     /// Lets go of the preview's images when the tab closes.
@@ -317,6 +320,7 @@ impl FileEditor {
             previewing: false,
             image,
             svg: None,
+            go_to: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: Vec::new(),
             _release: None,
@@ -661,7 +665,28 @@ impl FileEditor {
         if focused {
             state.read(cx).focus_handle(cx).focus(window, cx);
         }
+        if let Some((line, at)) = self.go_to.take() {
+            select_in(&state, line, at, window, cx);
+        }
         self.view = View::Ready(state);
+    }
+
+    /// Selects `at`, bytes in the `line`th line (from 0), scrolled into
+    /// view, with the keyboard: what Find in Files opens. Before the text
+    /// has loaded, it's done once it has. A preview shows the text.
+    pub fn go_to(
+        &mut self,
+        line: usize,
+        at: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.previewing = false;
+        match &self.view {
+            View::Ready(state) => select_in(&state.clone(), line, at, window, cx),
+            _ => self.go_to = Some((line, at)),
+        }
+        cx.notify();
     }
 
     /// Takes the text on disk, keeping each cursor's line and column and the
@@ -1389,6 +1414,39 @@ fn offset_at(text: &Rope, point: Point) -> usize {
     let start = text.line_start_offset(point.row);
     let end = start + text.line_len(point.row);
     text.floor_char_boundary((start + point.column).min(end))
+}
+
+/// Selects `at`, bytes in the `line`th line, in `state`, putting the cursor
+/// there first so it scrolls into view. A line or bytes past the end, from a
+/// file changed since it was searched, are kept inside it.
+fn select_in(
+    state: &Entity<EditorState>,
+    line: usize,
+    at: std::ops::Range<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    state.update(cx, |state, cx| {
+        let text = state.text().clone();
+        let line = line.min(text.lines_len().saturating_sub(1));
+        let start = text.line_start_offset(line);
+        let len = text.line_len(line);
+        let clamp = |offset: usize| {
+            let mut offset = start + offset.min(len);
+            while offset > start && !text.is_char_boundary(offset) {
+                offset -= 1;
+            }
+            offset
+        };
+        let (from, to) = (clamp(at.start), clamp(at.end));
+        let column = text.slice(start..from).chars().count() as u32;
+        state.set_cursor_position(
+            gpui_component::input::Position::new(line as u32, column),
+            window,
+            cx,
+        );
+        state.set_selections(vec![(from..to, false)], cx);
+    });
 }
 
 #[cfg(test)]

@@ -2545,6 +2545,188 @@ fn tabs_move_and_close_like_other_editors() {
     assert_eq!(session.insert(Item::Since), 1);
 }
 
+/// Find in Files with the real keys: Cmd-Shift-F shows the Search panel
+/// with its field ready, what's typed is found in the worktree's files
+/// (not ignored ones), the options narrow it, and opening a line selects
+/// the match in an editor tab.
+#[gpui::test]
+async fn find_in_files(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "fn one() {}\n\n    let needle = 1;\nNeedle();\n",
+    )
+    .unwrap();
+    fs::write(root.join("notes.md"), "a needle here\n").unwrap();
+    // Ignored, so not searched.
+    fs::write(root.join(".env"), "needle=secret\n").unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    let worktree = load_project_and_saves(&workspace, &root, &mut cx);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(worktree.clone(), window, cx)
+    });
+    if cfg!(target_os = "macos") {
+        cx.simulate_keystrokes("cmd-shift-f");
+    } else {
+        cx.simulate_keystrokes("ctrl-shift-f");
+    }
+    let panel = workspace.read_with(&cx, |w, _| {
+        assert_eq!(w.config.layout.panel, Panel::Search);
+        w.sessions[&worktree]
+            .find
+            .as_ref()
+            .map(|(p, _)| p.clone())
+            .unwrap()
+    });
+    cx.simulate_keystrokes("n e e d l e");
+    let found = |cx: &mut VisualTestContext| {
+        wait_for(cx, "the search", |cx| {
+            panel.read_with(cx, |p, _| !p.is_searching())
+        });
+        panel.read_with(cx, |p, _| {
+            p.found()
+                .map(|f| {
+                    f.files
+                        .iter()
+                        .map(|file| (file.path.to_string_lossy().into_owned(), file.hits.len()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    };
+    assert_eq!(
+        found(&mut cx),
+        [("notes.md".to_string(), 1), ("src/lib.rs".to_string(), 2)]
+    );
+    panel.update(&mut cx, |p, cx| p.set_options(true, false, false, cx));
+    assert_eq!(
+        found(&mut cx),
+        [("notes.md".to_string(), 1), ("src/lib.rs".to_string(), 1)]
+    );
+    panel.update(&mut cx, |p, cx| p.set_options(false, false, true, cx));
+    cx.simulate_keystrokes("(");
+    wait_for(&mut cx, "the error", |cx| {
+        panel.read_with(cx, |p, _| p.error().is_some())
+    });
+    cx.simulate_keystrokes("backspace");
+    panel.update(&mut cx, |p, cx| p.set_options(false, false, false, cx));
+    found(&mut cx);
+    // Files to include and exclude narrow the files searched.
+    panel.update(&mut cx, |p, cx| p.set_files("*.md", "", cx));
+    assert_eq!(found(&mut cx), [("notes.md".to_string(), 1)]);
+    panel.update(&mut cx, |p, cx| p.set_files("", "notes.md", cx));
+    assert_eq!(found(&mut cx), [("src/lib.rs".to_string(), 2)]);
+    panel.update(&mut cx, |p, cx| p.set_files("src/[", "", cx));
+    wait_for(&mut cx, "the error", |cx| {
+        panel.read_with(cx, |p, _| p.error().is_some())
+    });
+    panel.update(&mut cx, |p, cx| p.set_files("", "", cx));
+    found(&mut cx);
+
+    // The second line found: `let needle` in src/lib.rs, line 3.
+    panel.update(&mut cx, |p, cx| p.open_nth(1, cx));
+    cx.run_until_parked();
+    let editor = workspace.read_with(&cx, |w, cx| {
+        let session = &w.sessions[&worktree];
+        match session.active_item() {
+            Some(Item::Editor(editor)) => {
+                assert!(editor.read(cx).path().ends_with("src/lib.rs"));
+                editor.clone()
+            }
+            _ => panic!("an editor tab"),
+        }
+    });
+    wait_for(&mut cx, "the text", |cx| {
+        editor.read_with(cx, |e, _| e.state().is_some())
+    });
+    let selected = editor.read_with(&cx, |e, cx| {
+        let state = e.state().unwrap();
+        let state = state.read(cx);
+        let range = state.selections()[0].0.clone();
+        state.text().slice(range).to_string()
+    });
+    assert_eq!(selected, "needle");
+}
+
+/// Find in a terminal, with the real keys: Cmd-F opens it, what's typed
+/// goes to the field and not the shell, Enter goes up and Shift-Enter
+/// down, and Esc gives the keyboard back.
+#[gpui::test]
+async fn find_in_a_terminal(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    let worktree = load_project_and_saves(&workspace, &root, &mut cx);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(worktree.clone(), window, cx);
+        w.open_terminal(&worktree, window, cx);
+    });
+    wait_for(&mut cx, "the terminal", |cx| {
+        !selected_terminals(&workspace, cx).is_empty()
+    });
+    let terminal = selected_terminals(&workspace, &mut cx).remove(0);
+    // One at a time, each at a prompt, so the shell doesn't echo keys typed
+    // ahead.
+    wait_for(&mut cx, "the prompt", |cx| {
+        !screen(&terminal, cx).trim().is_empty()
+    });
+    for n in 1..=3 {
+        cx.simulate_keystrokes(&format!("e c h o space f o u n d - {n} enter"));
+        wait_for(&mut cx, "the line", |cx| {
+            screen(&terminal, cx)
+                .lines()
+                .any(|l| l == format!("found-{n}"))
+        });
+    }
+    let status = |cx: &mut VisualTestContext| terminal.read_with(cx, |t, cx| t.find_status(cx));
+    if cfg!(target_os = "macos") {
+        cx.simulate_keystrokes("cmd-f");
+    } else {
+        cx.simulate_keystrokes("ctrl-shift-f");
+    }
+    assert_eq!(status(&mut cx), Some((String::new(), 0, None)));
+    cx.simulate_keystrokes("f o u n d -");
+    // Three commands, and the three lines they printed.
+    let (text, count, current) = status(&mut cx).unwrap();
+    assert_eq!(text, "found-");
+    assert_eq!(count, 6, "{}", screen(&terminal, &mut cx));
+    assert_eq!(current, Some(5), "the newest on screen");
+    // Typed into the field, not the shell.
+    assert!(
+        !screen(&terminal, &mut cx)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .contains("found-")
+    );
+    cx.simulate_keystrokes("enter");
+    assert_eq!(status(&mut cx).unwrap().2, Some(4), "up");
+    cx.simulate_keystrokes("shift-enter shift-enter");
+    assert_eq!(status(&mut cx).unwrap().2, Some(0), "down, wrapping");
+    cx.simulate_keystrokes("2");
+    assert_eq!(status(&mut cx).unwrap().1, 2);
+    // A narrower window wraps the lines, moving the matches: they're found
+    // again where they are, with no output to prompt it.
+    let (before, _) = terminal.read_with(&cx, |t, cx| t.find_matches(cx));
+    cx.simulate_resize(gpui::size(px(400.), px(700.)));
+    cx.run_until_parked();
+    let (after, current) = terminal.read_with(&cx, |t, cx| t.find_matches(cx));
+    assert_ne!(before, after, "{}", screen(&terminal, &mut cx));
+    assert!(current, "{after:?}");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(status(&mut cx), None);
+    let focused = cx.update(|window, app| terminal.read(app).focus_handle(app).is_focused(window));
+    assert!(focused, "the terminal has the keyboard again");
+    // Cmd-Shift-F in a terminal is Find in Files, not this.
+    if cfg!(target_os = "macos") {
+        cx.simulate_keystrokes("cmd-shift-f");
+        assert_eq!(status(&mut cx), None);
+        workspace.read_with(&cx, |w, _| assert_eq!(w.config.layout.panel, Panel::Search));
+    }
+}
+
 /// A crash soon after a terminal opens, before the periodic save: it's
 /// saved as it opens, so it comes back after the restart with its history.
 #[gpui::test]
@@ -2947,6 +3129,18 @@ fn screenshots() {
     });
     wait(&mut cx, 1500);
     shoot(&mut cx, "1-terminals");
+    // Find in the terminal shown, on a word it printed.
+    update(&mut cx, &mut |_, window, cx| {
+        terminals[1].update(cx, |t, cx| {
+            t.open_find(window, cx);
+            t.type_find("sync", cx);
+        })
+    });
+    wait(&mut cx, 300);
+    shoot(&mut cx, "1-terminal-find");
+    update(&mut cx, &mut |_, window, cx| {
+        terminals[1].update(cx, |t, cx| t.close_find(window, cx))
+    });
 
     // A terminal elsewhere that rang while you were here: its dot.
     let fix_auth = paths[2].clone();
@@ -3081,6 +3275,25 @@ fn screenshots() {
     });
     wait(&mut cx, 500);
     shoot(&mut cx, "1-go-to-file");
+    // Find in Files, for a word in the worktree's files.
+    update(&mut cx, &mut |w, window, cx| {
+        w.close_modal(window, cx);
+        w.find_in_files(window, cx);
+        let panel = w
+            .selected
+            .as_ref()
+            .and_then(|path| w.sessions.get(path))
+            .and_then(|session| session.find.as_ref())
+            .map(|(panel, _)| panel.clone());
+        if let Some(panel) = panel {
+            panel.update(cx, |p, cx| {
+                p.type_text("sync", cx);
+                p.set_files("src", "*.test.ts", cx);
+            });
+        }
+    });
+    wait(&mut cx, 1500);
+    shoot(&mut cx, "1-search");
     update(&mut cx, &mut |w, window, cx| {
         w.close_modal(window, cx);
         w.show_panel(Panel::Files, window, cx);
@@ -3237,6 +3450,21 @@ fn screenshots() {
     });
     wait(&mut cx, 800);
     shoot(&mut cx, "2-changes-local");
+    // With an origin that has the main branch but not this one: the push
+    // button counts the commits it would publish.
+    let remote = dir.path().join("remote.git");
+    run_git(
+        dir.path(),
+        &["init", "-q", "--bare", remote.to_str().unwrap()],
+    );
+    run_git(
+        &root,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    run_git(&root, &["push", "-q", "origin", "HEAD"]);
+    update(&mut cx, &mut |w, _, cx| w.load_diff(&sync, cx));
+    wait(&mut cx, 800);
+    shoot(&mut cx, "2-changes-push-count");
     // Over a row of the panel: its buttons.
     mouse_to(&mut cx, 1100., 150.);
     wait(&mut cx, 200);

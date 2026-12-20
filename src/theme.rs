@@ -102,3 +102,10 @@ pub fn terminal_cursor() -> Hsla {
 pub fn terminal_selection() -> Hsla {
     hex(0x3a4250)
 }
+/// A match of the terminal's find, and the one it's on.
+pub fn terminal_find_match() -> Hsla {
+    hex(0x5c4a1e)
+}
+pub fn terminal_find_current() -> Hsla {
+    hex(0xa86b12)
+}

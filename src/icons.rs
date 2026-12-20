@@ -34,6 +34,9 @@ macro_rules! icons {
 
 icons! {
     ArrowUp => "arrow-up",
+    // Find in Files' options: as typed, match case and whole word.
+    Asterisk => "asterisk",
+    CaseSensitive => "case-sensitive",
     Check => "check",
     ChevronDown => "chevron-down",
     ChevronRight => "chevron-right",
@@ -58,6 +61,7 @@ icons! {
     Settings => "settings",
     Trash => "trash",
     Undo2 => "undo-2",
+    WholeWord => "whole-word",
     X => "x",
 }
 

@@ -13,6 +13,7 @@
 
 pub mod colors;
 pub mod env;
+pub mod find;
 pub mod foreground;
 pub mod glyphs;
 pub mod keys;
@@ -45,6 +46,9 @@ use alacritty_terminal::vte::ansi::{
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
+use gpui::Entity;
+#[cfg(test)]
+use gpui::Keystroke;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
     EventEmitter, ExternalPaths, FocusHandle, Focusable, Font, FontFallbacks, FontStyle,
@@ -53,8 +57,6 @@ use gpui::{
     Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div,
     fill, font, outline, point, prelude::*, px, size,
 };
-#[cfg(test)]
-use gpui::{Entity, Keystroke};
 use unicode_width::UnicodeWidthStr;
 
 #[cfg(unix)]
@@ -63,7 +65,9 @@ pub use shell_history::ShellHistory;
 
 use crate::agents::{self, Running};
 use crate::file_tree::DraggedFile;
+use crate::icons::Icon;
 use crate::text::{clamp_utf16, utf16_len, utf16_slice};
+use crate::text_input::{TextInput, TextInputEvent};
 use crate::{paths, theme};
 
 const FONT_SIZE: f32 = 13.;
@@ -227,6 +231,8 @@ pub struct TerminalView {
     mouse_cell: Option<(usize, usize)>,
     /// Whether the program was last told the terminal has focus.
     has_focus: bool,
+    /// The find bar, while it's open (Cmd-F; see [`find`]).
+    find: Option<FindBar>,
     /// The main screen's last lines as last copied, to save with it, and
     /// when they were copied. While a full-screen program has the screen,
     /// the copy from before it opened is kept.
@@ -271,6 +277,21 @@ pub struct Foreground {
 /// How long a restored terminal waits for its shell's line editor before
 /// giving up on typing back what was running.
 const TYPE_BACK_WITHIN: Duration = Duration::from_secs(10);
+
+/// The terminal's find bar and what it found.
+struct FindBar {
+    input: Entity<TextInput>,
+    /// Top to bottom.
+    matches: Vec<find::Match>,
+    current: Option<usize>,
+    /// The current match's start, as a line counted from the top of the
+    /// scrollback, and a column, to find it again once output has moved
+    /// the matches. Scrolling the view doesn't change it.
+    anchor: Option<(i64, usize)>,
+    /// Reading the matches again after new output, soon.
+    rerun: Option<Task<()>>,
+    _events: Subscription,
+}
 
 /// A shell running in a PTY, before it has a view.
 pub struct Spawned {
@@ -470,6 +491,7 @@ impl TerminalView {
             mouse_buttons: Vec::new(),
             mouse_cell: None,
             has_focus: false,
+            find: None,
             lines: None,
             copying: false,
             history,
@@ -654,6 +676,269 @@ impl TerminalView {
         }
     }
 
+    /// Opens the find bar, or selects what's typed in it if it's open. Text
+    /// selected in the terminal, on one line, is what's looked for.
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self
+            .term
+            .lock()
+            .selection_to_string()
+            .filter(|text| !text.is_empty() && !text.contains('\n'));
+        let input = match &self.find {
+            Some(bar) => bar.input.clone(),
+            None => {
+                let input = cx.new(|cx| TextInput::new("Find", cx).compact());
+                let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+                    match event {
+                        TextInputEvent::Changed => this.find_again(true, cx),
+                        // Up, to older output, as other terminals do.
+                        TextInputEvent::Submit => this.find_step(true, cx),
+                        TextInputEvent::Cancel => this.close_find(window, cx),
+                    }
+                });
+                self.find = Some(FindBar {
+                    input: input.clone(),
+                    matches: Vec::new(),
+                    current: None,
+                    anchor: None,
+                    rerun: None,
+                    _events: events,
+                });
+                input
+            }
+        };
+        if let Some(text) = selected {
+            input.update(cx, |input, cx| input.set_text(text, cx));
+            self.find_again(true, cx);
+        }
+        input.update(cx, |input, cx| {
+            let len = input.text().len();
+            input.select(0..len, cx);
+        });
+        window.focus(&input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Closes the find bar, giving the keyboard back to the terminal.
+    pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    /// Reads the matches again: for a new query (`fresh`), starting from
+    /// the screen; after new output, keeping the match it was on.
+    fn find_again(&mut self, fresh: bool, cx: &mut Context<Self>) {
+        let Some(bar) = self.find.as_mut() else {
+            return;
+        };
+        let query = bar.input.read(cx).text().to_string();
+        let term = self.term.lock();
+        bar.matches = find::matches(&term, &query);
+        let offset = term.grid().display_offset() as i32;
+        let history = term.history_size() as i64;
+        bar.current = if fresh {
+            find::first_shown(&bar.matches, term.screen_lines() as i32 - 1 - offset)
+        } else {
+            bar.anchor.and_then(|(line, col)| {
+                // As a row on screen, which `nearest` measures in.
+                let row = (line - history) as i32 + offset;
+                find::nearest(&bar.matches, offset, (row, col))
+            })
+        };
+        drop(term);
+        if fresh {
+            self.show_current();
+        } else {
+            self.anchor_current();
+        }
+        cx.notify();
+    }
+
+    /// Goes to the next match up (older) or down (newer).
+    fn find_step(&mut self, up: bool, cx: &mut Context<Self>) {
+        let Some(bar) = self.find.as_mut() else {
+            return;
+        };
+        bar.current = find::step(bar.matches.len(), bar.current, up);
+        self.show_current();
+        cx.notify();
+    }
+
+    /// Scrolls the current match into view if it's off screen.
+    fn show_current(&mut self) {
+        let Some(bar) = &self.find else {
+            return;
+        };
+        if let Some(found) = bar.current.and_then(|ix| bar.matches.get(ix)) {
+            let mut term = self.term.lock();
+            let offset = term.grid().display_offset();
+            let line = found.start().line.0;
+            if let Some(wanted) =
+                find::offset_showing(line, term.screen_lines(), offset, term.history_size())
+            {
+                term.scroll_display(Scroll::Delta(wanted as i32 - offset as i32));
+            }
+        }
+        self.anchor_current();
+    }
+
+    fn anchor_current(&mut self) {
+        let history = self.term.lock().history_size() as i64;
+        if let Some(bar) = self.find.as_mut() {
+            bar.anchor = bar.current.and_then(|ix| bar.matches.get(ix)).map(|found| {
+                (
+                    found.start().line.0 as i64 + history,
+                    found.start().column.0,
+                )
+            });
+        }
+    }
+
+    /// After new output, reads the matches again once it pauses a moment.
+    fn find_after_output(&mut self, cx: &mut Context<Self>) {
+        let Some(bar) = self.find.as_mut() else {
+            return;
+        };
+        if bar.rerun.is_some() || bar.input.read(cx).text().is_empty() {
+            return;
+        }
+        bar.rerun = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(find::RERUN).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(bar) = this.find.as_mut() {
+                    bar.rerun = None;
+                }
+                this.find_again(false, cx);
+            });
+        }));
+    }
+
+    /// The matches on screen, and whether each is the current one.
+    fn matches_on_screen(&self) -> Vec<(find::Match, bool)> {
+        let Some(bar) = &self.find else {
+            return Vec::new();
+        };
+        let term = self.term.lock();
+        let top = -(term.grid().display_offset() as i32);
+        let bottom = top + term.screen_lines() as i32 - 1;
+        bar.matches
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.end().line.0 >= top && m.start().line.0 <= bottom)
+            .map(|(ix, m)| (m.clone(), bar.current == Some(ix)))
+            .collect()
+    }
+
+    /// The find bar: the field, how many it found, and its buttons.
+    fn render_find_bar(&self, bar: &FindBar, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let query_empty = bar.input.read(cx).text().is_empty();
+        let count = match (bar.matches.len(), bar.current) {
+            _ if query_empty => String::new(),
+            (0, _) => "No results".to_string(),
+            (n, current) => {
+                let more = if n >= find::MAX_MATCHES { "+" } else { "" };
+                match current {
+                    Some(ix) => format!("{} of {n}{more}", ix + 1),
+                    None => format!("{n}{more}"),
+                }
+            }
+        };
+        let button = |id: &'static str, icon: Icon, down: bool| {
+            let mut glyph = icon.view(theme::muted());
+            if down {
+                glyph = glyph.with_transformation(gpui::Transformation::rotate(gpui::radians(
+                    std::f32::consts::PI,
+                )));
+            }
+            div()
+                .id(id)
+                .flex_none()
+                .p_1()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::hover()))
+                .child(glyph)
+        };
+        div()
+            .id("terminal-find")
+            .absolute()
+            .top_2()
+            .right_4()
+            .w(px(320.))
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl_2()
+            .pr_1()
+            .py_1()
+            .bg(theme::panel_bg())
+            .border_1()
+            .border_color(theme::border())
+            .rounded_md()
+            .shadow_md()
+            .occlude()
+            // The terminal behind doesn't see clicks here.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(div().flex_1().min_w_0().child(bar.input.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme::muted())
+                    .child(count),
+            )
+            .child(
+                button("find-previous", Icon::ArrowUp, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.find_step(true, cx))),
+            )
+            .child(
+                button("find-next", Icon::ArrowUp, true)
+                    .on_click(cx.listener(|this, _, _, cx| this.find_step(false, cx))),
+            )
+            .child(
+                button("find-close", Icon::X, false)
+                    .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// Types `text` into the open find bar, as if typed.
+    #[cfg(test)]
+    pub fn type_find(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(bar) = &self.find {
+            bar.input.update(cx, |input, cx| input.set_text(text, cx));
+            self.find_again(true, cx);
+        }
+    }
+
+    /// The matches found, and whether they're where a search now would put
+    /// them.
+    #[cfg(test)]
+    pub fn find_matches(&self, cx: &App) -> (Vec<find::Match>, bool) {
+        let Some(bar) = &self.find else {
+            return (Vec::new(), true);
+        };
+        let fresh = find::matches(&self.term.lock(), bar.input.read(cx).text());
+        (bar.matches.clone(), bar.matches == fresh)
+    }
+
+    #[cfg(test)]
+    pub fn find_status(&self, cx: &App) -> Option<(String, usize, Option<usize>)> {
+        self.find.as_ref().map(|bar| {
+            (
+                bar.input.read(cx).text().to_string(),
+                bar.matches.len(),
+                bar.current,
+            )
+        })
+    }
+
     /// The id of the terminal's own shell history, to save with it.
     pub fn history_id(&self) -> Option<&str> {
         self.history.as_ref().map(|history| history.id.as_str())
@@ -701,6 +986,7 @@ impl TerminalView {
             TermEvent::Wakeup => {
                 let was_active = self.is_active();
                 self.last_output = Some(Instant::now());
+                self.find_after_output(cx);
                 // Off screen, output only shows as the status dot turning on.
                 // The workspace's timer turns it off again.
                 if self.on_screen || !was_active {
@@ -835,6 +1121,23 @@ impl TerminalView {
                 m.control && m.shift && !m.alt && ks.key == key
             }
         };
+
+        if shortcut("f") {
+            self.open_find(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Keys typed in the find bar are its own, not the shell's. Its field
+        // takes Enter (up) and Esc; Shift-Enter goes down.
+        if let Some(bar) = &self.find
+            && bar.input.focus_handle(cx).is_focused(window)
+        {
+            if ks.key == "enter" && m.shift && !m.platform && !m.control && !m.alt {
+                self.find_step(false, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
 
         if shortcut("c") {
             self.copy_selection(cx);
@@ -1517,6 +1820,8 @@ impl Render for TerminalView {
         let marked = self.marked_text.clone();
         let focus_handle = self.focus_handle.clone();
         let view = cx.entity();
+        let refind = view.downgrade();
+        let found = self.matches_on_screen();
         // An arrow while the program has the mouse, as in other terminals.
         let cursor_style = if mouse::wanted(*self.term.lock().mode()) {
             CursorStyle::Arrow
@@ -1524,8 +1829,10 @@ impl Render for TerminalView {
             CursorStyle::IBeam
         };
 
+        let find_bar = self.find.as_ref().map(|bar| self.render_find_bar(bar, cx));
         div()
             .id("terminal")
+            .relative()
             .size_full()
             .bg(self.background())
             .track_focus(&self.focus_handle)
@@ -1558,8 +1865,22 @@ impl Render for TerminalView {
             }))
             .child(
                 canvas(
-                    move |bounds, window, _cx| {
-                        prepare_frame(bounds, &term, &sender, &layout, focused, marked, window)
+                    move |bounds, window, cx| {
+                        let (frame, resized) = prepare_frame(
+                            bounds, &term, &sender, &layout, focused, marked, &found, window,
+                        );
+                        // Reflow moved the text, so the matches are found
+                        // again where it is now.
+                        if resized {
+                            cx.defer(move |cx| {
+                                let _ = refind.update(cx, |view, cx| {
+                                    if view.find.is_some() {
+                                        view.find_again(false, cx);
+                                    }
+                                });
+                            });
+                        }
+                        frame
                     },
                     move |bounds, frame, window, cx| {
                         // Typed text and input methods reach the terminal
@@ -1574,11 +1895,14 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
+            .children(find_bar)
     }
 }
 
 /// Fits the grid to the space available, resizing the terminal if needed,
-/// then turns its cells into backgrounds and shaped text.
+/// then turns its cells into backgrounds and shaped text. Also says if it
+/// resized: `found` was then read before, so it isn't drawn.
+#[allow(clippy::too_many_arguments)]
 fn prepare_frame(
     bounds: Bounds<Pixels>,
     term: &FairMutex<Term<EventProxy>>,
@@ -1586,8 +1910,9 @@ fn prepare_frame(
     layout_cell: &Cell<Layout>,
     focused: bool,
     marked: Option<String>,
+    found: &[(find::Match, bool)],
     window: &mut Window,
-) -> Frame {
+) -> (Frame, bool) {
     let font = terminal_font();
     let font_size = px(FONT_SIZE);
     let text_system = window.text_system().clone();
@@ -1611,10 +1936,12 @@ fn prepare_frame(
     let previous = layout_cell.replace(layout);
 
     let mut term = term.lock();
-    if previous.cols != cols || previous.rows != rows {
+    let resized = previous.cols != cols || previous.rows != rows;
+    if resized {
         term.resize(GridSize { cols, rows });
         let _ = sender.send(Msg::Resize(window_size(&layout)));
     }
+    let found = if resized { &[][..] } else { found };
 
     let background = background(&term);
     let content = term.renderable_content();
@@ -1694,6 +2021,13 @@ fn prepare_frame(
         }
         let mut bg = (bg != default_bg).then(|| colors::to_hsla(bg));
         let mut fg = colors::to_hsla(fg);
+        if let Some((_, current)) = found.iter().find(|(m, _)| m.contains(&indexed.point)) {
+            bg = Some(if *current {
+                theme::terminal_find_current()
+            } else {
+                theme::terminal_find_match()
+            });
+        }
         if selection.is_some_and(|range| range.contains(indexed.point)) {
             bg = Some(theme::terminal_selection());
         }
@@ -1851,7 +2185,7 @@ fn prepare_frame(
         (bounds, line)
     });
 
-    Frame {
+    let frame = Frame {
         composition,
         background: (bounds, background),
         backgrounds: backgrounds
@@ -1862,7 +2196,8 @@ fn prepare_frame(
         lines,
         cursor,
         line_height,
-    }
+    };
+    (frame, resized)
 }
 
 fn paint_frame(frame: Frame, window: &mut Window, cx: &mut App) {
@@ -2042,13 +2377,34 @@ mod tests {
             view.type_text("printf '\\e]0;Claude Code\\a'; echo named-$((1+1))\r")
         });
         wait_for_screen(&view, &mut cx, "the title", |s| s.contains("named-2"));
-        assert_eq!(title(&mut cx).as_deref(), Some("Claude Code"));
+        // The title comes as an event of its own, which can follow the text.
+        wait_for_title(&mut cx, &title, Some("Claude Code"));
         // ...and blank it on the way out.
         view.update(&mut cx, |view, _| {
             view.type_text("printf '\\e]0; \\a'; echo cleared-$((1+1))\r")
         });
         wait_for_screen(&view, &mut cx, "the blank", |s| s.contains("cleared-2"));
-        assert_eq!(title(&mut cx), None);
+        wait_for_title(&mut cx, &title, None);
+    }
+
+    fn wait_for_title(
+        cx: &mut VisualTestContext,
+        title: &dyn Fn(&mut VisualTestContext) -> Option<SharedString>,
+        want: Option<&str>,
+    ) {
+        let started = Instant::now();
+        loop {
+            cx.run_until_parked();
+            let now = title(cx);
+            if now.as_deref() == want {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "title {now:?}, not {want:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[gpui::test]

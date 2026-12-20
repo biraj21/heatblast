@@ -69,6 +69,101 @@ fn reads_every_porcelain_v2_record() {
 }
 
 #[test]
+fn reads_the_branch_and_how_far_ahead_it_is() {
+    // The branch, to be compared with origin later; the upstream Git
+    // reports isn't what the push button pushes to, so it's not used.
+    let tracking = parse_status(
+        b"# branch.oid 0123\0# branch.head feat\0# branch.upstream upstream/feat\0# branch.ab +0 -0\0",
+    );
+    assert_eq!(
+        tracking.unpushed,
+        Unpushed::NotOnRemote {
+            branch: "feat".into(),
+            commits: 0
+        }
+    );
+    let detached = parse_status(b"# branch.oid 0123\0# branch.head (detached)\0");
+    assert_eq!(detached.unpushed, Unpushed::Unknown);
+    let unborn = parse_status(b"# branch.oid (initial)\0# branch.head main\0");
+    assert_eq!(unborn.unpushed, Unpushed::Unknown);
+}
+
+/// Against a real remote: the commits a push would send, on a branch that
+/// tracks one and on one that isn't there yet.
+#[test]
+fn counts_the_commits_a_push_would_send() {
+    let (dir, repo) = repo();
+    let unpushed = |repo: &Path| read_now(repo).local.status.unpushed;
+    // No origin: nothing to count against.
+    assert_eq!(unpushed(&repo), Unpushed::Unknown);
+    let remote = dir.path().join("remote.git");
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", remote.to_str().unwrap()],
+    );
+    git(
+        &repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    let main = git_out(&repo, &["branch", "--show-current"])
+        .trim()
+        .to_string();
+    git(&repo, &["push", "-q", "-u", "origin", "HEAD"]);
+    let tracking = |ahead| Unpushed::Tracking {
+        upstream: format!("origin/{main}"),
+        ahead,
+        behind: 0,
+    };
+    assert_eq!(unpushed(&repo), tracking(0));
+    commit_file(&repo, "a.txt", "a\n");
+    commit_file(&repo, "b.txt", "b\n");
+    assert_eq!(unpushed(&repo), tracking(2));
+
+    // A new branch: its commit and the two above, which origin has
+    // nowhere either.
+    git(&repo, &["checkout", "-q", "-b", "feat"]);
+    commit_file(&repo, "c.txt", "c\n");
+    assert_eq!(
+        unpushed(&repo),
+        Unpushed::NotOnRemote {
+            branch: "feat".into(),
+            commits: 3
+        }
+    );
+    git(&repo, &["push", "-q", "-u", "origin", "HEAD"]);
+    assert_eq!(
+        unpushed(&repo),
+        Unpushed::Tracking {
+            upstream: "origin/feat".into(),
+            ahead: 0,
+            behind: 0
+        }
+    );
+
+    // Tracking another remote, up to date with it but a commit ahead of
+    // origin: the count is what a push to origin sends.
+    let other = dir.path().join("other.git");
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", other.to_str().unwrap()],
+    );
+    git(
+        &repo,
+        &["remote", "add", "upstream", other.to_str().unwrap()],
+    );
+    commit_file(&repo, "d.txt", "d\n");
+    git(&repo, &["push", "-q", "-u", "upstream", "HEAD"]);
+    assert_eq!(
+        unpushed(&repo),
+        Unpushed::Tracking {
+            upstream: "origin/feat".into(),
+            ahead: 1,
+            behind: 0
+        }
+    );
+}
+
+#[test]
 fn staged_and_unstaged_parts_of_one_file_show_in_both() {
     let (_dir, repo) = repo();
     fs::write(repo.join("README.md"), "hello\nstaged\n").unwrap();

@@ -14,6 +14,7 @@ mod file_icons;
 mod file_ops;
 mod file_search;
 mod file_tree;
+mod find_in_files;
 mod git;
 mod highlight;
 mod history;
@@ -48,8 +49,8 @@ use gpui_component::input as edit;
 use gpui_platform::application;
 
 use workspace::{
-    ActivateTab, AddProject, CloseTab, GoToFile, Minimize, NewTerminal, NewWorktree, NextTab,
-    NextWorktree, PreviousTab, PreviousWorktree, Quit, Refresh, ShowChanges, ShowFiles,
+    ActivateTab, AddProject, CloseTab, FindInFiles, GoToFile, Minimize, NewTerminal, NewWorktree,
+    NextTab, NextWorktree, PreviousTab, PreviousWorktree, Quit, Refresh, ShowChanges, ShowFiles,
     ShowHistory, ToggleLeftSidebar, ToggleRightSidebar, Workspace, Zoom,
 };
 
@@ -102,6 +103,8 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(shift_keys("e"), ShowFiles, None),
         KeyBinding::new(keys("r"), Refresh, None),
         KeyBinding::new(keys("p"), GoToFile, None),
+        // Elsewhere than macOS, Ctrl-Shift-F in a terminal is its own find.
+        KeyBinding::new(shift_keys("f"), FindInFiles, (!mac).then_some("!Terminal")),
         KeyBinding::new(keys("b"), ToggleLeftSidebar, None),
         KeyBinding::new(keys("alt-b"), ToggleRightSidebar, None),
     ];
@@ -150,6 +153,7 @@ fn menus() -> Vec<Menu> {
             MenuItem::action("New Worktree…", NewWorktree),
             MenuItem::separator(),
             MenuItem::action("Go to File…", GoToFile),
+            MenuItem::action("Find in Files…", FindInFiles),
             MenuItem::action("New Terminal", NewTerminal),
             MenuItem::action("Save", editor::Save),
             MenuItem::action("Close Tab", CloseTab),

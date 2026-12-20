@@ -46,9 +46,9 @@ scripts/install-macos.sh                        # build it into /Applications an
    - Each worktree is compared with the branch it was made from, which Heatblast records when it makes the worktree, such as `release/2.0`; the project's base branch is only for worktrees with no record.
    - **FILES** is the worktree's folder tree, with Git's status on each file and rolled up to folders. Click a file to open it in an editor tab; the keyboard stays in the tree, as in VS Code, so Enter or Cmd-Backspace still rename or delete it. Double-click to open it and start typing in it. Or drag it into a terminal to type its path. Right-click for **New File**, **New Folder**, Copy, Paste, **Rename** and **Move to Trash**; the two buttons at the top of the panel make a file or folder too. These are typed in the tree itself, as in VS Code: New File opens a name field at the top of the selected folder, or the selected file's folder, or the top if nothing is selected (click the empty space below the rows to select nothing). Only the name is typed; `drafts/idea.md` makes `drafts` there too. Rename turns the row's name into the field, with the name picked but not the extension, and open tabs follow. A name that's taken or uses `..` is said under the field as you type. Enter makes it, Esc gives up, and clicking elsewhere makes it too unless it's empty or wrong; switching to another app doesn't. Delete asks, then moves it to the Trash (the Recycle Bin on Windows), so it can be put back. Nothing is ever overwritten: a name that's taken is said under the field.
    - **HISTORY** lists the worktree's commits, newest first: the message, then the short hash, author and when. It shows 10; **Load 10 more** at the bottom adds the next 10, until the first commit. A commit, checkout or rebase updates it by itself.
-6. **Go to File** (Cmd-P, or Ctrl-P on Linux and Windows) finds a file in the selected worktree by a few letters of its path, as in VS Code: `tmod` finds `src/terminal/mod.rs`. ↑ and ↓ pick, Enter opens it in a tab, Esc closes. Before you type, it lists the files the worktree changed first.
+6. **Go to File** (Cmd-P, or Ctrl-P on Linux and Windows) finds a file in the selected worktree by a few letters of its path, as in VS Code: `tmod` finds `src/terminal/mod.rs`. ↑ and ↓ pick, Enter opens it in a tab, Esc closes. Before you type, it lists the files the worktree changed first. **Find in Files** (Cmd-Shift-F, or the SEARCH panel beside HISTORY) looks for text in the worktree's files, the same files Go to File lists, so ignored ones such as `node_modules` aren't searched. Results are listed by file with their lines; click one to open the file with the match selected. The three buttons by the field match case, whole words, or a regular expression (Rust's `regex` syntax). **⋯** shows **files to include** and **files to exclude**, as in VS Code: globs separated by commas, such as `src, *.{ts,tsx}`. A pattern matches at any depth unless it starts with `./` or `/`, a folder's name takes in everything in it (ending in `/`, it names only a folder), commas in braces, in `[...]` or escaped with `\` don't separate, and exclude wins. Files over 4 MB, and ones that aren't UTF-8 text, are skipped, and the list stops at 2,000 lines. In a terminal, Cmd-F finds in its text and scrollback: Enter goes to the match above, Shift-Enter below, Esc closes.
 7. In an editor tab, Cmd-S saves and Cmd-F finds. In a Markdown or SVG file, Cmd-Shift-V (as in VS Code and Zed), or the button above the text, shows it rendered, and again its text; images in Markdown are found beside the file, as on GitHub. Images from the web aren't fetched, and show as a placeholder: Heatblast makes no web requests, so opening a README can't call out to a tracking pixel. An image (PNG, JPEG, GIF, WebP, BMP, TIFF, ICO, up to 50 MB) opens in a viewer that fits it to the tab, says its size, and shows it anew when it changes on disk. A dot on the tab means unsaved edits; closing it or quitting asks first. When an agent changes the file, an untouched tab reloads by itself. A tab you've typed in says so and lets you pick: the file on disk, or your version.
-8. **Push** (the ↑ on the CHANGES panel) pushes the branch and sets its upstream. **Delete Worktree…**, in a worktree's ⋮ menu (on hover, or right-click the row), deletes its folder after you confirm; the branch and its commits stay. If there are uncommitted changes it asks a second time, before any terminal is stopped. The main worktree has no menu.
+8. **Push** (the ↑ on the CHANGES panel) pushes the branch and sets its upstream. Beside it is how many commits a push would send: the count ahead of the upstream, or for a branch that isn't on `origin` yet, "3 new", the commits on no branch of `origin`. Its tooltip says how many the upstream has that you don't. **Delete Worktree…**, in a worktree's ⋮ menu (on hover, or right-click the row), deletes its folder after you confirm; the branch and its commits stay. If there are uncommitted changes it asks a second time, before any terminal is stopped. The main worktree's menu has only the copy items.
 9. A worktree removed outside the app (`git worktree remove` in a terminal) keeps its row, struck through, while it still has tabs open, so its terminals and unsaved files can be reached. **Close Its Tabs…** in its menu closes them, and the row goes with the last one.
 
 Both sidebars close (Cmd-B, Cmd-Alt-B, or the buttons in the header) and resize by dragging their edge. Which right panel was open is remembered.
@@ -75,6 +75,7 @@ On macOS they use Cmd. On Linux and Windows they use Ctrl+Shift instead, so that
 | Cmd-Shift-G | The Changes panel and tab |
 | Cmd-Shift-E | The Files panel |
 | Cmd-P | Go to File in the selected worktree (also plain Ctrl-P on Linux and Windows, except in a terminal) |
+| Cmd-Shift-F | Find in Files in the selected worktree (on Linux and Windows, from outside a terminal) |
 | Cmd-R | Refresh from Git |
 | Cmd-B / Cmd-Alt-B | Close or open the left / right sidebar |
 | ↑ ↓ ← → Cmd-↓ | Move, collapse, expand and open, in the file tree (Enter opens on Linux and Windows) |
@@ -84,6 +85,7 @@ On macOS they use Cmd. On Linux and Windows they use Ctrl+Shift instead, so that
 | Cmd-] / Cmd-[ | Indent / outdent, in an editor |
 | Cmd-C / Cmd-V / Cmd-K | Copy / paste / clear, in a terminal. Cmd-K sends `^L` only at a prompt, so a running program never gets it as a key |
 | Shift-PageUp / PageDown | Scroll a terminal's history |
+| Cmd-F | Find in a terminal; Enter / Shift-Enter for the match above / below (Ctrl-Shift-F on Linux and Windows) |
 
 On macOS the menu bar has the usual Edit menu (Undo, Redo, Cut, Copy, Paste, Select All) and Window menu, so Cmd-C and Cmd-V also work in the system's own panels, such as Add Project's.
 
@@ -179,6 +181,8 @@ Project (repo path, linked files, base branch)   saved to config.json
 | `terminal/snapshot.rs`, `terminal/foreground.rs` | A terminal's last lines as text with colours, checked on the way back in; a shell's foreground process, folder and open files, from the OS |
 | `history.rs` | The HISTORY panel's commits: which page to read next, and when to read them again |
 | `file_search.rs` | Go to File: the worktree's file list, fuzzy matching, and its dialog |
+| `find_in_files.rs` | Find in Files: the search on every core, and the SEARCH panel |
+| `terminal/find.rs` | Find in a terminal: matches in its text and scrollback, and which to show |
 | `truncated.rs` | Text cut off with an ellipsis that shows its whole self on hover, only when cut off |
 | `paste.rs` | Pasting files and folders into a folder, picking free names |
 | `copy.rs` | Copying a file or folder to a new name: staged, then renamed in without replacing |
@@ -218,6 +222,7 @@ Smaller crates, each doing one job that's easy to get subtly wrong:
 | `notify` 9 | Watching worktrees for changes (Zed uses it too) |
 | `similar` 3 | Word-level diffs of edited lines |
 | `nucleo-matcher` 0.3 | Fuzzy matching for Go to File: Helix's matcher, tuned for paths (MPL-2.0) |
+| `regex` 1, `globset` 0.4 | Find in Files: the text or pattern, and the files to include and exclude (ripgrep's globs). Both were already built for other crates. |
 | `trash` 5.4 | Delete in the file tree: the Trash on macOS and Linux (freedesktop), the Recycle Bin on Windows. 5.4.2 is its last planned release; it's small and does one thing, so it's pinned rather than replaced |
 | `tree-sitter`, `tree-sitter-highlight` 0.27 and 11 grammar crates | Syntax colours, with each grammar's own highlight queries |
 | `alphanumeric-sort` | Sorting `file2` before `file10` in the tree |

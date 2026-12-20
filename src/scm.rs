@@ -83,6 +83,27 @@ pub struct Status {
     /// A merge is under way (`MERGE_HEAD` exists): committing finishes it,
     /// even with nothing staged.
     pub merging: bool,
+    /// The commits a push would send.
+    pub unpushed: Unpushed,
+}
+
+/// What a push would send, beside the push button.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Unpushed {
+    /// Not on a branch, no commits yet, or no `origin` to compare with.
+    #[default]
+    Unknown,
+    /// `origin` has the branch: how far ahead of it HEAD is, and behind.
+    /// That's `origin/<branch>`, where the push button pushes, whatever
+    /// upstream the branch was set to track.
+    Tracking {
+        upstream: String,
+        ahead: u32,
+        behind: u32,
+    },
+    /// The branch isn't on `origin` yet (or was deleted from it): the
+    /// commits `origin` has nowhere, which a push publishes.
+    NotOnRemote { branch: String, commits: u32 },
 }
 
 /// Parses `git status --porcelain=v2 -z --branch`.
@@ -99,6 +120,7 @@ pub fn parse_status(output: &[u8]) -> Status {
         born: true,
         ..Status::default()
     };
+    let mut head = None;
     let mut records = output.split(|&b| b == 0).filter(|r| !r.is_empty());
     while let Some(record) = records.next() {
         let fields = |n: usize| record.splitn(n, |&b| b == b' ').collect::<Vec<_>>();
@@ -106,6 +128,10 @@ pub fn parse_status(output: &[u8]) -> Status {
             Some(b'#') => {
                 if record == b"# branch.oid (initial)" {
                     status.born = false;
+                } else if let Some(name) = record.strip_prefix(b"# branch.head ")
+                    && name != b"(detached)"
+                {
+                    head = Some(String::from_utf8_lossy(name).into_owned());
                 }
             }
             Some(b'1') => {
@@ -152,7 +178,75 @@ pub fn parse_status(output: &[u8]) -> Status {
             _ => {}
         }
     }
+    // The branch, to be compared with `origin` by [`against_origin`].
+    // The upstream Git reports isn't used: the push button pushes to
+    // `origin/<branch>` whatever the branch tracks.
+    status.unpushed = match head {
+        Some(branch) if status.born => Unpushed::NotOnRemote { branch, commits: 0 },
+        _ => Unpushed::Unknown,
+    };
     status
+}
+
+/// What a push of `branch` to `origin` would send, as the push button
+/// pushes it: `git push origin HEAD`, to `origin/<branch>`.
+fn against_origin(worktree: &Path, branch: &str) -> Result<Unpushed> {
+    let remote = format!("refs/remotes/origin/{branch}");
+    let exists = git::execute(
+        git::command(worktree).args([
+            "rev-parse",
+            "--quiet",
+            "--verify",
+            &format!("{remote}^{{commit}}"),
+        ]),
+        None,
+        git::TIMEOUT,
+    )?;
+    if !exists.status.success() {
+        return Ok(match not_on_origin(worktree)? {
+            Some(commits) => Unpushed::NotOnRemote {
+                branch: branch.to_string(),
+                commits,
+            },
+            None => Unpushed::Unknown,
+        });
+    }
+    // "2\t1": HEAD's commits the remote lacks, then the remote's HEAD lacks.
+    let range = format!("HEAD...{remote}");
+    let args = ["rev-list", "--count", "--left-right", range.as_str()];
+    let output = git::execute(git::command(worktree).args(args), None, git::TIMEOUT)?;
+    let text = String::from_utf8_lossy(&git::check(output, &args)?).into_owned();
+    let mut counts = text.split_whitespace().map(str::parse::<u32>);
+    let (Some(Ok(ahead)), Some(Ok(behind))) = (counts.next(), counts.next()) else {
+        return Ok(Unpushed::Unknown);
+    };
+    Ok(Unpushed::Tracking {
+        upstream: format!("origin/{branch}"),
+        ahead,
+        behind,
+    })
+}
+
+/// How many of HEAD's commits `origin` has nowhere, for a branch not on it
+/// yet. None if there's no `origin` branch to compare with, when every
+/// commit would count.
+fn not_on_origin(worktree: &Path) -> Result<Option<u32>> {
+    let refs = [
+        "for-each-ref",
+        "--count=1",
+        "--format=x",
+        "refs/remotes/origin/",
+    ];
+    let output = git::execute(git::command(worktree).args(refs), None, git::TIMEOUT)?;
+    if git::check(output, &refs)?.is_empty() {
+        return Ok(None);
+    }
+    let count = ["rev-list", "--count", "HEAD", "--not", "--remotes=origin"];
+    let output = git::execute(git::command(worktree).args(count), None, git::TIMEOUT)?;
+    let text = String::from_utf8_lossy(&git::check(output, &count)?)
+        .trim()
+        .to_string();
+    Ok(text.parse().ok())
 }
 
 fn status(worktree: &Path, index: &git::PrivateIndex) -> Result<Status> {
@@ -174,6 +268,9 @@ fn status(worktree: &Path, index: &git::PrivateIndex) -> Result<Status> {
         git::TIMEOUT,
     )?;
     status.merging = merge.status.success();
+    if let Unpushed::NotOnRemote { branch, .. } = &status.unpushed {
+        status.unpushed = against_origin(worktree, &branch.clone())?;
+    }
     Ok(status)
 }
 

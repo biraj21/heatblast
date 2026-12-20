@@ -45,6 +45,7 @@ use crate::file_icons;
 use crate::file_ops;
 use crate::file_search::{FileList, FileSearch, FileSearchEvent};
 use crate::file_tree::{FileTree, NewEntry, TreeEvent, tree_chevron, tree_row};
+use crate::find_in_files::{FindEvent, FindPanel};
 use crate::git::{self, WorktreeEntry};
 use crate::highlight;
 use crate::history::{self, History};
@@ -75,6 +76,7 @@ actions!(
         ShowFiles,
         ShowHistory,
         GoToFile,
+        FindInFiles,
         Refresh,
         ToggleLeftSidebar,
         ToggleRightSidebar,
@@ -204,6 +206,8 @@ struct Session {
     /// wasn't on screen), so it's read again when next shown.
     tree_stale: bool,
     history: History,
+    /// The Search panel, made when it's first shown for the worktree.
+    find: Option<(Entity<FindPanel>, Subscription)>,
     /// The commit message being written, kept while you look elsewhere.
     /// Made when the worktree is first shown, as it needs the window.
     commit_box: Option<(Entity<TextareaState>, Subscription)>,
@@ -239,6 +243,7 @@ impl Session {
             tree: None,
             tree_stale: false,
             history: History::default(),
+            find: None,
             commit_box: None,
             committing: false,
             commit_clear: None,
@@ -1156,6 +1161,7 @@ impl Workspace {
             return;
         };
         self.ensure_tree(&path, window, cx);
+        self.ensure_find(&path, window, cx);
         // Always read it again: while it was hidden, nothing kept it current.
         if self.changes_panel_open() {
             self.load_diff(&path, cx);
@@ -1266,6 +1272,66 @@ impl Workspace {
     }
 
     /// The selected worktree's file tree, made the first time it's needed.
+    /// Makes the worktree's Search panel if it's shown and not made yet.
+    fn ensure_find(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<FindPanel>> {
+        let layout = self.config.layout;
+        if !layout.right.open || layout.panel != Panel::Search {
+            return None;
+        }
+        let session = self.sessions.get_mut(path)?;
+        if let Some((panel, _)) = &session.find {
+            return Some(panel.clone());
+        }
+        let panel = cx.new(|cx| FindPanel::new(path.to_path_buf(), window, cx));
+        let worktree = path.to_path_buf();
+        let events = cx.subscribe_in(&panel, window, move |this, _, event, window, cx| {
+            let FindEvent::Open { path, line, at } = event;
+            this.open_match(&worktree, path, *line, at.clone(), window, cx);
+        });
+        session.find = Some((panel.clone(), events));
+        Some(panel)
+    }
+
+    /// Find in Files: shows the Search panel with its field ready to type in.
+    fn find_in_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.selected.clone() else {
+            return;
+        };
+        self.show_panel(Panel::Search, window, cx);
+        if let Some(panel) = self.ensure_find(&path, window, cx) {
+            panel.update(cx, |panel, cx| panel.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Opens a file Find in Files found, with the match selected.
+    fn open_match(
+        &mut self,
+        worktree: &Path,
+        file: &Path,
+        line: usize,
+        at: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file(worktree, file, window, cx);
+        let path = worktree.join(file);
+        let editor = self.sessions.get(worktree).and_then(|session| {
+            session.items.iter().find_map(|item| match item {
+                Item::Editor(editor) if editor.read(cx).path() == path => Some(editor.clone()),
+                _ => None,
+            })
+        });
+        if let Some(editor) = editor {
+            editor.update(cx, |editor, cx| editor.go_to(line, at, window, cx));
+        }
+    }
+
     fn ensure_tree(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let layout = self.config.layout;
         if !layout.right.open || layout.panel != Panel::Files {
@@ -2303,6 +2369,8 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.pushing.remove(&path);
+                // The commits ahead change with the push.
+                this.load_diff(&path, cx);
                 this.notice = Some(match result {
                     Ok(_) => Notice {
                         text: format!("{name}: pushed to origin.").into(),
@@ -4297,6 +4365,50 @@ fn icon_button_tinted(
         .children(label)
 }
 
+/// What the push button says beside its arrow, and on hover: how many
+/// commits a push would send, and where.
+fn push_label(unpushed: &scm::Unpushed, pushing: bool) -> (Option<SharedString>, SharedString) {
+    let commits = |n: u32| match n {
+        1 => "1 commit".to_string(),
+        n => format!("{n} commits"),
+    };
+    if pushing {
+        return (None, "Pushing…".into());
+    }
+    match unpushed {
+        scm::Unpushed::Unknown => (None, "Push to origin".into()),
+        scm::Unpushed::Tracking {
+            upstream,
+            ahead,
+            behind,
+        } => {
+            let mut tip = match ahead {
+                0 => format!("Nothing to push to {upstream}"),
+                n => format!("Push {} to {upstream}", commits(*n)),
+            };
+            if *behind > 0 {
+                tip.push_str(&format!(" · {} behind", commits(*behind)));
+            }
+            let count = (*ahead > 0).then(|| ahead.to_string().into());
+            (count, tip.into())
+        }
+        scm::Unpushed::NotOnRemote { branch, commits: n } => {
+            let tip = match n {
+                0 => format!("Publish {branch} to origin"),
+                n => format!(
+                    "Publish {branch} to origin: {} not on origin yet",
+                    commits(*n)
+                ),
+            };
+            let count = match n {
+                0 => "new".to_string(),
+                n => format!("{n} new"),
+            };
+            (Some(count.into()), tip.into())
+        }
+    }
+}
+
 /// A tab's close icon, which brightens when its button is hovered.
 fn close_icon() -> gpui::Svg {
     Icon::X
@@ -4518,6 +4630,9 @@ impl Render for Workspace {
                     .on_action(
                         cx.listener(|this, _: &GoToFile, window, cx| this.go_to_file(window, cx)),
                     )
+                    .on_action(cx.listener(|this, _: &FindInFiles, window, cx| {
+                        this.find_in_files(window, cx)
+                    }))
                     .on_action(cx.listener(|this, _: &ShowFiles, window, cx| {
                         this.show_panel(Panel::Files, window, cx);
                         let tree = this
@@ -4689,6 +4804,18 @@ impl Workspace {
         let body = match panel {
             Panel::Changes => self.render_changes_panel(cx),
             Panel::History => self.render_history_panel(cx),
+            Panel::Search => {
+                let find = self
+                    .selected
+                    .as_ref()
+                    .and_then(|path| self.sessions.get(path))
+                    .and_then(|session| session.find.as_ref())
+                    .map(|(panel, _)| panel.clone());
+                match find {
+                    Some(panel) => div().flex_1().min_h_0().child(panel).into_any_element(),
+                    None => sidebar_hint("Pick a worktree to search its files.").into_any_element(),
+                }
+            }
             Panel::Files => {
                 let tree = self
                     .selected
@@ -4741,6 +4868,14 @@ impl Workspace {
                         None,
                         Panel::History,
                         cx,
+                    ))
+                    .child(panel_tab(
+                        "panel-search",
+                        Icon::Search,
+                        format!("Search  {}", shortcut_shift("F")),
+                        None,
+                        Panel::Search,
+                        cx,
                     )),
             )
             // The shown panel's own heading: its name, and the buttons that
@@ -4762,6 +4897,7 @@ impl Workspace {
                                 Panel::Files => "FILES",
                                 Panel::Changes => "CHANGES",
                                 Panel::History => "HISTORY",
+                                Panel::Search => "SEARCH",
                             }),
                     )
                     .child(
@@ -4799,11 +4935,17 @@ impl Workspace {
                             // Pushing sends these changes, so it's where they're shown.
                             .when_some(push_target, |el, path| {
                                 let pushing = self.pushing.contains(&path);
+                                let unpushed = self
+                                    .sessions
+                                    .get(&path)
+                                    .map(|s| s.scm.status.unpushed.clone())
+                                    .unwrap_or_default();
+                                let (count, tip) = push_label(&unpushed, pushing);
                                 el.child(
                                     icon_button_tinted(
                                         "push",
                                         Icon::ArrowUp,
-                                        None,
+                                        count,
                                         if pushing {
                                             theme::faint()
                                         } else {
@@ -4811,16 +4953,32 @@ impl Workspace {
                                         },
                                     )
                                     .tooltip(move |window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(if pushing {
-                                            "Pushing…"
-                                        } else {
-                                            "Push to origin"
-                                        })
-                                        .build(window, cx)
+                                        gpui_component::tooltip::Tooltip::new(tip.clone())
+                                            .build(window, cx)
                                     })
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| this.push(path.clone(), cx),
                                     )),
+                                )
+                            })
+                            .when(panel == Panel::Search && self.selected.is_some(), |el| {
+                                el.child(
+                                    icon_button("refresh-search", Icon::RefreshCw, None)
+                                        .tooltip(|window, cx| {
+                                            gpui_component::tooltip::Tooltip::new("Search Again")
+                                                .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let panel = this
+                                                .selected
+                                                .as_ref()
+                                                .and_then(|path| this.sessions.get(path))
+                                                .and_then(|session| session.find.as_ref())
+                                                .map(|(panel, _)| panel.clone());
+                                            if let Some(panel) = panel {
+                                                panel.update(cx, |panel, cx| panel.refresh(cx));
+                                            }
+                                        })),
                                 )
                             })
                             .when(panel == Panel::Changes && self.selected.is_some(), |el| {

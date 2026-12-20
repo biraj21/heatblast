@@ -460,8 +460,8 @@ mod tests {
         assert!(!second.env("/bin/zsh", None).unwrap().is_empty());
         drop(first);
         // A shell another test forks at that moment holds a copy of the
-        // lock until it starts, for a moment.
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // lock until it starts, for a moment, or longer on a busy machine.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !matches!(claim(dir.path(), id), Ok(Some(_))) {
             assert!(std::time::Instant::now() < until, "the lock stayed held");
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -740,7 +740,7 @@ mod tests {
         // (A shell another test forks may hold a copy of prune's lock for
         // a moment.)
         let path = lock_file(dir.path(), id);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut got = lock(&early, &path).unwrap();
         while got == Lock::Held && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(10));

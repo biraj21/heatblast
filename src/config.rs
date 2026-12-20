@@ -72,6 +72,8 @@ pub enum Panel {
     Changes,
     /// The worktree's commits, newest first, a page at a time.
     History,
+    /// Find in Files: text looked for in the worktree's files.
+    Search,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

@@ -7,6 +7,20 @@
 //!   command with the session it was in, never as the command that started
 //!   it, which would start a new session.
 //!
+//! An agent keeps its sessions where a variable such as `CLAUDE_CONFIG_DIR`
+//! says, which is how one person keeps two accounts apart (`alias
+//! claude-mine='CLAUDE_CONFIG_DIR=~/.claude-mine claude'`). The alias is the
+//! shell's and never reaches the program, so the variable is typed back
+//! instead, through `env` with the folder's absolute path: `env
+//! CLAUDE_CONFIG_DIR=/Users/me/.claude-mine claude --resume <id>`. An alias
+//! or function named `claude` could otherwise set the variable again over
+//! it, and the restored shell's `$HOME` isn't needed. An agent an alias
+//! starts by its path (`~/tools/claude`) comes back by that path, since its
+//! name may not be on `PATH`, and one started by an interpreter (`node
+//! ~/tools/codex.js`) by that interpreter too, since the script may not
+//! run by itself. A path that no longer runs when the terminal is restored,
+//! as after an update, gives way to the agent's name.
+//!
 //! Session ids come from the agent's arguments, or from the files each
 //! agent keeps its sessions in. Those formats are the agents' own and may
 //! change, so each lookup is small, tested, and falls back to the agent's
@@ -71,6 +85,29 @@ impl Agent {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
             Agent::OpenCode => "opencode",
+        }
+    }
+
+    /// The environment variable that says where it keeps its sessions.
+    fn home_var(self) -> Option<&'static str> {
+        match self {
+            Agent::Claude => Some("CLAUDE_CONFIG_DIR"),
+            Agent::Codex => Some("CODEX_HOME"),
+            Agent::OpenCode => None,
+        }
+    }
+
+    /// Where it keeps its sessions: `set`, the value its [`Self::home_var`]
+    /// had, else its folder in `home` (`~/.claude`, `~/.codex`).
+    pub fn sessions_home(self, set: Option<&str>, home: Option<&OsStr>) -> Option<PathBuf> {
+        let default = match self {
+            Agent::Claude => ".claude",
+            Agent::Codex => ".codex",
+            Agent::OpenCode => return None,
+        };
+        match set {
+            Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+            _ => home.map(|home| Path::new(home).join(default)),
         }
     }
 
@@ -197,6 +234,29 @@ fn valid_value(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._:/@+=-".contains(&b))
 }
 
+/// `path` as a shell word: only an absolute path of printable text, quoted
+/// where it needs to be.
+fn path_word(dir: &str) -> Option<String> {
+    if !Path::new(dir).is_absolute() || dir.len() > 1024 || dir.chars().any(char::is_control) {
+        return None;
+    }
+    shlex::try_quote(dir).ok().map(Into::into)
+}
+
+/// The path `value` names, as an absolute path: a relative one is taken
+/// from `cwd`, the process's folder, as the agent itself takes it (Codex
+/// reads `CODEX_HOME=./profile` that way, and the shell `./bin/claude`).
+/// `None` if it can't be told.
+fn absolute_path(value: &str, cwd: Option<&Path>) -> Option<String> {
+    let path = Path::new(value);
+    let path = if path.is_absolute() {
+        std::path::absolute(path).ok()?
+    } else {
+        std::path::absolute(cwd?.join(path)).ok()?
+    };
+    path.into_os_string().into_string().ok()
+}
+
 /// What's running in a terminal, kept so it can be typed back.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -210,7 +270,39 @@ pub enum Running {
         session: Option<String>,
         #[serde(default)]
         flags: Vec<String>,
+        /// Where it keeps its sessions, if moved by its variable: see
+        /// [`Agent::home_var`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        home: Option<String>,
+        /// The path it was started by, if it was started by one rather
+        /// than by its name on `PATH`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        program: Option<String>,
+        /// The interpreter that ran `program`, by its absolute path
+        /// (`/opt/homebrew/bin/node`), if it was started by one: a script
+        /// without a `#!` line doesn't run by itself. One started by its
+        /// name is found on the agent's `PATH`, since the restored shell's
+        /// can't be asked before typing into it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interpreter: Option<String>,
     },
+}
+
+/// Interpreters npm, bun and deno install an agent's script to run under.
+const INTERPRETERS: &[&str] = &["node", "nodejs", "bun", "deno"];
+
+/// `word` as an interpreter to type: one of [`INTERPRETERS`], by its name
+/// or by an absolute path to it.
+fn interpreter_word(word: &str) -> Option<String> {
+    let name = Path::new(word).file_name().and_then(OsStr::to_str)?;
+    if !INTERPRETERS.contains(&name) {
+        return None;
+    }
+    if word == name {
+        Some(name.to_string())
+    } else {
+        path_word(word)
+    }
 }
 
 impl Running {
@@ -223,13 +315,36 @@ impl Running {
                 agent,
                 session,
                 flags,
+                home,
+                program,
+                interpreter,
             } => {
                 if session.as_deref().is_some_and(|s| !agent.valid_session(s))
                     || !valid_flags(*agent, flags)
                 {
                     return None;
                 }
-                let mut words = vec![agent.program().to_string()];
+                let mut words = Vec::new();
+                if let Some(dir) = home {
+                    let dir = path_word(dir)?;
+                    words.extend(["env".into(), format!("{}={dir}", agent.home_var()?)]);
+                }
+                if let Some(interpreter) = interpreter {
+                    // Only ever in front of the script it ran.
+                    program.as_ref()?;
+                    words.push(interpreter_word(interpreter)?);
+                }
+                words.push(match program {
+                    // Only a path to this agent: `…/claude`, `…/codex.js`.
+                    Some(path) => {
+                        let name = Path::new(path).file_name().and_then(OsStr::to_str)?;
+                        if Agent::from_name(name) != Some(*agent) {
+                            return None;
+                        }
+                        path_word(path)?
+                    }
+                    None => agent.program().to_string(),
+                });
                 if *agent == Agent::Codex {
                     words.push("resume".into());
                 }
@@ -266,11 +381,100 @@ impl Running {
             }
             Running::Agent {
                 agent,
-                session: Some(id),
+                session,
+                home,
                 ..
-            } => format!("{} session {}", agent.label(), &id[..id.len().min(8)]),
-            Running::Agent { agent, .. } => agent.label().to_string(),
+            } => {
+                let mut label = agent.label().to_string();
+                // Which of several homes, by its folder's name: `.claude-mine`.
+                if let Some(name) = home
+                    .as_deref()
+                    .and_then(|dir| Path::new(dir).file_name())
+                    .and_then(OsStr::to_str)
+                {
+                    label.push_str(&format!(" ({name})"));
+                }
+                if let Some(id) = session {
+                    label.push_str(&format!(" session {}", &id[..id.len().min(8)]));
+                }
+                label
+            }
         }
+    }
+
+    /// Fills in what an agent's resume needs from its process: where it
+    /// keeps its sessions, from `env`, its environment, and the program
+    /// and interpreter it was started by as absolute paths, kept only
+    /// while they run (see [`Self::rechecked`]). `cwd` gives the process's
+    /// folder, asked at most once and only for a relative path.
+    pub fn with_process(
+        mut self,
+        env: impl Fn(&str) -> Option<OsString>,
+        cwd: impl FnOnce() -> Option<PathBuf>,
+    ) -> Self {
+        if let Running::Agent {
+            agent,
+            home,
+            program,
+            interpreter,
+            ..
+        } = &mut self
+        {
+            let mut cwd = Some(cwd);
+            let mut folder = None;
+            let mut absolute = |value: &str| {
+                if Path::new(value).is_absolute() {
+                    return absolute_path(value, None);
+                }
+                if let Some(ask) = cwd.take() {
+                    folder = ask();
+                }
+                absolute_path(value, folder.as_deref())
+            };
+            *home = agent
+                .home_var()
+                .and_then(&env)
+                .and_then(|value| value.into_string().ok())
+                .filter(|value| !value.is_empty())
+                .and_then(|value| absolute(&value));
+            *program = program.take().and_then(|path| absolute(&path));
+            // By its name, where the agent's `PATH` found it. Its script
+            // isn't typed without it: it may not run by itself.
+            let run_by_one = interpreter.is_some();
+            *interpreter = interpreter.take().and_then(|word| {
+                if word.contains('/') {
+                    absolute(&word)
+                } else {
+                    // A relative folder on it is taken from the agent's
+                    // folder, as the shell that started it took it.
+                    let path = env("PATH");
+                    find_program(OsStr::new(&word), path.as_deref(), |dir| {
+                        dir.to_str().and_then(&mut absolute).map(PathBuf::from)
+                    })
+                    .and_then(|path| path.into_os_string().into_string().ok())
+                }
+            });
+            if run_by_one && interpreter.is_none() {
+                *program = None;
+            }
+            keep_if_runs(program, interpreter);
+        }
+        self
+    }
+
+    /// Checked again before it's typed back: a saved path that no longer
+    /// runs, as when an update removed it, gives way to the agent's name,
+    /// which finds what replaced it on `PATH`.
+    pub fn rechecked(mut self) -> Self {
+        if let Running::Agent {
+            program,
+            interpreter,
+            ..
+        } = &mut self
+        {
+            keep_if_runs(program, interpreter);
+        }
+        self
     }
 
     #[cfg(test)]
@@ -279,6 +483,30 @@ impl Running {
             Running::Agent { agent, .. } => Some(*agent),
             Running::Command { .. } => None,
         }
+    }
+}
+
+/// Keeps the path an agent was started by, and its interpreter, only while
+/// they run: the interpreter must be a program at an absolute path, the
+/// script it reads a file, and anything run by itself a program. Otherwise
+/// both go, and the agent comes back by its name. An interpreter by its
+/// name alone can't be told to run in the restored shell, so it goes too.
+fn keep_if_runs(program: &mut Option<String>, interpreter: &mut Option<String>) {
+    let interpreter_runs = interpreter.as_deref().is_none_or(|word| {
+        let path = Path::new(word);
+        path.is_absolute() && can_run(path)
+    });
+    let program_runs = program.as_deref().is_some_and(|path| {
+        let path = Path::new(path);
+        if interpreter.is_some() {
+            path.is_file()
+        } else {
+            can_run(path)
+        }
+    });
+    if !(interpreter_runs && program_runs) {
+        *program = None;
+        *interpreter = None;
     }
 }
 
@@ -534,34 +762,80 @@ pub fn classify(argv: &[OsString], exe: Option<&Path>, path: Option<&OsStr>) -> 
     let (&first, rest) = words.split_first()?;
     let first_name = base_name(first);
 
-    let mut agent = Agent::from_name(first_name).map(|agent| (agent, rest));
+    // The agent, its arguments, and the word that named it.
+    let mut agent = Agent::from_name(first_name).map(|agent| (agent, rest, Some(first)));
     // Started by an interpreter, as npm and bun install them: `node
-    // /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js`.
+    // /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js`. A script
+    // whose `#!` line names that interpreter was made the first word by
+    // [`typed_argv`]; one still behind it may not run without it.
+    let mut interpreter = None;
     if agent.is_none()
-        && matches!(first_name, "node" | "nodejs" | "bun" | "deno")
+        && INTERPRETERS.contains(&first_name)
         && let Some((&script, args)) = rest.split_first()
     {
-        agent = Agent::from_name(base_name(script)).map(|agent| (agent, args));
+        agent = Agent::from_name(base_name(script)).map(|agent| (agent, args, Some(script)));
+        interpreter = agent.is_some().then_some(first);
     }
     // Claude Code's own installer names each version's binary by its
     // number, so started by its path it isn't called `claude`.
     if agent.is_none()
         && exe.is_some_and(|exe| {
-            exe.parent()
-                .is_some_and(|dir| dir.ends_with("claude/versions"))
+            versioned_claude(exe)
                 && first_name == exe.file_name().and_then(OsStr::to_str).unwrap_or_default()
         })
     {
-        agent = Some((Agent::Claude, rest));
+        agent = Some((Agent::Claude, rest, None));
     }
 
-    if let Some((agent, args)) = agent
-        && let Some(running) = agent_session(agent, args)
+    if let Some((agent, args, named_by)) = agent
+        && let Some(mut running) = agent_session(agent, args)
     {
+        // Started by a path, as an alias can start it: that path, since
+        // its name may not be on `PATH`. Not a version's own binary, which
+        // an update removes; its name finds the newest.
+        if let Running::Agent {
+            program,
+            interpreter: run_by,
+            ..
+        } = &mut running
+        {
+            // An interpreter reads its script from its own folder, not
+            // `PATH`, so a bare `codex.js` is a path too.
+            *program = named_by
+                .filter(|word| interpreter.is_some() || word.contains('/'))
+                .filter(|word| !versioned_claude(Path::new(word)))
+                .map(str::to_string);
+            *run_by = interpreter
+                .filter(|_| program.is_some())
+                .map(str::to_string);
+        }
         return Some(running);
     }
     let line = shlex::try_join(words.iter().copied()).ok()?;
     (safe_line(&line) && !sensitive_command(&line)).then_some(Running::Command { line })
+}
+
+/// One of the binaries Claude Code's installer keeps a version in:
+/// `~/.local/share/claude/versions/2.1.353`.
+fn versioned_claude(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|dir| dir.ends_with("claude/versions"))
+}
+
+/// Whether `path` is a file that can be run.
+fn can_run(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
 }
 
 /// An agent's interactive session, from its arguments: the session id it
@@ -670,6 +944,9 @@ fn agent_session(agent: Agent, args: &[&str]) -> Option<Running> {
         agent,
         session,
         flags,
+        home: None,
+        program: None,
+        interpreter: None,
     })
 }
 
@@ -773,6 +1050,30 @@ fn find_on_path(name: &OsStr, path: Option<&OsStr>) -> Option<PathBuf> {
         .find(|candidate| shebang(candidate).is_some())
 }
 
+/// Where the program `name` is on `path`, as a shell would find it: the
+/// first that can be run, as an absolute path. A relative folder on it
+/// (`bin`, or an empty entry for the current folder) is made absolute by
+/// `resolve`; if it can't be, nothing is found, since a program there
+/// would have come first.
+fn find_program(
+    name: &OsStr,
+    path: Option<&OsStr>,
+    mut resolve: impl FnMut(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path?) {
+        let dir = if dir.is_absolute() {
+            dir
+        } else {
+            resolve(&dir)?
+        };
+        let candidate = dir.join(name);
+        if can_run(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -781,23 +1082,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 // ---------- Finding sessions in the agents' own files ----------
-
-/// Where Claude Code keeps its settings and transcripts: `CLAUDE_CONFIG_DIR`
-/// as the process had it, else `~/.claude`.
-pub fn claude_home(config_dir: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
-    match config_dir {
-        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ => home.map(|home| Path::new(home).join(".claude")),
-    }
-}
-
-/// Where Codex keeps its sessions: `CODEX_HOME`, else `~/.codex`.
-pub fn codex_home(codex_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
-    match codex_home {
-        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ => home.map(|home| Path::new(home).join(".codex")),
-    }
-}
 
 /// The folder Claude Code keeps a working folder's transcripts in:
 /// `projects/` and the path with everything but letters and digits made a

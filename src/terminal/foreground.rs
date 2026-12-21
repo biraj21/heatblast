@@ -31,6 +31,17 @@ impl Process {
     pub fn env(&self, name: &str) -> Option<&OsString> {
         self.env.iter().find(|(n, _)| n == name).map(|(_, v)| v)
     }
+
+    /// A variable as the process has it. macOS hides the environment of its
+    /// own protected programs, such as a wrapper run by `/bin/sh`; terminals
+    /// inherit Heatblast's, so that's the best guess then.
+    pub fn env_or_ours(&self, name: &str) -> Option<OsString> {
+        if self.env.is_empty() {
+            std::env::var_os(name)
+        } else {
+            self.env(name).cloned()
+        }
+    }
 }
 
 /// The foreground process group of the terminal open as `pty`: the shell's
@@ -62,6 +73,12 @@ pub fn process(pid: i32) -> Option<Process> {
 
 #[cfg(not(unix))]
 pub fn process(_pid: i32) -> Option<Process> {
+    None
+}
+
+/// Not known on Windows, as [`process`] isn't.
+#[cfg(not(unix))]
+pub fn start_time(_pid: i32) -> Option<SystemTime> {
     None
 }
 

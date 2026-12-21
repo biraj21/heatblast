@@ -3006,6 +3006,9 @@ fn screenshots() {
             cx.new(|cx| Workspace::new(config_path, window, cx))
         })
         .unwrap();
+    // In front, as a person's window would be, so focus shows.
+    cx.update_window(window.into(), |_, window, _| window.activate_window())
+        .unwrap();
 
     let wait = |cx: &mut HeadlessAppContext, ms: u64| {
         let until = Instant::now() + Duration::from_millis(ms);
@@ -3709,6 +3712,9 @@ fn bench_huge_diff() {
             cx.new(|cx| Workspace::new(config_path, window, cx))
         })
         .unwrap();
+    // In front, as a person's window would be, so focus shows.
+    cx.update_window(window.into(), |_, window, _| window.activate_window())
+        .unwrap();
     let update =
         |cx: &mut HeadlessAppContext,
          f: &mut dyn FnMut(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
@@ -3883,6 +3889,9 @@ fn new_worktree_dialog_screenshots() {
             .open_window(size(px(width), px(height)), move |window, cx| {
                 cx.new(|cx| Workspace::new(config_path, window, cx))
             })
+            .unwrap();
+        // In front, as a person's window would be, so focus shows.
+        cx.update_window(window.into(), |_, window, _| window.activate_window())
             .unwrap();
         let wait = |cx: &mut HeadlessAppContext| {
             let until = Instant::now() + Duration::from_millis(400);
@@ -4244,7 +4253,7 @@ async fn what_was_running_is_saved_and_typed_back(cx: &mut TestAppContext) {
         line: "perl -e 'sleep 30' restored".into(),
     };
     wait_for(&mut first, "perl to be in the foreground", |cx| {
-        terminal.update(cx, |t, _| t.running_to_save()) == Some(want.clone())
+        terminal.update(cx, |t, cx| t.running_to_save(cx)) == Some(want.clone())
     });
     workspace.update(&mut first, |w, cx| w.save_terminals(true, cx));
     let folder = saved::folder(&config_path);
@@ -4281,7 +4290,7 @@ async fn what_was_running_is_saved_and_typed_back(cx: &mut TestAppContext) {
     assert!(terminal.read_with(&second, |t, _| t.foreground().is_none()));
     // Quitting again before Enter keeps it.
     assert_eq!(
-        terminal.update(&mut second, |t, _| t.running_to_save()),
+        terminal.update(&mut second, |t, cx| t.running_to_save(cx)),
         Some(want)
     );
 }
@@ -4318,8 +4327,8 @@ async fn an_agents_session_is_found_from_its_files(cx: &mut TestAppContext) {
     });
     terminal.read_with(&cx, |t, _| t.type_text(&command));
     wait_for(&mut cx, "claude to be in the foreground", |cx| {
-        terminal.update(cx, |t, _| {
-            t.poll_foreground();
+        terminal.update(cx, |t, cx| {
+            t.poll_foreground(cx);
             t.foreground()
                 .and_then(|f| f.running.as_ref())
                 .is_some_and(|r| {
@@ -4350,11 +4359,15 @@ async fn an_agents_session_is_found_from_its_files(cx: &mut TestAppContext) {
         workspace.read_with(cx, |w, _| w.agent_watch.lookups_done > done)
     });
     assert_eq!(
-        terminal.update(&mut cx, |t, _| t.running_to_save()),
+        terminal.update(&mut cx, |t, cx| t.running_to_save(cx)),
         Some(Running::Agent {
             agent: Agent::Claude,
             session: Some(id.into()),
             flags: Vec::new(),
+            home: Some(home.to_str().unwrap().into()),
+            // Started by its path, so it comes back by it.
+            program: Some(bin.join("claude").to_str().unwrap().into()),
+            interpreter: None,
         })
     );
     terminal.read_with(&cx, |t, _| t.type_text("\x03"));

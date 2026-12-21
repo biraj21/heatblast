@@ -22,6 +22,9 @@ fn agent(agent: Agent, session: Option<&str>, flags: &[&str]) -> Running {
         agent,
         session: session.map(str::to_string),
         flags: flags.iter().map(|f| f.to_string()).collect(),
+        home: None,
+        program: None,
+        interpreter: None,
     }
 }
 
@@ -192,27 +195,28 @@ fn agents_come_back_as_their_resume_command() {
 
 #[test]
 fn agents_through_wrappers_and_versioned_paths_are_found() {
-    assert_eq!(
-        run(&["node", "/opt/homebrew/bin/claude", "-r", ID]),
-        Some(agent(Agent::Claude, Some(ID), &[]))
-    );
-    assert_eq!(
-        run(&[
-            "node",
-            "/x/node_modules/@openai/codex/bin/codex.js",
-            "resume",
-            ID
-        ]),
-        Some(agent(Agent::Codex, Some(ID), &[]))
-    );
-    assert_eq!(
-        run(&["bun", "/Users/me/.bun/bin/opencode"]),
-        Some(agent(Agent::OpenCode, None, &[]))
-    );
-    assert_eq!(
-        run(&["/Users/me/.local/bin/claude"]),
-        Some(agent(Agent::Claude, None, &[]))
-    );
+    // Started by a path, which is kept to start it the same way.
+    let by = |running: Running, path: &str| match running {
+        Running::Agent { program, .. } => assert_eq!(program.as_deref(), Some(path)),
+        other => panic!("not an agent: {other:?}"),
+    };
+    let claude = run(&["node", "/opt/homebrew/bin/claude", "-r", ID]).unwrap();
+    assert_eq!(claude.agent(), Some(Agent::Claude));
+    by(claude, "/opt/homebrew/bin/claude");
+    let codex = run(&[
+        "node",
+        "/x/node_modules/@openai/codex/bin/codex.js",
+        "resume",
+        ID,
+    ])
+    .unwrap();
+    assert_eq!(codex.agent(), Some(Agent::Codex));
+    by(codex, "/x/node_modules/@openai/codex/bin/codex.js");
+    let opencode = run(&["bun", "/Users/me/.bun/bin/opencode"]).unwrap();
+    assert_eq!(opencode.agent(), Some(Agent::OpenCode));
+    by(opencode, "/Users/me/.bun/bin/opencode");
+    let local = run(&["/Users/me/.local/bin/claude"]).unwrap();
+    by(local, "/Users/me/.local/bin/claude");
     let exe = Path::new("/Users/me/.local/share/claude/versions/2.1.353");
     assert_eq!(
         classify(&os(&["2.1.353", "--resume", ID]), Some(exe), None),
@@ -423,17 +427,241 @@ fn claude_names_project_folders_from_the_path() {
         claude_project_dir(home, Path::new("/Users/me/my.app_x")).unwrap(),
         home.join("projects/-Users-me-my-app-x")
     );
+    let h = Some(OsStr::new("/h"));
     assert_eq!(
-        claude_home(Some(OsStr::new("/c")), Some(OsStr::new("/h"))),
+        Agent::Claude.sessions_home(Some("/c"), h),
         Some(PathBuf::from("/c"))
     );
     assert_eq!(
-        claude_home(None, Some(OsStr::new("/h"))),
+        Agent::Claude.sessions_home(None, h),
         Some(PathBuf::from("/h/.claude"))
     );
     assert_eq!(
-        codex_home(None, Some(OsStr::new("/h"))),
+        Agent::Claude.sessions_home(Some(""), h),
+        Some(PathBuf::from("/h/.claude"))
+    );
+    assert_eq!(
+        Agent::Codex.sessions_home(None, h),
         Some(PathBuf::from("/h/.codex"))
+    );
+    assert_eq!(Agent::OpenCode.sessions_home(None, h), None);
+}
+
+// ---------- Where an agent keeps its sessions ----------
+
+/// `claude` started as `CLAUDE_CONFIG_DIR=… claude`, the way an alias for a
+/// second account runs it, in the folder `/work`. These paths are Unix's:
+/// on Windows `/work` has no drive, so isn't absolute.
+#[cfg(unix)]
+fn with_env(words: &[&str], vars: &[(&str, &str)]) -> Running {
+    run(words).unwrap().with_process(
+        |name| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.into()),
+        || Some(PathBuf::from("/work")),
+    )
+}
+
+#[test]
+#[cfg(unix)]
+fn an_agent_started_with_another_home_resumes_from_it() {
+    let mine = with_env(
+        &["claude", "--resume", ID],
+        &[("CLAUDE_CONFIG_DIR", "/Users/me/.claude-mine")],
+    );
+    // Through `env`, so an alias named `claude` can't set it again.
+    assert_eq!(
+        mine.command_line().unwrap(),
+        format!("env CLAUDE_CONFIG_DIR=/Users/me/.claude-mine claude --resume {ID}")
+    );
+    assert_eq!(
+        mine.label(),
+        format!("Claude Code (.claude-mine) session {}", &ID[..8])
+    );
+
+    let quoted = with_env(&["claude"], &[("CLAUDE_CONFIG_DIR", "/srv/my claude")]);
+    assert_eq!(
+        quoted.command_line().unwrap(),
+        "env CLAUDE_CONFIG_DIR='/srv/my claude' claude --resume"
+    );
+    // A relative folder is the agent's folder's: Codex takes it that way.
+    let codex = with_env(&["codex", "resume", ID], &[("CODEX_HOME", "./profile")]);
+    assert_eq!(
+        codex.command_line().unwrap(),
+        format!("env CODEX_HOME=/work/profile codex resume {ID}")
+    );
+    let unknown = run(&["codex"])
+        .unwrap()
+        .with_process(|_| Some("profile".into()), || None);
+    assert_eq!(unknown, agent(Agent::Codex, None, &[]));
+    // Asked for only when needed.
+    let absolute = run(&["codex"])
+        .unwrap()
+        .with_process(|_| Some("/srv/codex".into()), || panic!("not needed"));
+    assert_eq!(
+        absolute.command_line().unwrap(),
+        "env CODEX_HOME=/srv/codex codex resume"
+    );
+
+    // Not moved: typed as before, and saved as before.
+    let plain = with_env(&["claude", "--resume", ID], &[("CODEX_HOME", "/x")]);
+    assert_eq!(plain, agent(Agent::Claude, Some(ID), &[]));
+    assert_eq!(
+        serde_json::to_string(&plain).unwrap(),
+        format!(r#"{{"kind":"agent","agent":"claude","session":"{ID}","flags":[]}}"#)
+    );
+    // OpenCode has no such variable; a plain command keeps none.
+    assert_eq!(
+        with_env(&["opencode"], &[("CLAUDE_CONFIG_DIR", "/c")]),
+        agent(Agent::OpenCode, None, &[])
+    );
+    assert_eq!(
+        with_env(&["ls"], &[("CLAUDE_CONFIG_DIR", "/c")]),
+        run(&["ls"]).unwrap()
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn a_path_is_typed_absolute_and_quoted() {
+    assert_eq!(
+        path_word("/Users/me/.claude-mine").unwrap(),
+        "/Users/me/.claude-mine"
+    );
+    assert_eq!(path_word("/Users/me/a b").unwrap(), "'/Users/me/a b'");
+    assert_eq!(path_word("/a$(rm -rf ~)").unwrap(), "'/a$(rm -rf ~)'");
+    assert_eq!(path_word("relative"), None);
+    assert_eq!(path_word("/a\x1b"), None);
+    assert_eq!(
+        absolute_path("../p", Some(Path::new("/work/x"))).as_deref(),
+        Some("/work/x/../p")
+    );
+    assert_eq!(absolute_path("/a/./b//c", None).as_deref(), Some("/a/b/c"));
+}
+
+/// An agent an alias starts by its path comes back by that path, if it's
+/// still a program; a version's own binary comes back by its name.
+#[test]
+#[cfg(unix)]
+fn an_agent_started_by_its_path_comes_back_by_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = dir.path().join("tools");
+    script(&tools.join("claude"), "#!/bin/sh\n");
+    let claude = tools.join("claude");
+    let claude = claude.to_str().unwrap();
+    let by_path = with_env(&[claude, "--resume", ID], &[("CLAUDE_CONFIG_DIR", "/mine")]);
+    assert_eq!(
+        by_path.command_line().unwrap(),
+        format!("env CLAUDE_CONFIG_DIR=/mine {claude} --resume {ID}")
+    );
+    // Relative, from the agent's folder.
+    let relative = run(&["./tools/claude"])
+        .unwrap()
+        .with_process(|_| None, || Some(dir.path().to_path_buf()));
+    assert_eq!(
+        relative.command_line().unwrap(),
+        format!("{claude} --resume")
+    );
+
+    // Gone, or not a program: by its name.
+    let gone = dir.path().join("gone/claude");
+    let gone = with_env(&[gone.to_str().unwrap()], &[]);
+    assert_eq!(gone.command_line().unwrap(), "claude --resume");
+    fs::write(dir.path().join("codex"), "").unwrap();
+    let plain_file = dir.path().join("codex");
+    let plain_file = with_env(&[plain_file.to_str().unwrap()], &[]);
+    assert_eq!(plain_file.command_line().unwrap(), "codex resume");
+    // Its own installer's versioned binary is removed by an update.
+    let versions = dir.path().join(".local/share/claude/versions");
+    script(&versions.join("2.1.353"), "#!/bin/sh\n");
+    let exe = versions.join("2.1.353");
+    let versioned = classify(&os(&[exe.to_str().unwrap()]), Some(&exe), None)
+        .unwrap()
+        .with_process(|_| None, || None);
+    assert_eq!(versioned.command_line().unwrap(), "claude --resume");
+
+    // A saved path is typed only if it names this agent.
+    let saved = |program: &str| -> Running {
+        serde_json::from_str(&format!(
+            r#"{{"kind":"agent","agent":"claude","program":{}}}"#,
+            serde_json::to_string(program).unwrap()
+        ))
+        .unwrap()
+    };
+    assert!(saved("/opt/claude").is_valid());
+    assert!(saved("/opt/my tools/claude").is_valid());
+    assert!(!saved("/bin/sh").is_valid());
+    assert!(!saved("claude").is_valid());
+    assert!(!saved("/opt/codex").is_valid());
+}
+
+/// The line as typed runs the same agent with the same folder as the
+/// alias did: even where an alias or function named `claude` sets the
+/// variable itself, and for an agent an alias started from outside `PATH`.
+#[test]
+#[cfg(unix)]
+fn the_typed_line_runs_what_the_alias_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    // Each says which it is and the folder it was given.
+    let report = |which: &str| format!("#!/bin/sh\necho {which} \"$CLAUDE_CONFIG_DIR\"\n");
+    let on_path = dir.path().join("bin");
+    script(&on_path.join("claude"), &report("on-path"));
+    let outside = dir.path().join("tools/claude");
+    script(&outside, &report("outside"));
+    let outside = outside.to_str().unwrap();
+    let cases = [
+        (
+            "alias claude='CLAUDE_CONFIG_DIR=/work claude'",
+            with_env(&["claude"], &[("CLAUDE_CONFIG_DIR", "/mine")]),
+            "on-path /mine\n",
+        ),
+        (
+            "true",
+            with_env(&[outside], &[("CLAUDE_CONFIG_DIR", "/mine")]),
+            "outside /mine\n",
+        ),
+    ];
+    for (alias, running, ran) in cases {
+        let line = running.command_line().unwrap();
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            if !Path::new(shell).exists() {
+                continue;
+            }
+            let setup = format!("shopt -s expand_aliases 2>/dev/null; {alias}");
+            let out = Command::new(shell)
+                // `eval`, so the alias is defined before zsh reads the line.
+                .args([
+                    "-c",
+                    &format!("{setup}\neval {}", shlex::try_quote(&line).unwrap()),
+                ])
+                .env("PATH", format!("{}:/usr/bin:/bin", on_path.display()))
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                ran,
+                "{shell}: {line}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_saved_home_is_checked_before_it_is_typed() {
+    let saved = |agent: &str, home: &str| -> Running {
+        serde_json::from_str(&format!(
+            r#"{{"kind":"agent","agent":"{agent}","home":{}}}"#,
+            serde_json::to_string(home).unwrap()
+        ))
+        .unwrap()
+    };
+    assert!(saved("claude", "/c").is_valid());
+    assert!(!saved("claude", "c").is_valid());
+    assert!(!saved("claude", "/c\r\nrm -rf ~").is_valid());
+    assert!(!saved("opencode", "/c").is_valid());
+    assert_eq!(
+        saved("claude", "/a;b").command_line().unwrap(),
+        "env CLAUDE_CONFIG_DIR='/a;b' claude --resume"
     );
 }
 
@@ -851,4 +1079,220 @@ fn credential_flags_and_key_prefixes_are_filtered() {
         assert!(!Running::Command { line: text.into() }.is_valid(), "{text}");
         assert!(!crate::terminal::snapshot::redact(text).contains(text));
     }
+}
+
+/// An agent an interpreter ran comes back behind it: a script without a
+/// `#!` line, which runs only through it, still runs the same way. The
+/// shell would run such a file by itself as a shell script, so each says
+/// which way it ran. The interpreter is typed by where the agent's `PATH`
+/// found it, so the restored shell needn't have it on its own.
+#[test]
+#[cfg(unix)]
+fn an_agent_started_by_an_interpreter_comes_back_behind_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    script(&bin.join("node"), "#!/bin/sh\necho node \"$@\"\n");
+    let node = bin.join("node");
+    let node = node.to_str().unwrap();
+    let codex = dir.path().join("tools/codex.js");
+    script(&codex, "echo by itself\n");
+    let codex = codex.to_str().unwrap();
+    let agent_path = format!("{}:/usr/bin:/bin", bin.display());
+    let running = run(&["node", codex, "resume", ID2]).unwrap().with_process(
+        |name| (name == "PATH").then(|| agent_path.clone().into()),
+        || None,
+    );
+    let line = running.clone().rechecked().command_line().unwrap();
+    assert_eq!(line, format!("{node} {codex} resume {ID2}"));
+    for shell in ["/bin/zsh", "/bin/bash"] {
+        if !Path::new(shell).exists() {
+            continue;
+        }
+        // Not on the restored shell's `PATH`.
+        let out = Command::new(shell)
+            .args(["-c", &line])
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("node {codex} resume {ID2}\n"),
+            "{shell}: {line}"
+        );
+    }
+
+    // Not on the agent's `PATH` either, or saved by its name alone: by the
+    // agent's name, since nothing says the restored shell has it.
+    let unfound = run(&["node", codex]).unwrap().with_process(
+        |name| (name == "PATH").then(|| "/usr/bin:/bin".into()),
+        || None,
+    );
+    assert_eq!(unfound.command_line().unwrap(), "codex resume");
+    let unknown = run(&["node", codex])
+        .unwrap()
+        .with_process(|_| None, || None);
+    assert_eq!(unknown.command_line().unwrap(), "codex resume");
+    let by_name: Running = serde_json::from_str(&format!(
+        r#"{{"kind":"agent","agent":"codex","interpreter":"node","program":{}}}"#,
+        serde_json::to_string(codex).unwrap()
+    ))
+    .unwrap();
+    assert_eq!(by_name.rechecked().command_line().unwrap(), "codex resume");
+
+    // By the interpreter's path, if it was started by one; a script in the
+    // agent's folder by its absolute path. Not executable is fine: the
+    // interpreter only reads it.
+    fs::write(dir.path().join("claude.js"), "").unwrap();
+    let relative = run(&[node, "claude.js"])
+        .unwrap()
+        .with_process(|_| None, || Some(dir.path().to_path_buf()));
+    assert_eq!(
+        relative.command_line().unwrap(),
+        format!("{node} {} --resume", dir.path().join("claude.js").display())
+    );
+
+    // A script whose `#!` line names it runs by itself, as it was typed.
+    let opencode = bin.join("opencode");
+    script(&opencode, "#!/usr/bin/env node\n");
+    let argv = os(&["node", opencode.to_str().unwrap()]);
+    let by_name = classify(&argv, None, Some(bin.as_os_str()))
+        .unwrap()
+        .with_process(|_| None, || None);
+    assert_eq!(by_name.command_line().unwrap(), "opencode");
+
+    // Its script gone: by the agent's name.
+    let gone = run(&["node", "/gone/codex.js"])
+        .unwrap()
+        .with_process(|_| None, || None);
+    assert_eq!(gone.command_line().unwrap(), "codex resume");
+
+    // A saved interpreter is typed only if it's one, and only in front of
+    // its script.
+    let saved = |interpreter: &str, program: Option<&str>| -> Running {
+        let mut json = format!(
+            r#"{{"kind":"agent","agent":"codex","interpreter":{}"#,
+            serde_json::to_string(interpreter).unwrap()
+        );
+        if let Some(program) = program {
+            json.push_str(&format!(
+                r#","program":{}"#,
+                serde_json::to_string(program).unwrap()
+            ));
+        }
+        serde_json::from_str(&(json + "}")).unwrap()
+    };
+    assert!(saved("node", Some("/x/codex.js")).is_valid());
+    assert!(saved("/opt/bun", Some("/x/codex.js")).is_valid());
+    assert!(!saved("node", None).is_valid());
+    assert!(!saved("python", Some("/x/codex.js")).is_valid());
+    assert!(!saved("/bin/sh", Some("/x/codex.js")).is_valid());
+    assert!(!saved("bin/node", Some("/x/codex.js")).is_valid());
+    assert!(!saved("node;rm", Some("/x/codex.js")).is_valid());
+}
+
+/// A path that ran when it was saved but is gone when the terminal is
+/// restored, as after an update, gives way to the agent's name.
+#[test]
+#[cfg(unix)]
+fn a_saved_path_that_no_longer_runs_gives_way_to_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude = dir.path().join("claude");
+    script(&claude, "#!/bin/sh\n");
+    let saved = with_env(&[claude.to_str().unwrap(), "--resume", ID], &[]);
+    assert_eq!(
+        saved.clone().rechecked().command_line().unwrap(),
+        format!("{} --resume {ID}", claude.display())
+    );
+    fs::remove_file(&claude).unwrap();
+    assert_eq!(
+        saved.rechecked().command_line().unwrap(),
+        format!("claude --resume {ID}")
+    );
+
+    // Its script, or the interpreter it was started by.
+    let node = dir.path().join("node");
+    script(&node, "#!/bin/sh\n");
+    let codex = dir.path().join("codex.js");
+    fs::write(&codex, "").unwrap();
+    let saved = run(&[node.to_str().unwrap(), codex.to_str().unwrap()])
+        .unwrap()
+        .with_process(|_| None, || None);
+    assert!(
+        saved
+            .clone()
+            .rechecked()
+            .command_line()
+            .unwrap()
+            .starts_with(node.to_str().unwrap())
+    );
+    fs::remove_file(&node).unwrap();
+    assert_eq!(
+        saved.clone().rechecked().command_line().unwrap(),
+        "codex resume"
+    );
+    script(&node, "#!/bin/sh\n");
+    fs::remove_file(&codex).unwrap();
+    assert_eq!(saved.rechecked().command_line().unwrap(), "codex resume");
+}
+
+/// A relative folder on the agent's `PATH` is where the shell that started
+/// it looked first, from the folder it ran in: the interpreter saved is the
+/// one the shell ran.
+#[test]
+#[cfg(unix)]
+fn an_interpreter_on_a_relative_path_folder_is_the_one_that_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    script(&work.join("rel/node"), "#!/bin/sh\necho rel\n");
+    script(&work.join("node"), "#!/bin/sh\necho here\n");
+    let abs = dir.path().join("abs");
+    script(&abs.join("node"), "#!/bin/sh\necho abs\n");
+    let codex = dir.path().join("codex.js");
+    fs::write(&codex, "").unwrap();
+    let codex = codex.to_str().unwrap();
+    let saved = |path: &str, folder: Option<&Path>| {
+        run(&["node", codex])
+            .unwrap()
+            .with_process(
+                |name| (name == "PATH").then(|| path.into()),
+                || folder.map(Path::to_path_buf),
+            )
+            .rechecked()
+            .command_line()
+            .unwrap()
+    };
+    for (path, ran) in [
+        (format!("rel:{}", abs.display()), "rel"),
+        // An empty entry is the folder itself.
+        (format!(":{}", abs.display()), "here"),
+        (format!("missing:{}", abs.display()), "abs"),
+    ] {
+        let line = saved(&path, Some(&work));
+        let node = shlex::split(&line).unwrap().remove(0);
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            if !Path::new(shell).exists() {
+                continue;
+            }
+            let run = |command: &str| {
+                let out = Command::new(shell)
+                    .args(["-c", command])
+                    .current_dir(&work)
+                    .env("PATH", format!("{path}:/usr/bin:/bin"))
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            assert_eq!(run("node"), format!("{ran}\n"), "{shell}: PATH={path}");
+            assert_eq!(
+                run(&shlex::try_quote(&node).unwrap()),
+                format!("{ran}\n"),
+                "{shell}: {line}"
+            );
+        }
+    }
+    // Its folder unknown: which ran can't be told, so by the agent's name.
+    assert_eq!(
+        saved(&format!("rel:{}", abs.display()), None),
+        "codex resume"
+    );
 }

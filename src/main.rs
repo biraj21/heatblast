@@ -15,6 +15,7 @@ mod file_ops;
 mod file_search;
 mod file_tree;
 mod find_in_files;
+mod focus;
 mod git;
 mod highlight;
 mod history;

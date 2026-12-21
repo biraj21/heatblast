@@ -15,6 +15,8 @@ use alacritty_terminal::term::Term;
 pub use alacritty_terminal::term::search::Match;
 use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 
+use crate::agents::Agent;
+
 /// The most matches kept: the newest ones.
 pub const MAX_MATCHES: usize = 1000;
 /// How long new output waits before the matches are read again.
@@ -47,6 +49,19 @@ pub fn matches<T>(term: &Term<T>, query: &str) -> Vec<Match> {
         .collect();
     found.reverse();
     found
+}
+
+/// What the find bar says while a program has the whole screen (Claude
+/// Code's fullscreen mode, Codex, vim, less). Such a program keeps its own
+/// history and draws only what's shown, so only the screen is in the
+/// terminal to search; scrolling asks the program to draw other lines.
+pub fn screen_only_note(agent: Option<Agent>) -> &'static str {
+    match agent {
+        Some(Agent::Claude) => "Claude Code keeps its own history: Ctrl-O, then / to search it",
+        Some(Agent::Codex) => "Codex keeps its own history: only the screen is searched",
+        Some(Agent::OpenCode) => "OpenCode keeps its own history: only the screen is searched",
+        None => "This program keeps its own history: only the screen is searched",
+    }
 }
 
 /// The match to show first for a new query: the last one that starts on
@@ -138,6 +153,12 @@ mod tests {
         let found = matches(&term, "wrapped");
         assert_eq!(found.len(), 1);
         assert_ne!(found[0].start().line, found[0].end().line);
+    }
+
+    #[test]
+    fn claude_code_is_told_how_to_search_itself() {
+        assert!(screen_only_note(Some(Agent::Claude)).contains("Ctrl-O, then /"));
+        assert!(screen_only_note(None).contains("only the screen"));
     }
 
     #[test]

@@ -589,8 +589,17 @@ impl TerminalView {
 
     /// Looks at what's in the foreground again. A program seen before costs
     /// two system calls; a new one is read and classed once. Returns whether
-    /// it changed.
-    pub fn poll_foreground(&mut self) -> bool {
+    /// it changed, and draws the view again then: what runs shows in it,
+    /// such as the find bar's note for an agent.
+    pub fn poll_foreground(&mut self, cx: &mut Context<Self>) -> bool {
+        let changed = self.read_foreground();
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    fn read_foreground(&mut self) -> bool {
         #[cfg(unix)]
         if !self.exited {
             let (shell, file) = &self.process;
@@ -607,7 +616,13 @@ impl TerminalView {
                         &process.argv,
                         process.exe.as_deref(),
                         process.env("PATH").map(|p| p.as_os_str()),
-                    );
+                    )
+                    .map(|running| {
+                        running.with_process(
+                            |name| process.env_or_ours(name),
+                            || foreground::current_dir(process.pid),
+                        )
+                    });
                     self.foreground = Some(Foreground { process, running });
                     return true;
                 }
@@ -638,8 +653,8 @@ impl TerminalView {
 
     /// What to type back if this terminal is restored: what runs now, or
     /// what was typed back and not yet replaced. Nothing at a prompt.
-    pub fn running_to_save(&mut self) -> Option<Running> {
-        self.poll_foreground();
+    pub fn running_to_save(&mut self, cx: &mut Context<Self>) -> Option<Running> {
+        self.poll_foreground(cx);
         match &self.foreground {
             Some(foreground) => foreground.running.clone(),
             None => self.restored.clone(),
@@ -649,6 +664,7 @@ impl TerminalView {
     /// Types `running`'s command at the prompt once the shell's line editor
     /// is ready, as a paste: the shell shows it and waits for Enter.
     pub fn type_back(&mut self, running: Running) {
+        let running = running.rechecked();
         if let Some(line) = running.command_line() {
             self.type_back = Some((line, Instant::now() + TYPE_BACK_WITHIN));
             self.restored = Some(running);
@@ -831,7 +847,21 @@ impl TerminalView {
             .collect()
     }
 
-    /// The find bar: the field, how many it found, and its buttons.
+    /// What the find bar says while a program has the whole screen: see
+    /// [`find::screen_only_note`].
+    fn screen_only_note(&self) -> Option<&'static str> {
+        if !self.term.lock().mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        let agent = match self.foreground.as_ref().and_then(|f| f.running.as_ref()) {
+            Some(Running::Agent { agent, .. }) => Some(*agent),
+            _ => None,
+        };
+        Some(find::screen_only_note(agent))
+    }
+
+    /// The find bar: the field, how many it found, and its buttons, with a
+    /// note under them when only the screen can be searched.
     fn render_find_bar(&self, bar: &FindBar, cx: &mut Context<Self>) -> gpui::AnyElement {
         let query_empty = bar.input.read(cx).text().is_empty();
         let count = match (bar.matches.len(), bar.current) {
@@ -861,30 +891,11 @@ impl TerminalView {
                 .hover(|s| s.bg(theme::hover()))
                 .child(glyph)
         };
-        div()
-            .id("terminal-find")
-            .absolute()
-            .top_2()
-            .right_4()
-            .w(px(320.))
+        let note = self.screen_only_note();
+        let row = div()
             .flex()
             .items_center()
             .gap_1()
-            .pl_2()
-            .pr_1()
-            .py_1()
-            .bg(theme::panel_bg())
-            .border_1()
-            .border_color(theme::border())
-            .rounded_md()
-            .shadow_md()
-            .occlude()
-            // The terminal behind doesn't see clicks here.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(div().flex_1().min_w_0().child(bar.input.clone()))
             .child(
                 div()
@@ -904,7 +915,42 @@ impl TerminalView {
             .child(
                 button("find-close", Icon::X, false)
                     .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
-            )
+            );
+        div()
+            .id("terminal-find")
+            .absolute()
+            .top_2()
+            .right_4()
+            .w(px(320.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pl_2()
+            .pr_1()
+            .py_1()
+            .bg(theme::panel_bg())
+            .border_1()
+            .border_color(theme::border())
+            .rounded_md()
+            .shadow_md()
+            .occlude()
+            // The terminal behind doesn't see clicks here.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(row)
+            .when_some(note, |el, note| {
+                el.child(
+                    div()
+                        .id("find-screen-only")
+                        .pr_1()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .child(note),
+                )
+            })
             .into_any_element()
     }
 
@@ -1297,7 +1343,7 @@ impl TerminalView {
     }
 
     fn report_focus(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
-        let focused = self.focus_handle.is_focused(window) && window.is_window_active();
+        let focused = crate::focus::has_keyboard(&self.focus_handle, window);
         if focused == self.has_focus {
             return;
         }
@@ -1816,7 +1862,7 @@ impl Render for TerminalView {
         let term = self.term.clone();
         let sender = self.sender.clone();
         let layout = self.layout.clone();
-        let focused = self.focus_handle.is_focused(window);
+        let focused = crate::focus::has_keyboard(&self.focus_handle, window);
         let marked = self.marked_text.clone();
         let focus_handle = self.focus_handle.clone();
         let view = cx.entity();
@@ -2726,6 +2772,49 @@ mod tests {
         (view, cx)
     }
 
+    /// Holding focus in a window behind another isn't having the keyboard,
+    /// so the cursor goes hollow there.
+    #[gpui::test]
+    async fn only_the_window_in_front_has_the_keyboard(cx: &mut TestAppContext) {
+        let (view, mut cx) = open(cx).await;
+        let has = |cx: &mut VisualTestContext| {
+            cx.update(|window, app| {
+                crate::focus::has_keyboard(&view.read(app).focus_handle, window)
+            })
+        };
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(has(&mut cx));
+        cx.deactivate_window();
+        assert!(!has(&mut cx), "another window is in front");
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(has(&mut cx));
+    }
+
+    /// A program that takes the whole screen keeps its own history, and
+    /// the find bar says so.
+    #[gpui::test]
+    async fn find_says_when_only_the_screen_can_be_searched(cx: &mut TestAppContext) {
+        let (view, mut cx) = open_shell(
+            cx,
+            "/bin/sh",
+            &[
+                "-c",
+                "echo ready; read _; printf '\\033[?1049hfull'; sleep 30",
+            ],
+        )
+        .await;
+        wait_for_screen(&view, &mut cx, "the program", |s| s.contains("ready"));
+        assert_eq!(view.read_with(&cx, |v, _| v.screen_only_note()), None);
+        view.update(&mut cx, |view, _| view.type_keys("\r"));
+        wait_for_screen(&view, &mut cx, "the whole screen", |s| s.contains("full"));
+        assert_eq!(
+            view.read_with(&cx, |v, _| v.screen_only_note()),
+            Some(find::screen_only_note(None))
+        );
+    }
+
     fn command(line: &str) -> Running {
         Running::Command { line: line.into() }
     }
@@ -2745,14 +2834,17 @@ mod tests {
         assert_eq!(lines_equal(&screen, "typed-42"), 0, "{screen}");
         // Kept to save again, since nothing was typed yet.
         assert_eq!(
-            view.update(&mut cx, |view, _| view.running_to_save()),
+            view.update(&mut cx, |view, cx| view.running_to_save(cx)),
             Some(command("echo typed-$((6*7))"))
         );
         view.update(&mut cx, |view, _| view.type_keys("\r"));
         wait_for_screen(&view, &mut cx, "it to run", |s| {
             lines_equal(s, "typed-42") == 1
         });
-        assert_eq!(view.update(&mut cx, |view, _| view.running_to_save()), None);
+        assert_eq!(
+            view.update(&mut cx, |view, cx| view.running_to_save(cx)),
+            None
+        );
     }
 
     #[gpui::test]
@@ -2809,7 +2901,10 @@ mod tests {
         cx.run_until_parked();
         let screen = view.read_with(&cx, |view, _| view.screen_text());
         assert!(!screen.contains("typed-back"), "{screen}");
-        assert_eq!(view.update(&mut cx, |view, _| view.running_to_save()), None);
+        assert_eq!(
+            view.update(&mut cx, |view, cx| view.running_to_save(cx)),
+            None
+        );
     }
 
     #[gpui::test]
@@ -2827,14 +2922,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
             cx.run_until_parked();
         }
-        assert_eq!(view.update(&mut cx, |view, _| view.running_to_save()), None);
+        assert_eq!(
+            view.update(&mut cx, |view, cx| view.running_to_save(cx)),
+            None
+        );
         view.update(&mut cx, |view, _| {
             view.type_keys("perl -e 'sleep 30' 'a b'\r")
         });
         let started = Instant::now();
         loop {
             cx.run_until_parked();
-            let running = view.update(&mut cx, |view, _| view.running_to_save());
+            let running = view.update(&mut cx, |view, cx| view.running_to_save(cx));
             if running == Some(command("perl -e 'sleep 30' 'a b'")) {
                 break;
             }
@@ -2845,7 +2943,7 @@ mod tests {
         view.update(&mut cx, |view, _| view.type_keys("\x03"));
         let started = Instant::now();
         while view
-            .update(&mut cx, |view, _| view.running_to_save())
+            .update(&mut cx, |view, cx| view.running_to_save(cx))
             .is_some()
         {
             assert!(started.elapsed() < Duration::from_secs(10));

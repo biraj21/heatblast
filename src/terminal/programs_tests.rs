@@ -80,6 +80,10 @@ impl Harness {
                 })
             })
             .unwrap();
+        // In front, as a person's window would be: only then does the
+        // terminal look focused.
+        cx.update_window(window.into(), |_, window, _| window.activate_window())
+            .unwrap();
         let terminal = cx.update(|app| window.read(app).unwrap().terminal.clone());
         let mut harness = Self {
             cx,
@@ -459,6 +463,14 @@ fn programs_vim() {
     let line = screen.lines().find(|l| l.contains("XYZ")).unwrap();
     assert!(line.starts_with("XYZ"), "typed at the wrong place: {line}");
     h.shoot("2-edited");
+
+    // Find in a program that has the whole screen says only the screen is
+    // searched.
+    h.press("cmd-f");
+    let note = h.cx.update(|app| h.terminal.read(app).screen_only_note());
+    assert_eq!(note, Some(super::find::screen_only_note(None)));
+    h.shoot("3-find-screen-only");
+    h.press("escape");
 
     // With `mouse=a`, a click moves vim's cursor there.
     h.click_cell(4, 8);

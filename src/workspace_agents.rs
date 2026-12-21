@@ -104,38 +104,26 @@ impl Workspace {
         for (ix, view) in views.iter().enumerate() {
             live.insert(view.entity_id());
             let last = self.agent_watch.checked.get(&view.entity_id()).copied();
-            let lookup = view.update(cx, |view, _| {
-                view.poll_foreground();
+            let lookup = view.update(cx, |view, cx| {
+                view.poll_foreground(cx);
                 let printed = match (view.last_output(), last) {
                     (Some(output), Some(last)) => output > last,
                     (Some(_), None) => true,
                     (None, _) => false,
                 };
                 let foreground = view.foreground()?;
-                let Some(Running::Agent { agent, session, .. }) = &foreground.running else {
+                let Some(Running::Agent {
+                    agent,
+                    session,
+                    home,
+                    ..
+                }) = &foreground.running
+                else {
                     return None;
                 };
                 let process = &foreground.process;
-                // macOS hides the environment of its own protected programs,
-                // such as a wrapper run by `/bin/sh`. Terminals inherit
-                // Heatblast's, so that's the best guess then.
-                let env = |name: &str| {
-                    if process.env.is_empty() {
-                        std::env::var_os(name)
-                    } else {
-                        process.env(name).cloned()
-                    }
-                };
-                let home = match agent {
-                    Agent::Claude => agents::claude_home(
-                        env("CLAUDE_CONFIG_DIR").as_deref(),
-                        env("HOME").as_deref(),
-                    ),
-                    Agent::Codex => {
-                        agents::codex_home(env("CODEX_HOME").as_deref(), env("HOME").as_deref())
-                    }
-                    Agent::OpenCode => None,
-                };
+                let home =
+                    agent.sessions_home(home.as_deref(), process.env_or_ours("HOME").as_deref());
                 Some(Lookup {
                     view: ix,
                     agent: *agent,

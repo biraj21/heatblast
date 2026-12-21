@@ -993,7 +993,7 @@ impl FileTree {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
-        let focused = self.focus_handle.is_focused(window);
+        let focused = crate::focus::has_keyboard(&self.focus_handle, window);
         let renaming = self.edit.as_ref().and_then(|edit| match &edit.action {
             EditAction::Rename(path) => Some(path),
             EditAction::New(_) => None,

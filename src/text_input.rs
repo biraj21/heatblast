@@ -517,7 +517,7 @@ impl TextInput {
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focused = self.focus_handle.is_focused(window);
+        let focused = crate::focus::has_keyboard(&self.focus_handle, window);
         div()
             .id("text-input")
             .key_context(CONTEXT)
@@ -745,7 +745,7 @@ impl Element for TextElement {
             let end = line.x_for_index(editor.selection.end);
             Bounds::new(point(origin.x + start, origin.y), size(end - start, height))
         });
-        let focused = input.focus_handle.is_focused(window);
+        let focused = crate::focus::has_keyboard(&input.focus_handle, window);
         let cursor = (focused && editor.selection.is_empty()).then(|| {
             Bounds::new(
                 point(origin.x + cursor_x, origin.y),

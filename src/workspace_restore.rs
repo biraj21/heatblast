@@ -599,11 +599,11 @@ impl Workspace {
             .into_iter()
             .take(saved_terminals::MAX_TERMINALS.saturating_sub(failed.len()))
             .map(|(view, number)| {
-                view.update(cx, |view, _| SavedTerminal {
+                view.update(cx, |view, cx| SavedTerminal {
                     number,
                     cwd: view.current_dir(),
                     lines: view.saved_lines(flush),
-                    running: view.running_to_save(),
+                    running: view.running_to_save(cx),
                     history: view.history_id().map(String::from),
                 })
             })

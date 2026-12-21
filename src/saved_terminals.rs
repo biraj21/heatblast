@@ -608,6 +608,9 @@ mod tests {
             agent: crate::agents::Agent::Claude,
             session: Some("$(rm -rf ~)".into()),
             flags: Vec::new(),
+            home: None,
+            program: None,
+            interpreter: None,
         });
         saved.shown = Some(7);
         save(folder, &saved).unwrap();

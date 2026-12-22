@@ -682,10 +682,11 @@ pub fn syntax_colors(worktree: &Path, files: &[FileDiff], cache: &Mutex<ColorCac
                     .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
             })
         });
-        // The new version is what's on disk, or what's staged. A file Git
-        // hasn't hashed is known by its contents.
+        // The new version is what's on disk, or what's staged. One on disk
+        // is known by what was read, not by Git's id for it: an agent may
+        // have written to it since the diff was read, and its colours kept
+        // under that id would leave its lines plain until the id changed.
         let full = worktree.join(&file.path);
-        let read_new = || read_text(&full);
         let new = if file.status == FileStatus::Deleted {
             None
         } else if file.new_from_index {
@@ -696,10 +697,8 @@ pub fn syntax_colors(worktree: &Path, files: &[FileDiff], cache: &Mutex<ColorCac
                         .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
                 })
             })
-        } else if let Some(id) = &file.new_id {
-            highlight(key(language, id), language, &read_new)
         } else {
-            read_new().and_then(|text| {
+            read_text(&full).and_then(|text| {
                 let mut hasher = DefaultHasher::new();
                 text.hash(&mut hasher);
                 let id = format!("contents:{:x}", hasher.finish());
@@ -1635,6 +1634,42 @@ deleted file mode 100644
         let again = syntax_colors(&repo, &files, &cache);
         assert_eq!(again[0], colors[0]);
         assert_eq!(cache.lock().unwrap().entries.len(), kept);
+    }
+
+    #[test]
+    fn colours_are_kept_by_the_text_read_not_the_id_the_diff_gave() {
+        let (_dir, repo) = repo();
+        let file = repo.join("lib.rs");
+        fs::write(&file, "fn a() {}\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "lib"]);
+        let shown = "fn a() {}\nfn b() {}\n";
+        fs::write(&file, shown).unwrap();
+        let files = collect(&repo, None, &HashSet::new(), Limits::DEFAULT)
+            .unwrap()
+            .files;
+        assert!(files[0].new_id.is_some());
+        let added = |colors: &DiffColors| -> Vec<&'static str> {
+            let hunk = &files[0].hunks[0];
+            let l = hunk
+                .lines
+                .iter()
+                .position(|line| line.kind == LineKind::Added)
+                .unwrap();
+            colors[0].as_ref().unwrap()[0][l]
+                .iter()
+                .map(|(_, ix)| highlight::name(*ix))
+                .collect()
+        };
+        let cache = Mutex::new(ColorCache::default());
+
+        // An agent writes between the diff being read and its colouring,
+        // then puts the file back as the diff shows it.
+        fs::write(&file, "// fn a() {}\n// fn b() {}\n").unwrap();
+        syntax_colors(&repo, &files, &cache);
+        fs::write(&file, shown).unwrap();
+        let colors = syntax_colors(&repo, &files, &cache);
+        assert!(added(&colors).contains(&"keyword"), "{:?}", added(&colors));
     }
 
     #[test]

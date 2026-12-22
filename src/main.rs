@@ -193,22 +193,29 @@ fn menus() -> Vec<Menu> {
 /// Quits from wherever the request came: the workspace asks first if need
 /// be. With the window minimized, macOS sends menu actions to the app, not
 /// the window, so this finds the window itself.
+///
+/// It runs deferred: an app-wide action handler runs while GPUI has the
+/// window checked out, so reaching the workspace from there fails. And it
+/// fails closed: a workspace that can't be reached is never taken to mean
+/// there's nothing to ask about.
 fn quit_from_anywhere(cx: &mut App) {
-    let workspace = cx
-        .windows()
-        .into_iter()
-        .find_map(|w| w.downcast::<Workspace>());
-    let asked = workspace.is_some_and(|workspace| {
-        workspace
-            .update(cx, |workspace, window, cx| {
-                workspace.request_quit(window, cx)
-            })
-            .is_ok()
+    cx.defer(|cx| {
+        let workspace = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<Workspace>());
+        let Some(workspace) = workspace else {
+            quit::quit(cx);
+            return;
+        };
+        let asked = workspace.update(cx, |workspace, window, cx| {
+            workspace.request_quit(window, cx)
+        });
+        if let Err(error) = asked {
+            log::error!("not quitting: couldn't reach the window to ask first: {error}");
+            quit::cancelled(cx);
+        }
     });
-    if !asked {
-        quit::allow();
-        cx.quit();
-    }
 }
 
 fn main() {

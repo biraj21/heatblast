@@ -175,7 +175,7 @@ impl Places {
     /// A worktree, named by Git's spelling of its path, in `project`.
     pub fn add_worktree(&mut self, path: &Path, project: &Path) {
         self.add(path, Place::Worktree(path.to_path_buf()));
-        if let Some(git_dir) = linked_git_dir(path) {
+        if let Some(git_dir) = crate::git::linked_git_dir(path) {
             self.add(
                 &git_dir,
                 Place::WorktreeGitDir {
@@ -256,15 +256,6 @@ impl Places {
             }
         }
     }
-}
-
-/// The folder Git keeps a linked worktree's own state in, from the `.git`
-/// file at its top (`gitdir: /repo/.git/worktrees/feat`). The main
-/// worktree's `.git` is a folder, and has none.
-fn linked_git_dir(worktree: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(worktree.join(".git")).ok()?;
-    let dir = text.strip_prefix("gitdir:")?.trim();
-    Some(worktree.join(dir))
 }
 
 /// Whether a change inside `.git` can change what Heatblast shows: branches

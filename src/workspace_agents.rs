@@ -39,38 +39,32 @@ pub(super) struct AgentWatch {
     /// since.
     checked: HashMap<EntityId, Instant>,
     /// Claude's transcripts as last seen, by Claude home and folder.
-    claude: HashMap<ClaudeKey, ClaudeFolder>,
+    claude: HashMap<ClaudeKey, ClaudeFolder<EntityId>>,
     last_opencode: Option<Instant>,
     busy: bool,
 }
 
-/// An agent to look up, as sent to the background thread.
+/// An agent to look up: what the background thread needs to find its
+/// session, and the terminal to give it to.
 struct Lookup {
-    view: usize,
+    view: WeakEntity<TerminalView>,
     agent: Agent,
     pid: i32,
     started: SystemTime,
     exe: Option<PathBuf>,
     /// Claude's or Codex's home folder.
     home: Option<PathBuf>,
+    /// Whether the terminal printed since the last look.
     printed: bool,
-    known: bool,
+    /// The session it's known to be in.
+    session: Option<String>,
 }
 
-/// An agent's process, as the background thread gets it: agent, process
-/// ID, start, program and home folder.
-type Job = (
-    Agent,
-    i32,
-    SystemTime,
-    Option<PathBuf>,
-    Option<PathBuf>,
-    bool,
-);
 /// A Claude home and working folder.
 type ClaudeKey = (PathBuf, PathBuf);
 
-/// What the background thread found.
+/// What the background thread found. Lookups are by their place in the
+/// list it was given, which comes back with this.
 #[derive(Default)]
 struct Found {
     /// Each Claude folder's transcripts, with the lookups in it.
@@ -101,7 +95,7 @@ impl Workspace {
         let busy = self.agent_watch.busy;
         let mut lookups = Vec::new();
         let mut live = HashSet::new();
-        for (ix, view) in views.iter().enumerate() {
+        for view in &views {
             live.insert(view.entity_id());
             let last = self.agent_watch.checked.get(&view.entity_id()).copied();
             let lookup = view.update(cx, |view, cx| {
@@ -125,14 +119,14 @@ impl Workspace {
                 let home =
                     agent.sessions_home(home.as_deref(), process.env_or_ours("HOME").as_deref());
                 Some(Lookup {
-                    view: ix,
+                    view: cx.weak_entity(),
                     agent: *agent,
                     pid: process.pid,
                     started: process.started,
                     exe: process.exe.clone(),
                     home,
                     printed,
-                    known: session.is_some(),
+                    session: session.clone(),
                 })
             });
             if !busy && can_check(lookup.as_ref().map(|l| l.agent), ask_opencode) {
@@ -148,11 +142,13 @@ impl Workspace {
         }
         // Claude is looked at whenever one runs, since telling two apart
         // needs each look; the others only when there's something new.
-        let needs_fallback = lookups.iter().any(|l| l.agent == Agent::Codex && !l.known);
+        let needs_fallback = lookups
+            .iter()
+            .any(|l| l.agent == Agent::Codex && l.session.is_none());
         lookups.retain(|l| match l.agent {
             Agent::Claude => true,
             Agent::Codex => l.printed || needs_fallback,
-            Agent::OpenCode => ask_opencode && (l.printed || !l.known),
+            Agent::OpenCode => ask_opencode && (l.printed || l.session.is_none()),
         });
         if lookups.is_empty() {
             self.agent_watch.claude.clear();
@@ -162,65 +158,55 @@ impl Workspace {
             self.agent_watch.last_opencode = Some(now);
         }
         self.agent_watch.busy = true;
-        let views: Vec<_> = views.iter().map(Entity::downgrade).collect();
-        let started: Vec<(i32, SystemTime)> = lookups.iter().map(|l| (l.pid, l.started)).collect();
-        let jobs: Vec<Job> = lookups
-            .iter()
-            .map(|l| {
-                (
-                    l.agent,
-                    l.pid,
-                    l.started,
-                    l.exe.clone(),
-                    l.home.clone(),
-                    !l.known,
-                )
-            })
-            .collect();
         cx.spawn(async move |this, cx| {
-            let found = cx.background_spawn(async move { look_up(jobs) }).await;
+            let (lookups, found) = cx
+                .background_spawn(async move {
+                    let found = look_up(&lookups);
+                    (lookups, found)
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.agent_watch.busy = false;
                 #[cfg(test)]
                 {
                     this.agent_watch.lookups_done += 1;
                 }
-                this.apply_agent_lookups(&views, &lookups, &started, found, cx);
+                this.apply_agent_lookups(&lookups, found, cx);
             });
         })
         .detach();
     }
 
-    fn apply_agent_lookups(
-        &mut self,
-        views: &[WeakEntity<TerminalView>],
-        lookups: &[Lookup],
-        started: &[(i32, SystemTime)],
-        found: Found,
-        cx: &mut Context<Self>,
-    ) {
-        let assign = |lookup: usize, id: String, cx: &mut Context<Self>| {
-            let (pid, started) = started[lookup];
-            let _ = views[lookups[lookup].view]
-                .update(cx, |view, _| view.set_session(pid, started, id));
+    fn apply_agent_lookups(&mut self, lookups: &[Lookup], found: Found, cx: &mut Context<Self>) {
+        // The terminal is told which process the id is for, in case it ran
+        // another meanwhile.
+        let assign = |lookup: &Lookup, id: String, cx: &mut Context<Self>| {
+            let _ = lookup.view.update(cx, |view, _| {
+                view.set_session(lookup.pid, lookup.started, id)
+            });
         };
-        for (lookup, id) in found.sessions {
-            assign(lookup, id, cx);
+        for (ix, id) in found.sessions {
+            if let Some(lookup) = lookups.get(ix) {
+                assign(lookup, id, cx);
+            }
         }
         let mut seen = HashSet::new();
         for (key, files, members) in found.claude {
-            let terminals: Vec<ClaudeTerminal<usize>> = members
+            let members: Vec<&Lookup> = members.iter().filter_map(|&ix| lookups.get(ix)).collect();
+            let terminals: Vec<ClaudeTerminal<EntityId>> = members
                 .iter()
-                .map(|&ix| ClaudeTerminal {
-                    key: ix,
-                    started: lookups[ix].started,
-                    printed: lookups[ix].printed,
-                    known: lookups[ix].known,
+                .map(|lookup| ClaudeTerminal {
+                    key: lookup.view.entity_id(),
+                    started: lookup.started,
+                    printed: lookup.printed,
+                    session: lookup.session.clone(),
                 })
                 .collect();
             let folder = self.agent_watch.claude.entry(key.clone()).or_default();
-            for (ix, id) in folder.observe(&files, &terminals) {
-                assign(ix, id, cx);
+            for (view, id) in folder.observe(&files, &terminals) {
+                if let Some(lookup) = members.iter().find(|l| l.view.entity_id() == view) {
+                    assign(lookup, id, cx);
+                }
             }
             seen.insert(key);
         }
@@ -230,15 +216,32 @@ impl Workspace {
 
 /// The background half: lists Claude's transcripts per folder, finds Codex's
 /// rollouts and asks OpenCode.
-fn look_up(jobs: Vec<Job>) -> Found {
+fn look_up(lookups: &[Lookup]) -> Found {
+    /// A lookup with the folder its process is in now.
+    struct Process<'a> {
+        lookup: &'a Lookup,
+        cwd: Option<PathBuf>,
+    }
+    let processes: Vec<Process> = lookups
+        .iter()
+        .map(|lookup| Process {
+            lookup,
+            cwd: foreground::current_dir(lookup.pid),
+        })
+        .collect();
     let mut found = Found::default();
     let mut claude: HashMap<ClaudeKey, Vec<usize>> = HashMap::new();
-    let folders: Vec<_> = jobs
-        .iter()
-        .map(|job| foreground::current_dir(job.1))
-        .collect();
-    for (ix, (agent, pid, started, exe, home, unknown)) in jobs.iter().enumerate() {
-        let Some(cwd) = folders[ix].clone() else {
+    for (ix, process) in processes.iter().enumerate() {
+        let Lookup {
+            agent,
+            pid,
+            started,
+            exe,
+            home,
+            session,
+            ..
+        } = process.lookup;
+        let Some(cwd) = &process.cwd else {
             continue;
         };
         // The process may have ended, and its ID gone to another, since.
@@ -248,7 +251,10 @@ fn look_up(jobs: Vec<Job>) -> Found {
         match agent {
             Agent::Claude => {
                 if let Some(home) = home {
-                    claude.entry((home.clone(), cwd)).or_default().push(ix);
+                    claude
+                        .entry((home.clone(), cwd.clone()))
+                        .or_default()
+                        .push(ix);
                 }
             }
             Agent::Codex => {
@@ -257,13 +263,14 @@ fn look_up(jobs: Vec<Job>) -> Found {
                     .into_iter()
                     .flat_map(foreground::open_paths)
                     .collect();
-                let allow_fallback = *unknown
-                    && !jobs.iter().enumerate().any(|(other, job)| {
+                // Only when no other Codex may be in the same folder.
+                let allow_fallback = session.is_none()
+                    && !processes.iter().enumerate().any(|(other, p)| {
                         other != ix
-                            && job.0 == Agent::Codex
-                            && folders[other].as_ref().is_none_or(|p| p == &cwd)
+                            && p.lookup.agent == Agent::Codex
+                            && p.cwd.as_ref().is_none_or(|dir| dir == cwd)
                     });
-                if let Some(id) = agents::codex_session(home, &cwd, *started, &open, allow_fallback)
+                if let Some(id) = agents::codex_session(home, cwd, *started, &open, allow_fallback)
                 {
                     found.sessions.push((ix, id));
                 }
@@ -278,7 +285,7 @@ fn look_up(jobs: Vec<Job>) -> Found {
                 ) {
                     continue;
                 }
-                if let Some(id) = agents::opencode_session(exe, &cwd, *started) {
+                if let Some(id) = agents::opencode_session(exe, cwd, *started) {
                     found.sessions.push((ix, id));
                 }
             }
@@ -287,7 +294,8 @@ fn look_up(jobs: Vec<Job>) -> Found {
     for ((home, cwd), members) in claude {
         let since = members
             .iter()
-            .map(|&ix| jobs[ix].2)
+            .filter_map(|&ix| lookups.get(ix))
+            .map(|lookup| lookup.started)
             .min()
             .unwrap_or_else(SystemTime::now);
         let files = agents::claude_project_dir(&home, &cwd)

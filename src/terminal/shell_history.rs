@@ -243,10 +243,10 @@ fn lock_file(folder: &Path, id: &str) -> PathBuf {
 /// opened it just before could lock it just after, on a file no longer
 /// there, while a third makes and locks a new one. So a lock counts only
 /// if the file locked is still the one at the path, and otherwise it's
-/// tried again.
+/// tried again, a few times (see [`first_lock`]).
 fn claim(folder: &Path, id: &str) -> Result<Option<fs::File>> {
     let path = lock_file(folder, id);
-    loop {
+    first_lock(|| {
         let mut options = fs::OpenOptions::new();
         options.create(true).truncate(false).write(true);
         #[cfg(unix)]
@@ -255,12 +255,27 @@ fn claim(folder: &Path, id: &str) -> Result<Option<fs::File>> {
             options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         let file = options.open(&path)?;
-        match lock(&file, &path)? {
-            Lock::Locked => return Ok(Some(file)),
-            Lock::Held => return Ok(None),
-            Lock::Gone => continue,
+        Ok((lock(&file, &path)?, file))
+    })
+}
+
+/// How many times a claim is tried while its file keeps changing under it.
+const CLAIM_TRIES: usize = 8;
+
+/// The file `attempt` locked, or `None` if another holds it. A lock on a
+/// file that's gone is tried again, but only [`CLAIM_TRIES`] times: on a
+/// disk whose file ids aren't stable (some network or FUSE disks) every
+/// lock looks gone, and trying for ever would spin a core. Not claiming
+/// leaves the shell its usual history.
+fn first_lock(mut attempt: impl FnMut() -> Result<(Lock, fs::File)>) -> Result<Option<fs::File>> {
+    for _ in 0..CLAIM_TRIES {
+        match attempt()? {
+            (Lock::Locked, file) => return Ok(Some(file)),
+            (Lock::Held, _) => return Ok(None),
+            (Lock::Gone, _) => {}
         }
     }
+    Ok(None)
 }
 
 #[derive(Debug, PartialEq)]
@@ -748,5 +763,20 @@ mod tests {
         }
         assert_eq!(got, Lock::Gone);
         assert!(claim(dir.path(), id).unwrap().is_none());
+    }
+
+    /// On a disk whose file ids change, every lock looks gone: claiming
+    /// gives up after a few tries instead of spinning.
+    #[test]
+    fn a_claim_that_always_looks_gone_gives_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tries = 0;
+        let claimed = first_lock(|| {
+            tries += 1;
+            Ok((Lock::Gone, fs::File::create(dir.path().join("x"))?))
+        })
+        .unwrap();
+        assert!(claimed.is_none());
+        assert_eq!(tries, CLAIM_TRIES);
     }
 }

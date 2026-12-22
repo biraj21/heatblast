@@ -183,7 +183,9 @@ pub struct Entry {
 }
 
 enum Folder {
-    Loaded(Vec<Entry>),
+    /// Shared with the rows drawn from them, which are made again on
+    /// every change, so making them doesn't copy every name and path.
+    Loaded(Vec<Rc<Entry>>),
     Failed(SharedString),
 }
 
@@ -191,7 +193,7 @@ enum Folder {
 pub enum Row {
     Entry {
         depth: usize,
-        entry: Entry,
+        entry: Rc<Entry>,
         expanded: bool,
     },
     /// A folder that couldn't be read, shown in its place.
@@ -232,9 +234,10 @@ struct Edit {
     /// The folder the name goes in, relative; empty for the top.
     folder: PathBuf,
     input: Entity<TextInput>,
-    /// The text it started with: a rename left as it was does nothing.
-    /// Compared as text, since a name that isn't UTF-8 (possible on Linux)
-    /// is shown with � and would otherwise be renamed to that.
+    /// The text the field started with: a rename left as it was does
+    /// nothing. Compared as text, since a name that isn't UTF-8 (possible
+    /// on Linux) is shown with �, and one with a control character is
+    /// shown without it, and either would otherwise be renamed to that.
     original: String,
     /// What's wrong with the name as typed, said under it.
     error: Option<SharedString>,
@@ -439,6 +442,7 @@ impl FileTree {
                             }
                             _ => Vec::new(),
                         };
+                        let entries = entries.into_iter().map(Rc::new).collect();
                         this.folders.insert(folder.clone(), Folder::Loaded(entries));
                         for path in flipped {
                             this.refresh_folder(path, cx);
@@ -501,7 +505,7 @@ impl FileTree {
     fn entry(&self, path: &Path) -> Option<&Entry> {
         let parent = path.parent()?;
         match self.folders.get(parent)? {
-            Folder::Loaded(entries) => entries.iter().find(|e| e.path == path),
+            Folder::Loaded(entries) => entries.iter().find(|e| e.path == path).map(Rc::as_ref),
             Folder::Failed(_) => None,
         }
     }
@@ -629,7 +633,7 @@ impl FileTree {
             self.expanded.insert(open.to_path_buf());
         }
         self.read_shown(&folder, cx);
-        self.start_edit(EditAction::New(kind), folder, "", 0..0, window, cx);
+        self.start_edit(EditAction::New(kind), folder, "", |_| 0..0, window, cx);
     }
 
     /// Rename: the selected entry's name becomes a field, with the name
@@ -638,11 +642,7 @@ impl FileTree {
         let Some(entry) = self.selected.as_ref().and_then(|p| self.entry(p)).cloned() else {
             return;
         };
-        // `.env` is all name; `main.rs` keeps `.rs`.
-        let end = match entry.name.rfind('.') {
-            Some(dot) if dot > 0 && !entry.kind.is_dir() => dot,
-            _ => entry.name.len(),
-        };
+        let is_dir = entry.kind.is_dir();
         let folder = entry
             .path
             .parent()
@@ -652,7 +652,13 @@ impl FileTree {
             EditAction::Rename(entry.path),
             folder,
             &entry.name,
-            0..end,
+            // Measured on the field's text, not the raw name: the field
+            // drops control characters, which would shift every offset.
+            // `.env` is all name; `main.rs` keeps `.rs`.
+            |text| match text.rfind('.') {
+                Some(dot) if dot > 0 && !is_dir => 0..dot,
+                _ => 0..text.len(),
+            },
             window,
             cx,
         );
@@ -663,7 +669,7 @@ impl FileTree {
         action: EditAction,
         folder: PathBuf,
         text: &str,
-        pick: Range<usize>,
+        pick: impl FnOnce(&str) -> Range<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -674,9 +680,13 @@ impl FileTree {
         let input = cx.new(|cx| {
             let mut input = TextInput::new("", cx).compact();
             input.set_text(text, cx);
-            input.select(pick, cx);
+            input.select(pick(input.text()), cx);
             input
         });
+        // What the field shows, which is what a rename compares with: a
+        // name with a Tab in it shows without, and Enter without typing
+        // must leave it alone rather than rename it to that.
+        let original = input.read(cx).text().to_string();
         let focus = input.read(cx).focus_handle(cx);
         let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             TextInputEvent::Submit => this.commit(window, cx),
@@ -704,7 +714,7 @@ impl FileTree {
             action,
             folder,
             input,
-            original: text.to_string(),
+            original,
             error: None,
             busy: false,
             scroll_to: true,
@@ -1482,7 +1492,7 @@ fn flatten(folders: &HashMap<PathBuf, Folder>, expanded: &BTreeSet<PathBuf>) -> 
                     let open = entry.kind.is_dir() && expanded.contains(&entry.path);
                     rows.push(Row::Entry {
                         depth,
-                        entry: entry.clone(),
+                        entry: Rc::clone(entry),
                         expanded: open,
                     });
                     if open {
@@ -1525,6 +1535,10 @@ fn roll_up(statuses: &BTreeMap<PathBuf, FileStatus>) -> HashMap<PathBuf, FileSta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loaded(entries: Vec<Entry>) -> Folder {
+        Folder::Loaded(entries.into_iter().map(Rc::new).collect())
+    }
 
     fn entry(path: &str, kind: Kind) -> Entry {
         Entry {
@@ -1576,7 +1590,7 @@ mod tests {
         let folders = HashMap::from([
             (
                 PathBuf::new(),
-                Folder::Loaded(vec![
+                loaded(vec![
                     entry("src", Kind::Dir),
                     entry("docs", Kind::Dir),
                     entry("a.txt", Kind::File),
@@ -1584,7 +1598,7 @@ mod tests {
             ),
             (
                 PathBuf::from("src"),
-                Folder::Loaded(vec![
+                loaded(vec![
                     entry("src/lib", Kind::Dir),
                     entry("src/main.rs", Kind::File),
                 ]),
@@ -1596,7 +1610,7 @@ mod tests {
             // Read once, then closed: kept, but not drawn.
             (
                 PathBuf::from("docs"),
-                Folder::Loaded(vec![entry("docs/x.md", Kind::File)]),
+                loaded(vec![entry("docs/x.md", Kind::File)]),
             ),
         ]);
         let expanded = BTreeSet::from([
@@ -1742,5 +1756,17 @@ mod tests {
                 Some(FileStatus::Untracked)
             );
         }
+    }
+
+    #[test]
+    fn rows_share_the_entries_they_show() {
+        let folders = HashMap::from([(PathBuf::new(), loaded(vec![entry("a.txt", Kind::File)]))]);
+        let rows = flatten(&folders, &BTreeSet::from([PathBuf::new()]));
+        let (Some(Folder::Loaded(entries)), [Row::Entry { entry, .. }]) =
+            (folders.get(Path::new("")), rows.as_slice())
+        else {
+            panic!("one row: {rows:?}");
+        };
+        assert!(Rc::ptr_eq(&entries[0], entry), "a row is a copy");
     }
 }

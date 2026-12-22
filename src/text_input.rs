@@ -161,13 +161,24 @@ impl Editor {
         self.marked = None;
     }
 
+    /// `offset` limited to the text and moved back onto a character
+    /// start. Every method that takes an offset goes through this, so the
+    /// promise at the top of this file holds whatever a caller passes: a
+    /// range worked out from text before `set_text` cleaned it, or one an
+    /// input method sends.
+    fn clamp(&self, offset: usize) -> usize {
+        self.text.floor_char_boundary(offset)
+    }
+
     pub fn move_to(&mut self, offset: usize) {
+        let offset = self.clamp(offset);
         self.selection = offset..offset;
         self.reversed = false;
     }
 
     /// Moves the cursor to `offset`, keeping the other end of the selection.
     pub fn select_to(&mut self, offset: usize) {
+        let offset = self.clamp(offset);
         if self.reversed {
             self.selection.start = offset;
         } else {
@@ -185,7 +196,8 @@ impl Editor {
     }
 
     pub fn select(&mut self, range: Range<usize>) {
-        self.selection = range;
+        let (start, end) = (self.clamp(range.start), self.clamp(range.end));
+        self.selection = start.min(end)..end.max(start);
         self.reversed = false;
     }
 
@@ -218,13 +230,14 @@ impl Editor {
     /// what a person sees as one: `é` written as `e` plus an accent, or a
     /// flag made of two code points, moves as one.
     pub fn previous_char(&self, offset: usize) -> usize {
-        self.text[..offset]
+        self.text[..self.clamp(offset)]
             .grapheme_indices(true)
             .next_back()
             .map_or(0, |(i, _)| i)
     }
 
     pub fn next_char(&self, offset: usize) -> usize {
+        let offset = self.clamp(offset);
         self.text[offset..]
             .graphemes(true)
             .next()
@@ -234,7 +247,7 @@ impl Editor {
     /// The start of the word before `offset`, skipping punctuation and
     /// spaces: in `feat/my-change` the words are `feat`, `my` and `change`.
     pub fn previous_word(&self, offset: usize) -> usize {
-        self.text[..offset]
+        self.text[..self.clamp(offset)]
             .split_word_bound_indices()
             .rev()
             .find(|(_, word)| is_word(word))
@@ -242,6 +255,7 @@ impl Editor {
     }
 
     pub fn next_word(&self, offset: usize) -> usize {
+        let offset = self.clamp(offset);
         self.text[offset..]
             .split_word_bound_indices()
             .find(|(_, word)| is_word(word))
@@ -300,8 +314,8 @@ impl Editor {
         let range = range
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection.clone());
-        let end = range.end.min(self.text.len());
-        range.start.min(end)..end
+        let end = self.clamp(range.end);
+        self.clamp(range.start).min(end)..end
     }
 
     pub fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -1120,5 +1134,39 @@ mod tests {
         assert_eq!(e.range_to_utf16(&(0..e.text().len())), 0..6);
         assert_eq!(e.range_from_utf16(&(4..5)), 4..7);
         assert_eq!(e.range_from_utf16(&(0..99)), 0..e.text().len());
+    }
+
+    /// From the review of 21 December: a rename's selection worked out
+    /// from the raw name, before `set_text` dropped its Tabs, ended inside
+    /// `日`, and the first key typed panicked in `replace_range`.
+    #[test]
+    fn a_rename_selection_from_the_raw_name_never_panics() {
+        let raw = "\t\ta.日本";
+        let end = raw.rfind('.').unwrap(); // what start_rename computed: 3
+        let mut e = editor(raw);
+        e.select(0..end);
+        e.replace(None, "x"); // typing a letter
+        assert_eq!(e.text(), "x日本");
+    }
+
+    #[test]
+    fn offsets_from_outside_are_kept_on_character_starts() {
+        let mut e = editor("a日本");
+        // Inside `日`, past the end, and backwards.
+        e.move_to(2);
+        assert_eq!(e.cursor(), 1);
+        e.move_to(99);
+        assert_eq!(e.cursor(), e.text().len());
+        e.select(std::ops::Range { start: 5, end: 2 });
+        assert_eq!(e.selected_text(), "日");
+        e.move_to(1);
+        e.select_to(6);
+        assert_eq!(e.selected_text(), "日");
+        assert_eq!(e.previous_char(5), 1);
+        assert_eq!(e.next_char(2), 4);
+        assert!(e.previous_word(99) <= e.text().len());
+        assert!(e.next_word(2) <= e.text().len());
+        e.replace(Some(2..99), "x");
+        assert_eq!(e.text(), "ax");
     }
 }

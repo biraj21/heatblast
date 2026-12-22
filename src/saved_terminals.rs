@@ -363,7 +363,7 @@ fn encode(worktree: &SavedWorktree, limit: usize) -> Result<Vec<u8>> {
 
 /// Writes `worktree`'s file, replacing what was there.
 pub fn save(folder: &Path, worktree: &SavedWorktree) -> Result<Option<Stamp>> {
-    make_folder(folder)?;
+    crate::safe_write::private_folder(folder)?;
     let target = file(folder, &worktree.path);
     let text = encode(worktree, MAX_FILE as usize)?;
     let mut temp = tempfile::Builder::new()
@@ -375,6 +375,8 @@ pub fn save(folder: &Path, worktree: &SavedWorktree) -> Result<Option<Stamp>> {
     let written = temp
         .persist(&target)
         .with_context(|| format!("couldn't save {}", crate::paths::display(&target)))?;
+    // Or a power cut could bring back the older save.
+    crate::safe_write::sync_folder(folder);
     Ok(written.metadata().ok().and_then(|info| stamp(&info)))
 }
 
@@ -387,20 +389,17 @@ pub fn remove(folder: &Path, worktree: &Path) -> Result<()> {
     }
 }
 
-/// The folder, made private to the user if it's new.
-fn make_folder(folder: &Path) -> Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .create(folder)
-        .with_context(|| format!("couldn't make {}", crate::paths::display(folder)))
-}
-
-/// A worktree's folder is really missing, not just unreadable for now.
-pub fn is_missing(path: &Path) -> bool {
-    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+/// A worktree's folder is really gone: not there, while the folder it was
+/// in is. On a disk that isn't mounted, or a network share that's away,
+/// the folder above it is missing too, so its saved terminals are kept
+/// until the disk is back. A folder that can't be read for now isn't gone.
+pub fn is_gone(path: &Path) -> bool {
+    let missing =
+        matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    missing
+        && path
+            .parent()
+            .is_some_and(|parent| fs::metadata(parent).is_ok_and(|m| m.is_dir()))
 }
 
 #[cfg(test)]
@@ -479,7 +478,6 @@ mod tests {
     fn a_damaged_save_is_kept_aside_once() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path();
-        make_folder(folder).unwrap();
         let worktree = Path::new("/w");
         fs::write(file(folder, worktree), b"{damaged").unwrap();
         let kept = check_replace(folder, worktree, None).unwrap().unwrap();
@@ -566,6 +564,31 @@ mod tests {
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&folder), 0o700);
         assert_eq!(mode(&file(&folder, Path::new("/a"))), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_made_public_is_private_again_at_the_next_save() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("terminals");
+        fs::create_dir(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        save(&folder, &worktree("/a")).unwrap();
+        let mode = fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_worktree_on_a_disk_not_mounted_isnt_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("app-feat");
+        fs::create_dir(&worktree).unwrap();
+        assert!(!is_gone(&worktree));
+        fs::remove_dir(&worktree).unwrap();
+        assert!(is_gone(&worktree));
+        // As `/Volumes/External/app-feat` looks with the disk unplugged.
+        assert!(!is_gone(&dir.path().join("External/app-feat")));
     }
 
     #[test]

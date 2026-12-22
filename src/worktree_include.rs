@@ -313,6 +313,9 @@ fn copy_entries(worktree: &Path, entries: &[Entry], notes: &mut Vec<String>) -> 
         placed.retain(|f| !seen.contains(f));
     };
 
+    // Each is staged, then all get their names: see `copy::Batch`.
+    let mut batch: Option<copy::Batch> = None;
+    let mut staged = Vec::new();
     for (entry, files) in missing {
         let passing: Vec<&PathBuf> = files
             .iter()
@@ -324,18 +327,41 @@ fn copy_entries(worktree: &Path, entries: &[Entry], notes: &mut Vec<String>) -> 
             notes.push(skipped_note(entry, skipped));
         }
         let fresh = fs::symlink_metadata(worktree.join(&entry.path)).is_err();
-        let result = if entry.whole && fresh && skipped == 0 {
+        let copies: Vec<(PathBuf, &PathBuf, TopLink)> = if entry.whole && fresh && skipped == 0 {
             // One copy of the whole folder, or of what a link points to, so
             // each worktree can change its own.
-            copy_whole(entry, worktree)
+            vec![(entry.source.clone(), &entry.path, TopLink::Follow)]
         } else {
             passing
                 .into_iter()
                 .filter(|f| !placed.contains(*f))
-                .try_for_each(|file| copy_file(entry, worktree, file))
+                .map(|f| (entry.source_of(f), f, top_link(entry)))
+                .collect()
         };
+        let result = copies.into_iter().try_for_each(|(source, file, top)| {
+            let batch = match &mut batch {
+                Some(batch) => batch,
+                None => batch.insert(copy::Batch::new(worktree)?),
+            };
+            let copy = batch
+                .stage(&source, top)
+                .with_context(|| could_not_copy(&source))?;
+            staged.push((entry, source, file, copy));
+            Ok::<_, anyhow::Error>(())
+        });
         if let Err(error) = result {
             notes.push(format!("{}: {error:#}", entry.path.to_string_lossy()));
+        }
+    }
+    if let Some(mut batch) = batch {
+        for (entry, source, file, copy) in staged {
+            let placed = free_place(worktree, file).and_then(|dest| match dest {
+                Some(dest) => settled(batch.place(copy, &dest), &source),
+                None => Ok(()),
+            });
+            if let Err(error) = placed {
+                notes.push(format!("{}: {error:#}", entry.path.to_string_lossy()));
+            }
         }
     }
     Ok(())
@@ -352,40 +378,54 @@ fn skipped_note(entry: &Entry, skipped: usize) -> String {
     }
 }
 
-fn copy_whole(entry: &Entry, worktree: &Path) -> Result<()> {
-    place(&entry.source, worktree, &entry.path, TopLink::Follow)
-}
-
 /// One file of `entry`. A link inside a folder stays a link, as when the
 /// folder is copied whole; a file named on its own that's a link is copied
 /// as what it points to.
 fn copy_file(entry: &Entry, worktree: &Path, file: &Path) -> Result<()> {
-    let top = if entry.is_file() {
+    place(&entry.source_of(file), worktree, file, top_link(entry))
+}
+
+fn top_link(entry: &Entry) -> TopLink {
+    if entry.is_file() {
         TopLink::Follow
     } else {
         TopLink::Keep
-    };
-    place(&entry.source_of(file), worktree, file, top)
+    }
 }
 
 /// Copies `source` to `file` in `worktree`, unless something is there.
+fn place(source: &Path, worktree: &Path, file: &Path, top: TopLink) -> Result<()> {
+    match free_place(worktree, file)? {
+        Some(dest) => settled(copy::copy_new(source, &dest, top), source),
+        None => Ok(()),
+    }
+}
+
+/// Where `file` goes in `worktree`, or `None` if something is there.
 /// Folders on the way are made with the usual permissions, so a file put in
 /// one can always be removed again.
-fn place(source: &Path, worktree: &Path, file: &Path, top: TopLink) -> Result<()> {
+fn free_place(worktree: &Path, file: &Path) -> Result<Option<PathBuf>> {
     let dest = crate::paths::worktree_entry(worktree, file)?;
     if fs::symlink_metadata(&dest).is_ok() {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", crate::paths::display(parent)))?;
     }
-    match copy::copy_new(source, &dest, top) {
+    Ok(Some(dest))
+}
+
+/// How a copy of `source` went; a name taken meanwhile is left alone.
+fn settled(copied: Result<(), Failure>, source: &Path) -> Result<()> {
+    match copied {
         Ok(()) | Err(Failure::Taken) => Ok(()),
-        Err(Failure::Io(error)) => {
-            Err(error).with_context(|| format!("could not copy {}", crate::paths::display(source)))
-        }
+        Err(Failure::Io(error)) => Err(error).with_context(|| could_not_copy(source)),
     }
+}
+
+fn could_not_copy(source: &Path) -> String {
+    format!("could not copy {}", crate::paths::display(source))
 }
 
 #[cfg(test)]

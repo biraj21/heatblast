@@ -5,15 +5,17 @@
 //! The search is Alacritty's own (`RegexSearch`, with the text escaped), so
 //! a match can run across a wrapped line as the text does. Matches are
 //! read again as output arrives, at most every [`RERUN`], keeping the most
-//! recent [`MAX_MATCHES`].
+//! recent [`MAX_MATCHES`]. That's done on a [`copy`] in the background: a
+//! search of a full scrollback takes longer than a frame.
 
 use std::time::Duration;
 
+use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Direction, Point};
-use alacritty_terminal::term::Term;
 pub use alacritty_terminal::term::search::Match;
 use alacritty_terminal::term::search::{RegexIter, RegexSearch};
+use alacritty_terminal::term::{Config, Term};
 
 use crate::agents::Agent;
 
@@ -49,6 +51,35 @@ pub fn matches<T>(term: &Term<T>, query: &str) -> Vec<Match> {
         .collect();
     found.reverse();
     found
+}
+
+/// What was found, and how much was scrolled back then: matches are lines
+/// counted from the top of the screen, which move up as output arrives.
+pub struct Found {
+    pub matches: Vec<Match>,
+    pub history: usize,
+}
+
+/// Searches `term` for `query`, wherever the caller is.
+pub fn search<T>(term: &Term<T>, query: &str) -> Found {
+    Found {
+        matches: matches(term, query),
+        history: term.history_size(),
+    }
+}
+
+/// `term`'s text on its own, to search without keeping `term` locked: the
+/// copy takes a third of the time a search does.
+pub fn copy<T>(term: &Term<T>) -> Term<VoidListener> {
+    let mut copy = Term::new(Config::default(), term, VoidListener);
+    *copy.grid_mut() = term.grid().clone();
+    copy
+}
+
+/// `found`, moved by `lines`.
+pub fn moved(found: &Match, lines: i32) -> Match {
+    let by = |point: Point| Point::new(point.line + lines, point.column);
+    by(*found.start())..=by(*found.end())
 }
 
 /// What the find bar says while a program has the whole screen (Claude
@@ -117,9 +148,8 @@ pub fn offset_showing(line: i32, rows: usize, offset: usize, history: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alacritty_terminal::event::VoidListener;
     use alacritty_terminal::index::Line;
-    use alacritty_terminal::term::{Config, test::TermSize};
+    use alacritty_terminal::term::test::TermSize;
     use alacritty_terminal::vte::ansi::Processor;
 
     fn term(text: &str, rows: usize) -> Term<VoidListener> {
@@ -144,6 +174,18 @@ mod tests {
         // Text, not a pattern.
         assert_eq!(matches(&term, "l.ne").len(), 0);
         assert!(matches(&term, "").is_empty());
+    }
+
+    #[test]
+    fn a_copy_finds_what_the_terminal_does() {
+        let text: String = (0..50).map(|n| format!("line {n} done\n")).collect();
+        let mut term = term(&text, 5);
+        term.scroll_display(alacritty_terminal::grid::Scroll::Delta(7));
+        let here = search(&term, "done");
+        let copied = search(&copy(&term), "done");
+        assert_eq!(copied.matches, here.matches);
+        assert_eq!(copied.matches.len(), 50);
+        assert_eq!((copied.history, here.history), (46, 46));
     }
 
     #[test]

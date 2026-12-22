@@ -340,6 +340,12 @@ fn labels_say_what_was_running() {
         "Claude Code session 2dbcb360"
     );
     assert_eq!(agent(Agent::Codex, None, &[]).label(), "Codex");
+    // A saved file can hold any id; the 8th byte here is inside a
+    // character, which slicing would panic on.
+    assert_eq!(
+        agent(Agent::Claude, Some("日本語x"), &[]).label(),
+        "Claude Code session 日本語x"
+    );
     let long = Running::Command {
         line: "x".repeat(100),
     };
@@ -426,6 +432,12 @@ fn claude_names_project_folders_from_the_path() {
     assert_eq!(
         claude_project_dir(home, Path::new("/Users/me/my.app_x")).unwrap(),
         home.join("projects/-Users-me-my-app-x")
+    );
+    // One dash per UTF-16 unit, as Claude's JavaScript counts: `é` is
+    // one, an emoji two.
+    assert_eq!(
+        claude_project_dir(home, Path::new("/Users/me/café🚀x")).unwrap(),
+        home.join("projects/-Users-me-caf---x")
     );
     let h = Some(OsStr::new("/h"));
     assert_eq!(
@@ -697,12 +709,17 @@ fn transcript(id: &str, size: u64, at: SystemTime) -> Transcript {
     }
 }
 
-fn terminal(key: u8, started: SystemTime, printed: bool, known: bool) -> ClaudeTerminal<u8> {
+fn terminal(
+    key: u8,
+    started: SystemTime,
+    printed: bool,
+    session: Option<&str>,
+) -> ClaudeTerminal<u8> {
     ClaudeTerminal {
         key,
         started,
         printed,
-        known,
+        session: session.map(str::to_string),
     }
 }
 
@@ -717,7 +734,7 @@ fn one_claude_in_a_folder_gets_the_transcript_written_since_it_started() {
         transcript(ID, 5, start + Duration::from_secs(10)),
     ];
     assert_eq!(
-        folder.observe(&files, &[terminal(1, start, false, false)]),
+        folder.observe(&files, &[terminal(1, start, false, None)]),
         [(1, ID.to_string())]
     );
     // Two written since: it can't tell without one growing as it prints.
@@ -728,7 +745,7 @@ fn one_claude_in_a_folder_gets_the_transcript_written_since_it_started() {
     ];
     assert!(
         folder
-            .observe(&files, &[terminal(1, start, false, false)])
+            .observe(&files, &[terminal(1, start, false, None)])
             .is_empty()
     );
     let grown = [
@@ -736,7 +753,7 @@ fn one_claude_in_a_folder_gets_the_transcript_written_since_it_started() {
         transcript(ID, 50, start + Duration::from_secs(20)),
     ];
     assert_eq!(
-        folder.observe(&grown, &[terminal(1, start, true, false)]),
+        folder.observe(&grown, &[terminal(1, start, true, None)]),
         [(1, ID.to_string())]
     );
 }
@@ -748,28 +765,29 @@ fn two_claudes_in_a_folder_are_told_apart_only_by_growing_in_step() {
     let mut folder = ClaudeFolder::default();
     let files = [transcript(ID, 5, at(1)), transcript(ID2, 5, at(2))];
     let quiet = [
-        terminal(1, start, false, false),
-        terminal(2, start, false, false),
+        terminal(1, start, false, None),
+        terminal(2, start, false, None),
     ];
     assert!(folder.observe(&files, &quiet).is_empty());
 
     // Both print while both files grow: no telling which is which.
     let files = [transcript(ID, 9, at(3)), transcript(ID2, 9, at(3))];
     let both = [
-        terminal(1, start, true, false),
-        terminal(2, start, true, false),
+        terminal(1, start, true, None),
+        terminal(2, start, true, None),
     ];
     assert!(folder.observe(&files, &both).is_empty());
 
     // Only the second prints, and only one file grows: that's its file.
     let files = [transcript(ID, 9, at(3)), transcript(ID2, 20, at(4))];
     let second = [
-        terminal(1, start, false, false),
-        terminal(2, start, true, false),
+        terminal(1, start, false, None),
+        terminal(2, start, true, None),
     ];
     assert_eq!(folder.observe(&files, &second), [(2, ID2.to_string())]);
 
-    // `/clear` in the first: a new file appears as only it prints.
+    // `/clear` in the first: a new file appears as only it prints, and
+    // grows again as it prints later. Once could be another Claude's.
     let id3 = "11111111-2222-3333-4444-555555555555";
     let files = [
         transcript(ID, 9, at(3)),
@@ -777,16 +795,26 @@ fn two_claudes_in_a_folder_are_told_apart_only_by_growing_in_step() {
         transcript(id3, 1, at(5)),
     ];
     let first = [
-        terminal(1, start, true, true),
-        terminal(2, start, false, true),
+        terminal(1, start, true, Some(ID)),
+        terminal(2, start, false, Some(ID2)),
+    ];
+    assert!(folder.observe(&files, &first).is_empty());
+    let files = [
+        transcript(ID, 9, at(3)),
+        transcript(ID2, 20, at(4)),
+        transcript(id3, 7, at(6)),
     ];
     assert_eq!(folder.observe(&files, &first), [(1, id3.to_string())]);
 
     // One prints, but two files grow (a Claude outside Heatblast?): no guess.
+    let first = [
+        terminal(1, start, true, Some(id3)),
+        terminal(2, start, false, Some(ID2)),
+    ];
     let files = [
-        transcript(ID, 30, at(6)),
-        transcript(ID2, 30, at(6)),
-        transcript(id3, 1, at(5)),
+        transcript(ID, 30, at(7)),
+        transcript(ID2, 30, at(7)),
+        transcript(id3, 7, at(6)),
     ];
     assert!(folder.observe(&files, &first).is_empty());
 }
@@ -794,15 +822,60 @@ fn two_claudes_in_a_folder_are_told_apart_only_by_growing_in_step() {
 #[test]
 fn a_transcript_older_than_the_process_is_not_its_own() {
     let start = SystemTime::now();
-    let mut folder = ClaudeFolder::default();
+    let mut folder = ClaudeFolder::<u8>::default();
     let old = start - Duration::from_secs(600);
-    folder.observe::<u8>(&[transcript(ID, 5, old)], &[]);
+    folder.observe(&[transcript(ID, 5, old)], &[]);
     let grown = [transcript(ID, 9, old)];
     assert!(
         folder
-            .observe(&grown, &[terminal(1, start, true, false)])
+            .observe(&grown, &[terminal(1, start, true, None)])
             .is_empty()
     );
+}
+
+/// Terminal 1's Claude waits on a long reply: its spinner prints but its
+/// file doesn't grow, while another Claude in the folder (the VS Code
+/// extension, `claude -p` from a hook) writes its own. That isn't a switch.
+#[test]
+fn a_known_session_is_not_given_away_to_a_file_growing_elsewhere() {
+    let start = SystemTime::now() - Duration::from_secs(100);
+    let at = |s| start + Duration::from_secs(s);
+    let mut folder = ClaudeFolder::default();
+    let waiting = [terminal(1, start, true, Some(ID))];
+    let quiet = [terminal(1, start, false, Some(ID))];
+    folder.observe(&[transcript(ID, 5, at(1))], &waiting);
+    let other = "11111111-2222-3333-4444-555555555555";
+    let files = [transcript(ID, 5, at(1)), transcript(other, 3, at(2))];
+    assert!(folder.observe(&files, &waiting).is_empty());
+    // Its reply lands: its own file grows, so the other was never its.
+    let files = [transcript(ID, 9, at(3)), transcript(other, 3, at(2))];
+    assert!(folder.observe(&files, &waiting).is_empty());
+    let files = [transcript(ID, 9, at(3)), transcript(other, 6, at(4))];
+    assert!(folder.observe(&files, &waiting).is_empty());
+    // The other grows while this terminal is quiet: someone else's.
+    let files = [transcript(ID, 9, at(3)), transcript(other, 8, at(5))];
+    assert!(folder.observe(&files, &quiet).is_empty());
+    let files = [transcript(ID, 9, at(3)), transcript(other, 10, at(6))];
+    assert!(folder.observe(&files, &waiting).is_empty());
+}
+
+/// A real switch, `/clear` and a short exchange, may grow the new file
+/// only once per reply, with quiet looks between: it still counts.
+#[test]
+fn a_new_session_in_a_terminal_is_taken_on_its_second_growth() {
+    let start = SystemTime::now() - Duration::from_secs(100);
+    let at = |s| start + Duration::from_secs(s);
+    let mut folder = ClaudeFolder::default();
+    let printing = [terminal(1, start, true, Some(ID))];
+    let quiet = [terminal(1, start, false, Some(ID))];
+    folder.observe(&[transcript(ID, 5, at(1))], &quiet);
+    let new = "11111111-2222-3333-4444-555555555555";
+    let files = [transcript(ID, 5, at(1)), transcript(new, 3, at(2))];
+    assert!(folder.observe(&files, &printing).is_empty());
+    assert!(folder.observe(&files, &quiet).is_empty());
+    assert!(folder.observe(&files, &quiet).is_empty());
+    let files = [transcript(ID, 5, at(1)), transcript(new, 9, at(3))];
+    assert_eq!(folder.observe(&files, &printing), [(1, new.to_string())]);
 }
 
 fn rollout(home: &Path, when: jiff::Zoned, id: &str, cwd: &Path, parent: bool) -> PathBuf {
@@ -1011,12 +1084,13 @@ fn credentials_never_become_resume_commands() {
 #[test]
 fn inherited_stdout_does_not_defeat_the_deadline() {
     let start = std::time::Instant::now();
-    assert!(
+    // The command itself exited, so what it printed (nothing) is its answer.
+    assert_eq!(
         run_with_timeout(
             Command::new("sh").args(["-c", "sleep 8 & exit 0"]),
             Duration::from_millis(250)
-        )
-        .is_none()
+        ),
+        Some(Vec::new())
     );
     assert!(start.elapsed() < Duration::from_secs(4));
 }

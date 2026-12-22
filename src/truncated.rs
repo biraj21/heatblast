@@ -27,6 +27,24 @@ use gpui::{
 /// Which labels were cut off when last drawn, by their key.
 pub type Cut = Rc<RefCell<HashSet<SharedString>>>;
 
+/// At most this many keys are kept. A label is forgotten only when it's
+/// drawn whole again, so the commit subjects of a long history scrolled
+/// past would pile up for good. Past this the set starts again: whatever
+/// is on screen is measured again in the next frame anyway.
+const KEPT: usize = 1024;
+
+/// Notes whether the label `key` was cut off when just drawn.
+fn note(cut: &mut HashSet<SharedString>, key: SharedString, now: bool) {
+    if !now {
+        cut.remove(&key);
+        return;
+    }
+    if cut.len() >= KEPT && !cut.contains(&key) {
+        cut.clear();
+    }
+    cut.insert(key);
+}
+
 /// The tooltip of text that isn't cut off.
 struct Nothing;
 
@@ -63,13 +81,7 @@ pub fn label(
                     .text_system()
                     .line_wrapper(style.font(), size)
                     .truncate_line(text.clone(), room, &affix, &runs, TruncateFrom::End);
-                let now = shown != text;
-                let mut cut = cut.borrow_mut();
-                if now {
-                    cut.insert(key);
-                } else {
-                    cut.remove(&key);
-                }
+                note(&mut cut.borrow_mut(), key, shown != text);
             },
             |_, _, _, _| {},
         )
@@ -98,4 +110,23 @@ pub fn label(
                 }
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_labels_kept_are_bounded() {
+        let mut cut = HashSet::new();
+        for i in 0..KEPT * 3 {
+            note(&mut cut, format!("commit {i}").into(), true);
+            assert!(cut.len() <= KEPT);
+        }
+        // The one just drawn is always known.
+        assert!(cut.contains(&SharedString::from(format!("commit {}", KEPT * 3 - 1))));
+        note(&mut cut, "whole".into(), true);
+        note(&mut cut, "whole".into(), false);
+        assert!(!cut.contains("whole"));
+    }
 }

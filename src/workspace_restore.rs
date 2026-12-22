@@ -56,6 +56,9 @@ pub(super) struct Saves {
     next_save: u64,
     restoring: HashMap<PathBuf, u64>,
     pending: HashMap<PathBuf, u64>,
+    /// Files being deleted in the background, by the save that deletes
+    /// them: quitting deletes them at once, in case that hasn't run yet.
+    forgetting: HashMap<PathBuf, u64>,
     /// Keep pending and failed tabs in their original slots until restored.
     preserved_tabs: HashMap<PathBuf, Vec<(usize, SavedTerminal)>>,
     restore_errors: HashMap<PathBuf, (i64, String)>,
@@ -75,6 +78,7 @@ impl Saves {
             next_save: 1,
             restoring: HashMap::new(),
             pending: HashMap::new(),
+            forgetting: HashMap::new(),
             preserved_tabs: HashMap::new(),
             restore_errors: HashMap::new(),
             reported: HashMap::new(),
@@ -83,6 +87,9 @@ impl Saves {
 
     /// From now on this copy saves `worktree`'s terminals.
     pub(super) fn own(&mut self, worktree: &Path) {
+        // A new worktree at a forgotten one's path: its own saves, numbered
+        // later, win over the deletion, which quitting mustn't repeat.
+        self.forgetting.remove(worktree);
         self.owned
             .entry(worktree.to_path_buf())
             .or_insert(Written::Unknown);
@@ -113,6 +120,13 @@ impl Saves {
         &self.folder
     }
 
+    /// What every write of a terminal file locks, for a test to hold as a
+    /// slow background save does.
+    #[cfg(test)]
+    pub(super) fn write_lock(&self) -> Arc<Mutex<WriteHistory>> {
+        self.newest.clone()
+    }
+
     #[cfg(test)]
     pub(super) fn is_loaded(&self) -> bool {
         self.loaded.is_some()
@@ -137,9 +151,12 @@ struct Report {
 /// Writes `writes`, saved as number `save`, skipping any file a newer save
 /// has written already.
 fn write_all(folder: &Path, newest: &Mutex<WriteHistory>, save: u64, writes: Vec<Write>) -> Report {
-    let mut newest = newest.lock().unwrap_or_else(|e| e.into_inner());
     let mut report = Report::default();
     for (path, worktree) in writes {
+        // Held for one file at a time, not the batch: each file is synced
+        // to disk, and the save at quit, on the UI thread, shouldn't wait
+        // for a whole batch of them.
+        let mut newest = newest.lock().unwrap_or_else(|e| e.into_inner());
         let (sequence, known) = newest.entry(path.clone()).or_default();
         if *sequence > save {
             continue;
@@ -305,7 +322,7 @@ impl Workspace {
                     .map(|p| p.root.clone())
                     .collect();
                 for root in roots {
-                    this.prune_saved_terminals(&root);
+                    this.prune_saved_terminals(&root, cx);
                 }
                 // A save that couldn't be read may name histories too: none
                 // is deleted until every save reads.
@@ -682,13 +699,19 @@ impl Workspace {
                 self.saves.owned.remove(&path);
             }
         }
+        if now {
+            // Deletions not yet done in the background are done now.
+            for path in std::mem::take(&mut self.saves.forgetting).into_keys() {
+                if !writes.iter().any(|(written, _)| *written == path) {
+                    writes.push((path, None));
+                }
+            }
+        }
         if writes.is_empty() {
             return;
         }
         let save = self.saves.next_save;
         self.saves.next_save += 1;
-        let folder = self.saves.folder.clone();
-        let newest = self.saves.newest.clone();
         for (path, _) in &writes {
             if now {
                 self.saves.pending.remove(path);
@@ -697,21 +720,37 @@ impl Workspace {
             }
         }
         if now {
-            let report = write_all(&folder, &newest, save, writes);
+            let report = write_all(&self.saves.folder, &self.saves.newest, save, writes);
             if self.save_report(report) {
                 cx.notify();
             }
             return;
         }
+        self.write_in_background(save, writes, |saves| &mut saves.pending, cx);
+    }
+
+    /// Writes `writes` as save number `save` in the background, then says
+    /// what failed, unless a later write of the same file has been asked
+    /// for since. `in_flight` is the map that numbers the writes asked for.
+    fn write_in_background(
+        &mut self,
+        save: u64,
+        writes: Vec<Write>,
+        in_flight: fn(&mut Saves) -> &mut HashMap<PathBuf, u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = self.saves.folder.clone();
+        let newest = self.saves.newest.clone();
         cx.spawn(async move |this, cx| {
             let mut report = cx
                 .background_spawn(async move { write_all(&folder, &newest, save, writes) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let in_flight = in_flight(&mut this.saves);
                 report
                     .failed
-                    .retain(|(path, _)| this.saves.pending.get(path) == Some(&save));
-                this.saves.pending.retain(|_, n| *n != save);
+                    .retain(|(path, _)| in_flight.get(path) == Some(&save));
+                in_flight.retain(|_, n| *n != save);
                 if this.save_report(report) {
                     cx.notify();
                 }
@@ -731,8 +770,11 @@ impl Workspace {
     }
 
     /// Deletes `worktree`'s saved terminals: it was deleted in the app, or
-    /// a new worktree is taking its path.
-    pub(super) fn forget_saved_terminals(&mut self, worktree: &Path) {
+    /// a new worktree is taking its path. This copy forgets them at once;
+    /// the file goes in the background, numbered like any save, so a later
+    /// save of the same path still wins and nothing waits on a save in
+    /// progress.
+    pub(super) fn forget_saved_terminals(&mut self, worktree: &Path, cx: &mut Context<Self>) {
         if let Some(loaded) = &mut self.saves.loaded {
             loaded.remove(worktree);
         }
@@ -744,18 +786,19 @@ impl Workspace {
         self.saves.reported.remove(worktree);
         let save = self.saves.next_save;
         self.saves.next_save += 1;
-        let report = write_all(
-            &self.saves.folder,
-            &self.saves.newest,
-            save,
-            vec![(worktree.to_path_buf(), None)],
-        );
-        self.save_report(report);
+        self.saves.forgetting.insert(worktree.to_path_buf(), save);
+        let writes = vec![(worktree.to_path_buf(), None)];
+        self.write_in_background(save, writes, |saves| &mut saves.forgetting, cx);
     }
 
     /// Deletes the saved terminals of a project being removed from the app,
     /// including those of worktrees no longer listed.
-    pub(super) fn forget_saved_project(&mut self, root: &Path, worktrees: &[PathBuf]) {
+    pub(super) fn forget_saved_project(
+        &mut self,
+        root: &Path,
+        worktrees: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
         let mut paths = worktrees.to_vec();
         if let Some(loaded) = &self.saves.loaded {
             paths.extend(
@@ -766,29 +809,54 @@ impl Workspace {
             );
         }
         for path in paths {
-            self.forget_saved_terminals(&path);
+            self.forget_saved_terminals(&path, cx);
         }
     }
 
     /// Once `root`'s project has loaded, deletes the saved terminals of its
-    /// worktrees whose folders are really gone.
-    pub(super) fn prune_saved_terminals(&mut self, root: &Path) {
-        let Some(loaded) = &self.saves.loaded else {
+    /// worktrees Git doesn't list whose folders are really gone. Which are
+    /// is asked of the disk in the background: a project reloads after
+    /// every commit.
+    pub(super) fn prune_saved_terminals(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let unlisted = self.unlisted_saves(root);
+        if unlisted.is_empty() {
             return;
+        }
+        let root = root.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let gone: Vec<PathBuf> = cx
+                .background_spawn(async move {
+                    unlisted
+                        .into_iter()
+                        .filter(|path| saved_terminals::is_gone(path))
+                        .collect()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // Listed again meanwhile, or already forgotten, it stays.
+                let still = this.unlisted_saves(&root);
+                for path in gone.iter().filter(|path| still.contains(path)) {
+                    this.forget_saved_terminals(path, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The worktrees of `root` with saved terminals that Git doesn't list.
+    fn unlisted_saves(&self, root: &Path) -> Vec<PathBuf> {
+        let Some(loaded) = &self.saves.loaded else {
+            return Vec::new();
         };
         let listed = |path: &Path| {
             self.project(root)
                 .is_some_and(|p| p.worktrees.iter().any(|w| w.entry.path == path && !w.gone))
         };
-        let gone: Vec<PathBuf> = loaded
+        loaded
             .values()
-            .filter(|saved| saved.project == root)
-            .filter(|saved| !listed(&saved.path) && saved_terminals::is_missing(&saved.path))
+            .filter(|saved| saved.project == root && !listed(&saved.path))
             .map(|saved| saved.path.clone())
-            .collect();
-        for path in gone {
-            self.forget_saved_terminals(&path);
-        }
+            .collect()
     }
 }
 

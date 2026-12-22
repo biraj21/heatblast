@@ -2,7 +2,8 @@
 //! search, input methods, scrolling, syntax colours) is gpui-component's code
 //! editor. This module adds what a file on disk needs around it:
 //!
-//! - opening only what it can show: no binary files, text that isn't UTF-8,
+//! - opening only what it can show and save back byte for byte: no binary
+//!   files, text that isn't UTF-8 or has a stray `\r` before a line break,
 //!   or files too big to keep in memory, except images, which open in a
 //!   viewer ([`crate::preview`]);
 //! - a rendered view of Markdown and SVG, a key away from their text;
@@ -1235,9 +1236,14 @@ impl Format {
         if saved == normalized && old_endings.len() == endings.len() {
             endings.copy_from_slice(old_endings);
         } else {
+            // Lines are split at `\n` only, as the endings are counted:
+            // `similar`'s own line split also breaks at a lone `\r`, which
+            // would pair the endings with the wrong lines.
+            let old_lines: Vec<&str> = saved.split_inclusive('\n').collect();
+            let new_lines: Vec<&str> = normalized.split_inclusive('\n').collect();
             let diff = similar::TextDiff::configure()
                 .timeout(Duration::from_millis(75))
-                .diff_lines(saved, normalized.as_ref());
+                .diff_slices(&old_lines, &new_lines);
             for operation in diff.ops() {
                 for (old, new) in operation.old_range().zip(operation.new_range()) {
                     if let (Some(&style), Some(ending)) =
@@ -1251,7 +1257,8 @@ impl Format {
         for (ix, line) in normalized.split_inclusive('\n').enumerate() {
             if let Some(content) = line.strip_suffix('\n') {
                 bytes.extend_from_slice(content.as_bytes());
-                bytes.extend_from_slice(if endings[ix] { b"\r\n" } else { b"\n" });
+                let crlf = endings.get(ix).copied().unwrap_or(self.crlf);
+                bytes.extend_from_slice(if crlf { b"\r\n" } else { b"\n" });
             } else {
                 bytes.extend_from_slice(line.as_bytes());
             }
@@ -1296,6 +1303,18 @@ impl Contents {
         let lf = endings.len() - crlf;
         if crlf > 0 {
             text = text.replace("\r\n", "\n");
+        }
+        // A `\r` anywhere else is kept as it is, but one just before a
+        // Windows line break (`\r\r\n`, from text written through a
+        // text-mode stream twice) would leave `\r\n` in a buffer that holds
+        // only `\n` breaks, and saving would turn it into a line break and
+        // drop a byte. Such files aren't opened, as text that isn't UTF-8
+        // isn't, rather than saved changed.
+        if text.contains("\r\n") {
+            return Err(
+                "It has a stray carriage return before a line break, which saving here would change."
+                    .into(),
+            );
         }
         Ok(Contents {
             text,
@@ -1517,6 +1536,65 @@ mod tests {
 
         assert!(Contents::decode(b"PNG\0\0data".to_vec()).is_err());
         assert!(Contents::decode(b"caf\xe9".to_vec()).is_err());
+    }
+
+    /// Every byte string over `a`, `\r` and `\n` up to `len` long, each
+    /// also with a byte order mark in front.
+    fn line_ending_soup(len: usize) -> Vec<Vec<u8>> {
+        let mut all = vec![Vec::new()];
+        let mut last = vec![Vec::new()];
+        for _ in 0..len {
+            last = last
+                .iter()
+                .flat_map(|prefix: &Vec<u8>| {
+                    b"a\r\n".map(|byte| [prefix.as_slice(), &[byte]].concat())
+                })
+                .collect();
+            all.extend(last.iter().cloned());
+        }
+        let with_bom: Vec<Vec<u8>> = all
+            .iter()
+            .map(|bytes| ["\u{feff}".as_bytes(), bytes].concat())
+            .collect();
+        all.extend(with_bom);
+        all
+    }
+
+    #[test]
+    fn every_file_that_opens_saves_back_byte_for_byte() {
+        // Was: `a\r\r\nb\r\n` opened, and saved as `a\r\nb\r\n`.
+        assert!(Contents::decode(b"a\r\r\nb\r\n".to_vec()).is_err());
+        for bytes in line_ending_soup(8) {
+            let Ok(contents) = Contents::decode(bytes.clone()) else {
+                // Only a `\r` just before a Windows line break is refused.
+                assert!(bytes.windows(3).any(|w| w == b"\r\r\n"), "{bytes:?}");
+                continue;
+            };
+            assert!(!contents.text.contains("\r\n"), "{bytes:?}");
+            assert_eq!(contents.format.encode(&contents.text), bytes, "{bytes:?}");
+            // A line added at the end leaves every other line's bytes alone,
+            // lone `\r`s and mixed endings included.
+            if bytes.ends_with(b"\n") || contents.text.is_empty() {
+                let (added, _) = contents
+                    .format
+                    .encode_since(&format!("{}new\n", contents.text), Some(&contents.text));
+                assert!(added.starts_with(&bytes), "{bytes:?} became {added:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn editing_a_line_keeps_the_others_endings_around_a_lone_cr() {
+        // `similar` splits lines at a lone `\r` too; the endings must still
+        // pair with the lines they came from.
+        let file = b"p\rx\nq\r\nr\n";
+        let contents = Contents::decode(file.to_vec()).unwrap();
+        assert_eq!(contents.text, "p\rx\nq\nr\n");
+        // Taking the `\r` out of the first line leaves `q`'s `\r\n` alone.
+        let (bytes, _) = contents
+            .format
+            .encode_since("px\nq\nr\n", Some(&contents.text));
+        assert_eq!(bytes, b"px\nq\r\nr\n");
     }
 
     #[test]

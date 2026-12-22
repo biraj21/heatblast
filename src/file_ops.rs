@@ -15,6 +15,7 @@
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
@@ -122,27 +123,185 @@ pub fn discard_entry(root: &Path, path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
-/// Puts a copy of the file `path` in `root` in the Trash, leaving it where
-/// it is: what a discard is about to overwrite, so it can be got back.
-pub fn trash_copy(root: &Path, path: &Path) -> Result<()> {
-    let Some(info) = discard_entry(root, path)? else {
-        return Ok(());
-    };
-    let full = crate::paths::worktree_entry(root, path)?;
-    let name = full.file_name().context("a file has a name")?;
-    // Beside the worktree's Git folder, on the same disk, so the Trash
-    // takes it without copying it again, and where Git never sees it.
-    let staging = crate::git::private_staging(root, crate::git::Staging::Copy)
-        .with_context(|| format!("couldn't copy {} for the {TRASH}", show(path)))?;
-    let copy = staging.path().join(name);
-    if info.is_symlink() {
-        copy_link(&full, &copy)?;
-    } else {
-        // A clone on APFS and Btrfs: instant, and no extra space.
-        fs::copy(&full, &copy)
-            .with_context(|| format!("couldn't copy {} for the {TRASH}", show(path)))?;
+/// What a file was when a discard copied it, so a write since is noticed:
+/// its copy in the Trash would then not be what Git overwrites. The
+/// change time moves on every write, even one that sets the modified time
+/// back, and the inode on a replace by rename, as editors and agents save.
+#[derive(Clone, Debug)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(unix)]
+    inode: (u64, u64),
+    /// It had been written within [`COARSEST_TIME`] of being read, or its
+    /// times can't be told.
+    recent: bool,
+}
+
+/// The coarsest any disk keeps a file's times to: FAT's two seconds, and
+/// some room for its clock not being this one.
+const COARSEST_TIME: Duration = Duration::from_secs(5);
+
+impl Stamp {
+    fn of(info: &fs::Metadata, now: SystemTime) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        let modified = info.modified().ok();
+        let since = |time: SystemTime| now.duration_since(time).unwrap_or_default();
+        #[cfg(unix)]
+        let changed = u64::try_from(info.ctime())
+            .ok()
+            .and_then(|secs| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
+        #[cfg(not(unix))]
+        let changed = modified;
+        let recent = [modified, changed]
+            .iter()
+            .any(|time| time.is_none_or(|time| since(time) < COARSEST_TIME));
+        Self {
+            len: info.len(),
+            modified,
+            #[cfg(unix)]
+            changed: (info.ctime(), info.ctime_nsec()),
+            #[cfg(unix)]
+            inode: (info.dev(), info.ino()),
+            recent,
+        }
     }
-    to_trash(&copy).with_context(|| format!("couldn't put a copy of {} in the {TRASH}", show(path)))
+
+    /// Whether the file is still as it was when this was read, `now` being
+    /// what it is now.
+    ///
+    /// The inode counts only if the file had just been written then. Some
+    /// network and FUSE disks make a new one up each time they're asked, and
+    /// every discard there was refused. For a file that was older, a write
+    /// since moves the times, on any disk; for one just written, the times
+    /// may be too coarse to show it, so there the inode has its say.
+    fn still(&self, now: &Self) -> bool {
+        #[cfg(unix)]
+        if self.changed != now.changed || (self.recent && self.inode != now.inode) {
+            return false;
+        }
+        self.len == now.len && self.modified == now.modified
+    }
+}
+
+/// The files a discard copied to the Trash, and what each was then; a
+/// file that wasn't there is kept as `None`, since Git would write it.
+#[must_use]
+pub struct Backup {
+    root: PathBuf,
+    files: Vec<(PathBuf, Option<Stamp>)>,
+}
+
+impl Backup {
+    /// The first file that isn't as it was copied: written, replaced,
+    /// made, or deleted since. Git must not touch it, or the write is lost.
+    pub fn changed(&self) -> Result<Option<&Path>> {
+        for (path, was) in &self.files {
+            let now =
+                discard_entry(&self.root, path)?.map(|info| Stamp::of(&info, SystemTime::now()));
+            let same = match (was, &now) {
+                (Some(was), Some(now)) => was.still(now),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Puts copies of the files `paths` in `root` in the Trash, leaving them
+/// where they are: what a discard is about to overwrite, so it can be got
+/// back. They go together, in one folder named for the worktree and the
+/// time (`Heatblast discard api 2026-12-21 10.31.05`), each at its path in
+/// the worktree, so a copy is found by where it was, and one call to the
+/// Trash takes them all. A file that isn't there has nothing to copy.
+///
+/// Fails, having put nothing in the Trash, if any copy fails.
+pub fn trash_copies(root: &Path, paths: &[&Path]) -> Result<Backup> {
+    let mut files = Vec::with_capacity(paths.len());
+    // Made for the first file that's there.
+    let mut folder: Option<(tempfile::TempDir, PathBuf)> = None;
+    for &path in paths {
+        let read_at = SystemTime::now();
+        let Some(info) = discard_entry(root, path)? else {
+            files.push((path.to_path_buf(), None));
+            continue;
+        };
+        let full = crate::paths::worktree_entry(root, path)?;
+        let context = || format!("couldn't copy {} for the {TRASH}", show(path));
+        let (staging, into) = match folder.take() {
+            Some(made) => made,
+            None => {
+                // Beside the worktree's Git folder, on the same disk, so
+                // the Trash takes it without copying it again, and where
+                // Git never sees it.
+                let staging = crate::git::private_staging(root, crate::git::Staging::Copy)
+                    .with_context(context)?;
+                let into = staging.path().join(discard_folder_name(root));
+                fs::create_dir(&into).with_context(context)?;
+                (staging, into)
+            }
+        };
+        // `worktree_entry` took it, so it's only names, and stays inside.
+        let copy = into.join(path);
+        make_parents(&copy)?;
+        if info.is_symlink() {
+            copy_link(&full, &copy).with_context(context)?;
+        } else {
+            // A clone on APFS and Btrfs: instant, and no extra space.
+            fs::copy(&full, &copy).with_context(context)?;
+        }
+        // As it was before the copy, so a write during it counts too.
+        files.push((path.to_path_buf(), Some(Stamp::of(&info, read_at))));
+        folder = Some((staging, into));
+    }
+    if let Some((_staging, into)) = &folder {
+        to_trash(into).with_context(|| format!("couldn't put the copies in the {TRASH}"))?;
+    }
+    Ok(Backup {
+        root: root.to_path_buf(),
+        files,
+    })
+}
+
+/// `Heatblast discard api 2026-12-21 10.31.05`: what a discard's copies are
+/// called in the Trash, by the worktree's folder and the local time. Dots,
+/// as a colon shows as a slash in Finder. A long folder name is cut short:
+/// a name can have 255 bytes at most, fewer on some disks, and the Trash
+/// adds to it.
+fn discard_folder_name(root: &Path) -> std::ffi::OsString {
+    const LONGEST: usize = 100;
+    let mut name = std::ffi::OsString::from("Heatblast discard");
+    if let Some(worktree) = root.file_name() {
+        name.push(" ");
+        if worktree.len() <= LONGEST {
+            name.push(worktree);
+        } else {
+            let worktree = worktree.to_string_lossy();
+            let end = worktree.floor_char_boundary(LONGEST);
+            name.push(worktree.get(..end).unwrap_or_default());
+            name.push("\u{2026}");
+        }
+    }
+    if let Ok(now) = jiff::Timestamp::try_from(SystemTime::now()) {
+        let now = now.to_zoned(jiff::tz::TimeZone::system());
+        name.push(format!(
+            " {:04}-{:02}-{:02} {:02}.{:02}.{:02}",
+            now.year(),
+            now.month(),
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second()
+        ));
+    }
+    name
 }
 
 #[cfg(unix)]
@@ -157,28 +316,45 @@ fn copy_link(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What tests put in the Trash, by name, with what the file held, so a
-/// test can check a discard kept a copy.
+/// What tests put in the Trash: each file, by its path there, with what
+/// it held, so a test can check a discard kept a copy, and where.
 #[cfg(test)]
-pub static TRASHED: std::sync::Mutex<Vec<(std::ffi::OsString, Vec<u8>)>> =
-    std::sync::Mutex::new(Vec::new());
+pub static TRASHED: std::sync::Mutex<Vec<(PathBuf, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
 
 /// Tests don't fill the Trash of whoever runs them: what they delete is
 /// gone for good. `moves_to_the_real_trash` tries the real thing.
 #[cfg(test)]
 fn to_trash(full: &Path) -> Result<()> {
-    if let (Some(name), Ok(bytes)) = (full.file_name(), fs::read(full)) {
-        TRASHED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((name.to_os_string(), bytes));
+    fn record(full: &Path, name: PathBuf, into: &mut Vec<(PathBuf, Vec<u8>)>) {
+        if fs::symlink_metadata(full).is_ok_and(|info| info.is_dir()) {
+            for entry in fs::read_dir(full).into_iter().flatten().flatten() {
+                record(&entry.path(), name.join(entry.file_name()), into);
+            }
+        } else if let Ok(bytes) = fs::read(full) {
+            into.push((name, bytes));
+        }
+    }
+    if let Some(name) = full.file_name() {
+        let mut trashed = TRASHED.lock().unwrap_or_else(|e| e.into_inner());
+        record(full, PathBuf::from(name), &mut trashed);
     }
     if fs::symlink_metadata(full)?.is_dir() {
         fs::remove_dir_all(full)?;
     } else {
         fs::remove_file(full)?;
     }
+    if let Some(write) = AFTER_TRASH.with(|hook| hook.borrow_mut().take()) {
+        write();
+    }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once, on the test's own thread, right after the next thing
+    /// reaches the Trash: an agent writing at the worst moment.
+    pub static AFTER_TRASH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(not(test))]
@@ -264,6 +440,59 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// Some network and FUSE disks give a file a new inode each time it's
+    /// looked at, and every discard there was refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_inode_alone_counts_only_for_a_file_just_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "text").unwrap();
+        let info = fs::symlink_metadata(&file).unwrap();
+        let written = info.modified().unwrap();
+        let renumbered = |stamp: &Stamp| Stamp {
+            inode: (stamp.inode.0, stamp.inode.1 + 1),
+            ..stamp.clone()
+        };
+        let old = Stamp::of(&info, written + Duration::from_secs(60));
+        assert!(old.still(&old));
+        assert!(old.still(&renumbered(&old)));
+        // Just written, a file replaced within the same tick of a coarse
+        // clock shows only by its inode. A clock that's behind is as unsure.
+        for now in [written, written - Duration::from_secs(60)] {
+            let new = Stamp::of(&info, now);
+            assert!(new.still(&new));
+            assert!(!new.still(&renumbered(&new)));
+        }
+        // Written since, whatever its age.
+        let later = Stamp {
+            changed: (old.changed.0, old.changed.1 + 1),
+            ..old.clone()
+        };
+        assert!(!old.still(&later));
+    }
+
+    /// The folder's name with the date took a long worktree name past the
+    /// 255 bytes a name can have, and the discard failed.
+    #[test]
+    fn a_long_worktree_name_is_cut_short_in_the_trash() {
+        let short = discard_folder_name(Path::new("/src/api"));
+        assert!(
+            short
+                .to_str()
+                .unwrap()
+                .starts_with("Heatblast discard api 20")
+        );
+        // Characters of three bytes, so a cut could fall inside one.
+        let long = "\u{65e5}".repeat(80);
+        let dir = tempfile::tempdir().unwrap();
+        let name = discard_folder_name(&Path::new("/src").join(&long));
+        assert!(name.len() < 200, "{}", name.len());
+        fs::create_dir(dir.path().join(&name)).unwrap();
+        let name = name.to_str().unwrap();
+        assert!(name.contains("\u{65e5}\u{2026} 20"), "{name}");
     }
 
     #[test]
@@ -383,6 +612,64 @@ mod tests {
         assert!(rename(root, Path::new("first"), Path::new("second")).is_err());
         assert!(root.join("first").is_file());
         assert!(root.join("second").is_file());
+    }
+
+    #[test]
+    fn a_discards_copies_go_to_the_trash_together_by_path() {
+        let (_dir, repo) = crate::git::tests::repo();
+        fs::create_dir_all(repo.join("src/deep")).unwrap();
+        fs::write(repo.join("src/deep/together-a.rs"), "a").unwrap();
+        fs::write(repo.join("together-b.rs"), "b").unwrap();
+        let backup = trash_copies(
+            &repo,
+            &[
+                Path::new("src/deep/together-a.rs"),
+                Path::new("together-b.rs"),
+                Path::new("together-gone.rs"),
+            ],
+        )
+        .unwrap();
+        let mut trashed: Vec<(PathBuf, Vec<u8>)> = TRASHED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| {
+                path.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("together-"))
+            })
+            .cloned()
+            .collect();
+        trashed.sort();
+        // One folder, named for the worktree and when, holding each copy
+        // where it was in the worktree.
+        let folder = trashed[0].0.components().next().unwrap().as_os_str();
+        let worktree = repo.file_name().unwrap().to_string_lossy();
+        assert!(
+            folder
+                .to_string_lossy()
+                .starts_with(&format!("Heatblast discard {worktree} 20")),
+            "{folder:?}"
+        );
+        let folder = Path::new(folder);
+        assert_eq!(
+            trashed,
+            [
+                (folder.join("src/deep/together-a.rs"), b"a".to_vec()),
+                (folder.join("together-b.rs"), b"b".to_vec()),
+            ]
+        );
+        assert_eq!(fs::read(repo.join("together-b.rs")).unwrap(), b"b");
+
+        // A write since, or a file made where there was none, is noticed.
+        assert_eq!(backup.changed().unwrap(), None);
+        fs::write(repo.join("together-gone.rs"), "new").unwrap();
+        assert_eq!(
+            backup.changed().unwrap(),
+            Some(Path::new("together-gone.rs"))
+        );
+        fs::remove_file(repo.join("together-gone.rs")).unwrap();
+        fs::write(repo.join("together-b.rs"), "b, then an agent's write").unwrap();
+        assert_eq!(backup.changed().unwrap(), Some(Path::new("together-b.rs")));
     }
 
     /// Puts a file in the Trash of whoever runs it, so it's run by hand:

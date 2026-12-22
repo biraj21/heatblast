@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
@@ -50,12 +50,12 @@ use gpui::Entity;
 #[cfg(test)]
 use gpui::Keystroke;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
-    EventEmitter, ExternalPaths, FocusHandle, Focusable, Font, FontFallbacks, FontStyle,
-    FontWeight, Hsla, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine, SharedString, StrikethroughStyle,
-    Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div,
-    fill, font, outline, point, prelude::*, px, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase,
+    ElementInputHandler, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    Font, FontFallbacks, FontStyle, FontWeight, Hsla, KeyDownEvent, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine,
+    SharedString, StrikethroughStyle, Subscription, Task, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, canvas, div, fill, font, outline, point, prelude::*, px, size,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -73,6 +73,10 @@ use crate::{paths, theme};
 const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 1.35;
 const PADDING: f32 = 8.;
+/// The smallest grid the terminal resizes to. Smaller than this, it keeps
+/// the size it had (see `prepare_frame`).
+const MIN_COLS: usize = 20;
+const MIN_ROWS: usize = 2;
 /// Output within this long counts as "working" for the status dots.
 pub const ACTIVE_FOR: Duration = Duration::from_secs(2);
 /// A shell that ends this soon after starting never got going, whatever its
@@ -85,6 +89,9 @@ struct EventProxy {
     events: mpsc::UnboundedSender<TermEvent>,
     /// Answers to programs' questions queued for the view and not yet sent.
     replies: Arc<AtomicUsize>,
+    /// Set once the PTY thread has seen the shell exit, which it reaps as
+    /// it does: from then on the shell's id may be another process's.
+    exited: Arc<AtomicBool>,
 }
 
 /// How many answers can wait for the view at once. A program that asks
@@ -94,6 +101,9 @@ const MAX_QUEUED_REPLIES: usize = 256;
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: TermEvent) {
+        if matches!(event, TermEvent::Exit) {
+            self.exited.store(true, Ordering::Release);
+        }
         if is_reply(&event) && self.replies.fetch_add(1, Ordering::Relaxed) >= MAX_QUEUED_REPLIES {
             self.replies.fetch_sub(1, Ordering::Relaxed);
             return;
@@ -190,7 +200,31 @@ impl Layout {
         };
         (col, row, side)
     }
+
+    /// How many lines a selection dragged to height `y` scrolls by each
+    /// [`DRAG_SCROLL_EVERY`]: back (positive) above the text, forward
+    /// below it, one more for each line's height further out, at most a
+    /// screen; none over the text.
+    fn drag_scroll(&self, y: Pixels) -> i32 {
+        if self.rows == 0 || self.line_height <= px(0.) {
+            return 0;
+        }
+        let top = self.origin.y;
+        let bottom = top + self.line_height * self.rows as f32;
+        let (beyond, direction) = if y < top {
+            (top - y, 1)
+        } else if y >= bottom {
+            (y - bottom, -1)
+        } else {
+            return 0;
+        };
+        let lines = 1 + (beyond / self.line_height) as usize;
+        direction * lines.min(self.rows) as i32
+    }
 }
+
+/// How often a selection dragged past the top or bottom scrolls.
+const DRAG_SCROLL_EVERY: Duration = Duration::from_millis(25);
 
 pub enum TerminalEvent {
     /// The shell ended normally, so its tab can close. One that failed, or
@@ -216,7 +250,13 @@ pub struct TerminalView {
     reply_budget: ReplyBudget,
     layout: Rc<Cell<Layout>>,
     scroll_remainder: Pixels,
+    /// Whether the left button is down making a selection.
     selecting: bool,
+    /// Where the mouse was last seen while selecting, which may be outside
+    /// the terminal or the window.
+    drag_at: Point<Pixels>,
+    /// Scrolling while the selection is dragged past the top or bottom.
+    drag_scroll: Option<Task<()>>,
     /// Text an input method is still composing, such as Japanese before the
     /// word is chosen or an accent waiting for its letter. It is drawn at the
     /// cursor but only sent once committed.
@@ -253,6 +293,8 @@ pub struct TerminalView {
     type_back: Option<(String, Instant)>,
     #[cfg(unix)]
     process: (i32, std::fs::File),
+    /// Stops the shell when the view goes.
+    hangup: Hangup,
     _events: Task<()>,
     _subscriptions: [Subscription; 3],
 }
@@ -288,12 +330,41 @@ struct FindBar {
     /// scrollback, and a column, to find it again once output has moved
     /// the matches. Scrolling the view doesn't change it.
     anchor: Option<(i64, usize)>,
-    /// Reading the matches again after new output, soon.
+    /// How much was scrolled back when the matches were read. They're lines
+    /// from the top of the screen, so they've moved up by what more is now.
+    history: usize,
+    /// Reading the matches again, soon or now.
     rerun: Option<Task<()>>,
+    /// It has got to searching, so output from here on isn't in it.
+    searching: bool,
+    /// Output has arrived that no search will see: the terminal is off
+    /// screen, where the matches aren't read again until it's drawn, or a
+    /// search was under way.
+    stale: bool,
+    /// The text was laid out again at a new width, so the matches aren't
+    /// where they were. None are drawn until they're read again.
+    reflowed: bool,
     _events: Subscription,
 }
 
-/// A shell running in a PTY, before it has a view.
+impl FindBar {
+    /// Takes what a search found as the matches to draw.
+    fn show(&mut self, found: find::Found) {
+        self.matches = found.matches;
+        self.history = found.history;
+        self.reflowed = false;
+    }
+
+    /// How many lines the text has moved since the matches were read, less
+    /// than 0 for up. Once the scrollback is full it can't be told, and the
+    /// matches are off until they're read again.
+    fn moved<T>(&self, term: &Term<T>) -> i32 {
+        self.history as i32 - term.history_size() as i32
+    }
+}
+
+/// A shell running in a PTY, before it has a view. Dropping it, or the
+/// view made from it, hangs up on the shell (see [`Hangup`]).
 pub struct Spawned {
     term: Arc<FairMutex<Term<EventProxy>>>,
     sender: EventLoopSender,
@@ -302,12 +373,104 @@ pub struct Spawned {
     #[cfg(unix)]
     process: (i32, std::fs::File),
     history: Option<ShellHistory>,
+    hangup: Hangup,
 }
 
 impl Spawned {
+    /// Hangs up on the shell. The same as dropping it, said out loud.
     pub fn stop(self) {
-        let _ = self.sender.send(Msg::Shutdown);
+        drop(self);
     }
+}
+
+/// The PTY thread, which hands back the PTY when it stops.
+#[cfg(unix)]
+type PtyThread = std::thread::JoinHandle<(
+    EventLoop<tty::Pty, EventProxy>,
+    alacritty_terminal::event_loop::State,
+)>;
+
+/// Stops a shell when it's dropped. Whatever owns the shell, a [`Spawned`]
+/// or the view made from it, holds one, so no path can forget to stop it,
+/// and since it moves from one to the other it stops the shell once.
+///
+/// The PTY thread stops on `Shutdown`, and dropping the PTY sends the shell
+/// SIGHUP and then waits for it, for ever if the shell ignores SIGHUP. So
+/// on Unix the PTY is dropped here, on a thread of its own, once the shell
+/// has had [`HANGUP_GRACE`] to go; one still running then is killed with
+/// its process group.
+struct Hangup {
+    sender: EventLoopSender,
+    #[cfg(unix)]
+    pty: Option<(PtyThread, i32, Arc<AtomicBool>)>,
+    /// Dropped once the shell is gone, for [`TerminalView::watch_shell`].
+    #[cfg(unix)]
+    gone: Option<std::sync::mpsc::Sender<()>>,
+}
+
+/// Hears when a terminal's shell is gone, after the terminal is dropped.
+pub struct ShellGone(std::sync::mpsc::Receiver<()>);
+
+/// Waits until `shells`, whose terminals have been dropped, are gone, or
+/// have had the time a shell gets to go.
+pub fn wait_until_gone(shells: Vec<ShellGone>) {
+    let until = Instant::now() + HANGUP_GRACE + Duration::from_secs(1);
+    for shell in shells {
+        let _ = shell
+            .0
+            .recv_timeout(until.saturating_duration_since(Instant::now()));
+    }
+}
+
+/// How long a shell gets to exit after SIGHUP before it's killed.
+const HANGUP_GRACE: Duration = Duration::from_secs(3);
+
+impl Drop for Hangup {
+    fn drop(&mut self) {
+        let _ = self.sender.send(Msg::Shutdown);
+        #[cfg(unix)]
+        if let Some((thread, shell, exited)) = self.pty.take() {
+            let gone = self.gone.take();
+            // If no thread can be had, the PTY thread drops the PTY itself,
+            // as it did before there was a deadline.
+            let _ = std::thread::Builder::new()
+                .name("shell hangup".into())
+                .spawn(move || {
+                    hang_up(thread, shell, &exited);
+                    drop(gone);
+                });
+        }
+    }
+}
+
+/// Waits for the PTY thread to stop, then hangs up on `shell`, kills its
+/// process group if it's still there after [`HANGUP_GRACE`], and drops the
+/// PTY, which reaps it.
+#[cfg(unix)]
+fn hang_up(thread: PtyThread, shell: i32, exited: &AtomicBool) {
+    // It stops as soon as it reads `Shutdown`, or has stopped already.
+    let Ok((pty, _)) = thread.join() else {
+        return;
+    };
+    // A shell the PTY thread saw exit was reaped there, so its id may be
+    // another process's by now: it gets no signal. Otherwise it hasn't been
+    // reaped, and only dropping `pty` below reaps it, so until then its id
+    // and its group's can't be anyone else's.
+    if !exited.load(Ordering::Acquire) {
+        // SAFETY: kill only sends a signal, to a process not yet reaped.
+        unsafe { libc::kill(shell, libc::SIGHUP) };
+        let deadline = Instant::now() + HANGUP_GRACE;
+        while Instant::now() < deadline && !crate::git::exited(shell) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !crate::git::exited(shell) {
+            // SAFETY: as above. The shell leads its own session, so its
+            // group is its own: jobs it started in other groups hear the
+            // hangup from the terminal instead.
+            unsafe { libc::killpg(shell, libc::SIGKILL) };
+        }
+    }
+    drop(pty);
 }
 
 /// Starts the user's login shell in `cwd`. This is separate from creating
@@ -360,9 +523,11 @@ fn spawn_with(
 
     let (events_tx, events) = mpsc::unbounded();
     let replies = Arc::new(AtomicUsize::new(0));
+    let exited = Arc::new(AtomicBool::new(false));
     let proxy = EventProxy {
         events: events_tx,
         replies: replies.clone(),
+        exited: exited.clone(),
     };
     let grid = GridSize { cols: 80, rows: 24 };
     let mut term = Term::new(TermConfig::default(), &grid, proxy.clone());
@@ -418,7 +583,16 @@ fn spawn_with(
 
     let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
     let sender = event_loop.channel();
-    event_loop.spawn();
+    let thread = event_loop.spawn();
+    #[cfg(not(unix))]
+    drop((thread, exited));
+    let hangup = Hangup {
+        sender: sender.clone(),
+        #[cfg(unix)]
+        pty: Some((thread, process.0, exited)),
+        #[cfg(unix)]
+        gone: None,
+    };
 
     Ok(Spawned {
         term,
@@ -428,6 +602,7 @@ fn spawn_with(
         #[cfg(unix)]
         process,
         history,
+        hangup,
     })
 }
 
@@ -441,6 +616,7 @@ impl TerminalView {
             #[cfg(unix)]
             process,
             history,
+            hangup,
         } = spawned;
 
         let events = cx.spawn(async move |this, cx| {
@@ -450,6 +626,7 @@ impl TerminalView {
                 while let Ok(event) = events.try_recv() {
                     batch.push(event);
                 }
+                last_clipboard_write_only(&mut batch);
                 let updated = this.update(cx, |this, cx| {
                     for event in batch {
                         this.handle_event(event, cx);
@@ -486,6 +663,8 @@ impl TerminalView {
             layout: Rc::default(),
             scroll_remainder: px(0.),
             selecting: false,
+            drag_at: Point::default(),
+            drag_scroll: None,
             marked_text: None,
             marked_selection: None,
             mouse_buttons: Vec::new(),
@@ -500,9 +679,23 @@ impl TerminalView {
             type_back: None,
             #[cfg(unix)]
             process,
+            hangup,
             _events: events,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// For waiting until the shell is gone once this view is dropped, which
+    /// only starts it going. `None` where that can't be told.
+    pub fn watch_shell(&mut self) -> Option<ShellGone> {
+        #[cfg(unix)]
+        {
+            let (send, receive) = std::sync::mpsc::channel();
+            self.hangup.gone = Some(send);
+            Some(ShellGone(receive))
+        }
+        #[cfg(not(unix))]
+        None
     }
 
     /// The title the running program set, if any. Claude Code and many
@@ -706,7 +899,7 @@ impl TerminalView {
                 let input = cx.new(|cx| TextInput::new("Find", cx).compact());
                 let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
                     match event {
-                        TextInputEvent::Changed => this.find_again(true, cx),
+                        TextInputEvent::Changed => this.find_query(cx),
                         // Up, to older output, as other terminals do.
                         TextInputEvent::Submit => this.find_step(true, cx),
                         TextInputEvent::Cancel => this.close_find(window, cx),
@@ -717,7 +910,11 @@ impl TerminalView {
                     matches: Vec::new(),
                     current: None,
                     anchor: None,
+                    history: 0,
                     rerun: None,
+                    searching: false,
+                    stale: false,
+                    reflowed: false,
                     _events: events,
                 });
                 input
@@ -725,7 +922,7 @@ impl TerminalView {
         };
         if let Some(text) = selected {
             input.update(cx, |input, cx| input.set_text(text, cx));
-            self.find_again(true, cx);
+            self.find_query(cx);
         }
         input.update(cx, |input, cx| {
             let len = input.text().len();
@@ -743,32 +940,24 @@ impl TerminalView {
         }
     }
 
-    /// Reads the matches again: for a new query (`fresh`), starting from
-    /// the screen; after new output, keeping the match it was on.
-    fn find_again(&mut self, fresh: bool, cx: &mut Context<Self>) {
+    /// Finds a new query, starting from the screen. Done at once, so Enter
+    /// right after typing steps through what was typed.
+    fn find_query(&mut self, cx: &mut Context<Self>) {
         let Some(bar) = self.find.as_mut() else {
             return;
         };
         let query = bar.input.read(cx).text().to_string();
         let term = self.term.lock();
-        bar.matches = find::matches(&term, &query);
-        let offset = term.grid().display_offset() as i32;
-        let history = term.history_size() as i64;
-        bar.current = if fresh {
-            find::first_shown(&bar.matches, term.screen_lines() as i32 - 1 - offset)
-        } else {
-            bar.anchor.and_then(|(line, col)| {
-                // As a row on screen, which `nearest` measures in.
-                let row = (line - history) as i32 + offset;
-                find::nearest(&bar.matches, offset, (row, col))
-            })
-        };
+        let found = find::search(&term, &query);
+        let bottom = term.screen_lines() as i32 - 1 - term.grid().display_offset() as i32;
         drop(term);
-        if fresh {
-            self.show_current();
-        } else {
-            self.anchor_current();
-        }
+        bar.current = find::first_shown(&found.matches, bottom);
+        // One under way is for the query before.
+        bar.rerun = None;
+        bar.searching = false;
+        bar.stale = false;
+        bar.show(found);
+        self.show_current();
         cx.notify();
     }
 
@@ -790,7 +979,7 @@ impl TerminalView {
         if let Some(found) = bar.current.and_then(|ix| bar.matches.get(ix)) {
             let mut term = self.term.lock();
             let offset = term.grid().display_offset();
-            let line = found.start().line.0;
+            let line = found.start().line.0 + bar.moved(&term);
             if let Some(wanted) =
                 find::offset_showing(line, term.screen_lines(), offset, term.history_size())
             {
@@ -801,34 +990,94 @@ impl TerminalView {
     }
 
     fn anchor_current(&mut self) {
-        let history = self.term.lock().history_size() as i64;
         if let Some(bar) = self.find.as_mut() {
             bar.anchor = bar.current.and_then(|ix| bar.matches.get(ix)).map(|found| {
                 (
-                    found.start().line.0 as i64 + history,
+                    found.start().line.0 as i64 + bar.history as i64,
                     found.start().column.0,
                 )
             });
         }
     }
 
-    /// After new output, reads the matches again once it pauses a moment.
+    /// After new output, reads the matches again a moment later, at most
+    /// once per [`find::RERUN`]. A terminal off screen, such as an agent's
+    /// in another worktree, only notes that its matches are stale.
     fn find_after_output(&mut self, cx: &mut Context<Self>) {
+        let on_screen = self.on_screen;
         let Some(bar) = self.find.as_mut() else {
             return;
         };
-        if bar.rerun.is_some() || bar.input.read(cx).text().is_empty() {
+        if bar.input.read(cx).text().is_empty() {
             return;
         }
-        bar.rerun = Some(cx.spawn(async move |this, cx| {
+        if !on_screen || bar.searching {
+            bar.stale = true;
+        } else if bar.rerun.is_none() {
+            self.find_soon(cx);
+        }
+    }
+
+    /// The text was laid out again at a new width: the matches are read
+    /// again once it holds still, as each step of a window being resized
+    /// lays it out again.
+    fn find_after_reflow(&mut self, cx: &mut Context<Self>) {
+        if let Some(bar) = self.find.as_mut() {
+            bar.reflowed = true;
+            self.find_soon(cx);
+        }
+    }
+
+    /// Reads the matches again [`find::RERUN`] from now, in place of any
+    /// search under way, keeping the match it was on. The search is done in
+    /// the background, on a copy, as it reads the whole scrollback.
+    fn find_soon(&mut self, cx: &mut Context<Self>) {
+        let rerun = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(find::RERUN).await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(bar) = this.find.as_mut() {
+            let started = this.update(cx, |this, cx| {
+                let on_screen = this.on_screen;
+                let bar = this.find.as_mut()?;
+                if !on_screen {
                     bar.rerun = None;
+                    bar.stale = true;
+                    return None;
                 }
-                this.find_again(false, cx);
+                bar.searching = true;
+                bar.stale = false;
+                Some((this.term.clone(), bar.input.read(cx).text().to_string()))
             });
-        }));
+            let Ok(Some((term, query))) = started else {
+                return;
+            };
+            let found = cx
+                .background_spawn(async move {
+                    let copy = find::copy(&term.lock());
+                    find::search(&copy, &query)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(bar) = this.find.as_mut() else {
+                    return;
+                };
+                bar.rerun = None;
+                bar.searching = false;
+                bar.current = bar.anchor.and_then(|(line, col)| {
+                    let line = (line - found.history as i64) as i32;
+                    find::nearest(&found.matches, 0, (line, col))
+                });
+                bar.show(found);
+                let missed = bar.stale;
+                this.anchor_current();
+                if missed {
+                    this.find_after_output(cx);
+                }
+                cx.notify();
+            });
+        });
+        if let Some(bar) = self.find.as_mut() {
+            bar.searching = false;
+            bar.rerun = Some(rerun);
+        }
     }
 
     /// The matches on screen, and whether each is the current one.
@@ -836,14 +1085,18 @@ impl TerminalView {
         let Some(bar) = &self.find else {
             return Vec::new();
         };
+        if bar.reflowed {
+            return Vec::new();
+        }
         let term = self.term.lock();
-        let top = -(term.grid().display_offset() as i32);
+        let moved = bar.moved(&term);
+        let top = -(term.grid().display_offset() as i32) - moved;
         let bottom = top + term.screen_lines() as i32 - 1;
         bar.matches
             .iter()
             .enumerate()
             .filter(|(_, m)| m.end().line.0 >= top && m.start().line.0 <= bottom)
-            .map(|(ix, m)| (m.clone(), bar.current == Some(ix)))
+            .map(|(ix, m)| (find::moved(m, moved), bar.current == Some(ix)))
             .collect()
     }
 
@@ -959,7 +1212,7 @@ impl TerminalView {
     pub fn type_find(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(bar) = &self.find {
             bar.input.update(cx, |input, cx| input.set_text(text, cx));
-            self.find_again(true, cx);
+            self.find_query(cx);
         }
     }
 
@@ -1043,13 +1296,9 @@ impl TerminalView {
             // does, gives the terminal its own name back, not a blank tab.
             TermEvent::Title(title) => {
                 let title = title.trim();
-                self.title = (!title.is_empty()).then(|| title.to_string().into());
-                cx.notify();
+                self.set_title((!title.is_empty()).then(|| title.to_string().into()), cx);
             }
-            TermEvent::ResetTitle => {
-                self.title = None;
-                cx.notify();
-            }
+            TermEvent::ResetTitle => self.set_title(None, cx),
             TermEvent::Bell => cx.emit(TerminalEvent::Bell),
             // Replies to programs that ask the terminal a question, such as
             // where the cursor is. Some programs wait for the answer.
@@ -1086,6 +1335,15 @@ impl TerminalView {
                 }
             }
             TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {}
+        }
+    }
+
+    /// Redraws only for a new title: shells and agents set the same one
+    /// at every prompt or step.
+    fn set_title(&mut self, title: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.title != title {
+            self.title = title;
+            cx.notify();
         }
     }
 
@@ -1388,18 +1646,23 @@ impl TerminalView {
         };
         self.term.lock().selection = Some(Selection::new(kind, point, side));
         self.selecting = true;
+        self.drag_at = event.position;
+        self.drag_scroll = None;
         cx.notify();
     }
 
+    /// Movement over the terminal, reported to a program that has the
+    /// mouse. A selection's drag is [`Self::on_drag`].
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
         _window: &mut Window,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) {
-        if !self.selecting
-            && let Some(mode) = self.program_has_mouse(&event.modifiers)
-        {
+        if self.selecting {
+            return;
+        }
+        if let Some(mode) = self.program_has_mouse(&event.modifiers) {
             let cell = self.cell_at(event.position);
             if self.mouse_cell != Some(cell) {
                 self.mouse_cell = Some(cell);
@@ -1412,14 +1675,76 @@ impl TerminalView {
                     mode,
                 );
             }
+        }
+    }
+
+    /// Movement anywhere while selecting, inside the window or out of it:
+    /// the selection follows the mouse, and past the top or bottom the
+    /// terminal scrolls, for as long as the mouse stays there.
+    fn on_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.selecting {
             return;
         }
-        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+        // The release went somewhere else, such as a menu that tracked
+        // the mouse: the selection ends here rather than stay stuck.
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_selection(cx);
             return;
         }
-        let (point, side) = self.grid_point(event.position);
+        self.drag_at = event.position;
+        self.extend_selection();
+        if self.layout.get().drag_scroll(self.drag_at.y) == 0 {
+            self.drag_scroll = None;
+        } else if self.drag_scroll.is_none() {
+            self.drag_scroll = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(DRAG_SCROLL_EVERY).await;
+                    let more = this.update(cx, |this, cx| this.drag_scroll_step(cx));
+                    if !more.unwrap_or(false) {
+                        break;
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    /// One step of scrolling a selection dragged past the top or bottom.
+    /// Says whether to go on: not once the mouse is back over the text,
+    /// the button is up, the selection was cleared, or the terminal isn't
+    /// shown.
+    fn drag_scroll_step(&mut self, cx: &mut Context<Self>) -> bool {
+        let lines = self.layout.get().drag_scroll(self.drag_at.y);
+        let mut term = self.term.lock();
+        if !self.selecting || !self.on_screen || lines == 0 || term.selection.is_none() {
+            drop(term);
+            self.drag_scroll = None;
+            return false;
+        }
+        term.scroll_display(Scroll::Delta(lines));
+        drop(term);
+        self.extend_selection();
+        cx.notify();
+        true
+    }
+
+    /// Moves the selection's moving end to the cell under the mouse, or
+    /// the nearest one on screen when the mouse is outside.
+    fn extend_selection(&mut self) {
+        let (point, side) = self.grid_point(self.drag_at);
         if let Some(selection) = self.term.lock().selection.as_mut() {
             selection.update(point, side);
+        }
+    }
+
+    /// The left button is up: the selection is made, or dropped if it's
+    /// empty, as after a plain click.
+    fn end_selection(&mut self, cx: &mut Context<Self>) {
+        self.selecting = false;
+        self.drag_scroll = None;
+        let mut term = self.term.lock();
+        if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
+            term.selection = None;
         }
         cx.notify();
     }
@@ -1441,12 +1766,10 @@ impl TerminalView {
             );
             return;
         }
-        self.selecting = false;
-        let mut term = self.term.lock();
-        if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
-            term.selection = None;
+        // Only the left button selects; another's release leaves its drag.
+        if event.button == MouseButton::Left {
+            self.end_selection(cx);
         }
-        cx.notify();
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1494,6 +1817,13 @@ impl TerminalView {
             self.write(key.repeat(lines.unsigned_abs() as usize).into_bytes());
         } else {
             term.scroll_display(Scroll::Delta(lines));
+            drop(term);
+            // Scrolling while selecting takes the selection along, to
+            // the cell now under the mouse.
+            if self.selecting {
+                self.drag_at = event.position;
+                self.extend_selection();
+            }
         }
         cx.notify();
     }
@@ -1627,6 +1957,22 @@ impl EntityInputHandler for TerminalView {
     }
 }
 
+/// Drops every clipboard write (OSC 52) in `batch` but the last: each
+/// would replace the one before, and a program writing many in a burst
+/// would otherwise make the system clipboard take every one.
+fn last_clipboard_write_only(batch: &mut Vec<TermEvent>) {
+    let is_write = |event: &TermEvent| matches!(event, TermEvent::ClipboardStore(..));
+    let Some(last) = batch.iter().rposition(is_write) else {
+        return;
+    };
+    let mut ix = 0;
+    batch.retain(|event| {
+        let keep = ix >= last || !is_write(event);
+        ix += 1;
+        keep
+    });
+}
+
 /// The button a program hears about for one GPUI reports.
 fn mouse_button(button: MouseButton) -> Option<mouse::Button> {
     match button {
@@ -1706,13 +2052,6 @@ fn background_job(shell: i32, terminal: Option<(u64, u64)>) -> bool {
             None => true,
         }
     })
-}
-
-impl Drop for TerminalView {
-    fn drop(&mut self) {
-        // Stops the PTY thread, which hangs up on the shell.
-        let _ = self.sender.send(Msg::Shutdown);
-    }
 }
 
 /// The user's shell: `SHELL`, or the system's usual one.
@@ -1859,6 +2198,10 @@ fn shell_quote(path: &Path) -> Option<Vec<u8>> {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Shown again after output arrived off screen.
+        if self.find.as_ref().is_some_and(|bar| bar.stale) {
+            self.find_after_output(cx);
+        }
         let term = self.term.clone();
         let sender = self.sender.clone();
         let layout = self.layout.clone();
@@ -1920,15 +2263,22 @@ impl Render for TerminalView {
                         if resized {
                             cx.defer(move |cx| {
                                 let _ = refind.update(cx, |view, cx| {
-                                    if view.find.is_some() {
-                                        view.find_again(false, cx);
-                                    }
+                                    view.find_after_reflow(cx);
                                 });
                             });
                         }
                         frame
                     },
                     move |bounds, frame, window, cx| {
+                        // A selection's drag is followed wherever the mouse
+                        // goes, over other views or out of the window, which
+                        // the terminal's own handlers don't hear about.
+                        let dragged = view.downgrade();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let _ = dragged.update(cx, |view, cx| view.on_drag(event, cx));
+                            }
+                        });
                         // Typed text and input methods reach the terminal
                         // through this, while it has focus.
                         window.handle_input(
@@ -1969,9 +2319,25 @@ fn prepare_frame(
         .unwrap_or(px(8.));
     let line_height = (font_size * LINE_HEIGHT).round();
     let origin = bounds.origin + point(px(PADDING), px(PADDING / 2.));
-    let cols = (((bounds.size.width - px(PADDING * 2.)) / cell_width).floor() as usize).max(2);
-    let rows = (((bounds.size.height - px(PADDING)) / line_height).floor() as usize).max(1);
+    let fits_cols = ((bounds.size.width - px(PADDING * 2.)) / cell_width).floor() as usize;
+    let fits_rows = ((bounds.size.height - px(PADDING)) / line_height).floor() as usize;
 
+    let mut term = term.lock();
+    // A canvas squeezed to almost nothing, for a moment in a layout, would
+    // reflow the text to a few columns, and alacritty drops for good the
+    // scrollback that no longer fits. The grid keeps its size instead, and
+    // what doesn't fit is clipped. Each way on its own: in a narrow canvas
+    // the rows still follow its height, or the prompt could be below it.
+    let cols = if fits_cols >= MIN_COLS {
+        fits_cols
+    } else {
+        term.columns()
+    };
+    let rows = if fits_rows >= MIN_ROWS {
+        fits_rows
+    } else {
+        term.screen_lines()
+    };
     let layout = Layout {
         origin,
         cell_width,
@@ -1980,8 +2346,6 @@ fn prepare_frame(
         rows,
     };
     let previous = layout_cell.replace(layout);
-
-    let mut term = term.lock();
     let resized = previous.cols != cols || previous.rows != rows;
     if resized {
         term.resize(GridSize { cols, rows });
@@ -2035,6 +2399,7 @@ fn prepare_frame(
     let mut shapes = Vec::new();
     let mut batches: Vec<Batch> = Vec::new();
     let mut open: Option<Batch> = None;
+    let mut next_match = 0;
 
     for indexed in content.display_iter {
         let Some(at) = term::point_to_viewport(content.display_offset, indexed.point) else {
@@ -2067,8 +2432,8 @@ fn prepare_frame(
         }
         let mut bg = (bg != default_bg).then(|| colors::to_hsla(bg));
         let mut fg = colors::to_hsla(fg);
-        if let Some((_, current)) = found.iter().find(|(m, _)| m.contains(&indexed.point)) {
-            bg = Some(if *current {
+        if let Some(current) = match_at(found, &mut next_match, indexed.point) {
+            bg = Some(if current {
                 theme::terminal_find_current()
             } else {
                 theme::terminal_find_match()
@@ -2246,7 +2611,31 @@ fn prepare_frame(
     (frame, resized)
 }
 
+/// Whether `point` is in one of `found`'s matches, and if so whether that's
+/// the current one. Matches don't overlap and are in order, as the cells of
+/// a frame are, so `next`, the first match that may still be ahead, only
+/// moves forward: a frame costs one pass over its cells and its matches.
+fn match_at(found: &[(find::Match, bool)], next: &mut usize, point: GridPoint) -> Option<bool> {
+    while let Some((found, _)) = found.get(*next)
+        && *found.end() < point
+    {
+        *next += 1;
+    }
+    found
+        .get(*next)
+        .filter(|(found, _)| found.contains(&point))
+        .map(|(_, current)| *current)
+}
+
 fn paint_frame(frame: Frame, window: &mut Window, cx: &mut App) {
+    // A grid kept larger than its canvas (see `MIN_COLS`) is cut off at it.
+    let mask = ContentMask {
+        bounds: frame.background.0,
+    };
+    window.with_content_mask(Some(mask), |window| paint_frame_contents(frame, window, cx));
+}
+
+fn paint_frame_contents(frame: Frame, window: &mut Window, cx: &mut App) {
     let (bounds, background) = frame.background;
     window.paint_quad(fill(bounds, background));
     for (bounds, color) in frame.backgrounds {
@@ -2905,6 +3294,409 @@ mod tests {
             view.update(&mut cx, |view, cx| view.running_to_save(cx)),
             None
         );
+    }
+
+    /// Writes `text` into the terminal as if its program printed it.
+    fn feed(view: &Entity<TerminalView>, cx: &VisualTestContext, text: &str) {
+        let term = view.read_with(cx, |view, _| view.term.clone());
+        let mut term = term.lock();
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *term, text.as_bytes());
+    }
+
+    /// A terminal whose program prints nothing, holding `lines` lines,
+    /// most of them scrolled back.
+    async fn scrolled_terminal(
+        cx: &mut TestAppContext,
+        lines: usize,
+    ) -> (Entity<TerminalView>, VisualTestContext) {
+        let (view, cx) = open_shell(cx, "/bin/cat", &[]).await;
+        cx.run_until_parked();
+        let text: String = (0..lines).map(|n| format!("line {n}\r\n")).collect();
+        feed(&view, &cx, &text);
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn selection_range(term: &FairMutex<Term<EventProxy>>) -> Option<(GridPoint, GridPoint)> {
+        let term = term.lock();
+        let range = term.selection.as_ref()?.to_range(&*term)?;
+        Some((range.start, range.end))
+    }
+
+    #[test]
+    fn a_drag_scrolls_faster_further_out() {
+        let layout = Layout {
+            origin: point(px(0.), px(10.)),
+            cell_width: px(8.),
+            line_height: px(20.),
+            cols: 80,
+            rows: 10,
+        };
+        // Over the text: no scrolling.
+        assert_eq!(layout.drag_scroll(px(10.)), 0);
+        assert_eq!(layout.drag_scroll(px(209.)), 0);
+        // Above it, back; one more line per line's height out.
+        assert_eq!(layout.drag_scroll(px(9.)), 1);
+        assert_eq!(layout.drag_scroll(px(-31.)), 3);
+        // Below it, forward, at most a screen at a time.
+        assert_eq!(layout.drag_scroll(px(210.)), -1);
+        assert_eq!(layout.drag_scroll(px(10_000.)), -10);
+    }
+
+    #[gpui::test]
+    async fn a_selection_dragged_past_the_edges_scrolls(cx: &mut TestAppContext) {
+        let (view, mut cx) = scrolled_terminal(cx, 300).await;
+        let term = view.read_with(&cx, |view, _| view.term.clone());
+        let layout = view.read_with(&cx, |view, _| view.layout.get());
+        assert!(layout.rows > 5, "{}", layout.rows);
+        let cell = |col: f32, row: f32| {
+            point(
+                layout.origin.x + layout.cell_width * col,
+                layout.origin.y + layout.line_height * row,
+            )
+        };
+        let none = Modifiers::default();
+        let offset = || term.lock().grid().display_offset();
+        let step = |cx: &mut VisualTestContext, steps: usize| {
+            for _ in 0..steps {
+                cx.executor().advance_clock(DRAG_SCROLL_EVERY);
+                cx.run_until_parked();
+            }
+        };
+
+        // Out of the window, above it: scrolling goes on while the button
+        // is held there, and the selection reaches the top line shown.
+        cx.simulate_mouse_down(cell(2.5, 3.5), MouseButton::Left, none);
+        let above = point(cell(2.5, 0.).x, px(-30.));
+        cx.simulate_mouse_move(above, MouseButton::Left, none);
+        step(&mut cx, 5);
+        let scrolled = offset();
+        assert!(scrolled >= 5, "scrolled {scrolled}");
+        let (start, _) = selection_range(&term).unwrap();
+        assert_eq!(start.line.0, -(scrolled as i32));
+        step(&mut cx, 5);
+        assert!(offset() > scrolled, "stopped at {scrolled}");
+
+        // Below the text, it scrolls forward again.
+        let below = point(cell(2.5, 0.).x, cell(0., layout.rows as f32).y + px(5.));
+        let before = offset();
+        cx.simulate_mouse_move(below, MouseButton::Left, none);
+        step(&mut cx, 3);
+        assert!(offset() < before, "{} not under {before}", offset());
+
+        // Released out of the window: the selection is made and scrolling
+        // stops.
+        cx.simulate_mouse_up(above, MouseButton::Left, none);
+        assert!(!view.read_with(&cx, |view, _| view.selecting));
+        let released = offset();
+        step(&mut cx, 5);
+        assert_eq!(offset(), released);
+        let text = term.lock().selection_to_string().unwrap_or_default();
+        assert!(text.lines().count() > 3, "{text}");
+    }
+
+    #[gpui::test]
+    async fn the_wheel_takes_a_selection_along(cx: &mut TestAppContext) {
+        let (view, mut cx) = scrolled_terminal(cx, 300).await;
+        let term = view.read_with(&cx, |view, _| view.term.clone());
+        let layout = view.read_with(&cx, |view, _| view.layout.get());
+        let cell = |col: f32, row: f32| {
+            point(
+                layout.origin.x + layout.cell_width * col,
+                layout.origin.y + layout.line_height * row,
+            )
+        };
+        let none = Modifiers::default();
+        cx.simulate_mouse_down(cell(2.5, 4.5), MouseButton::Left, none);
+        cx.simulate_mouse_move(cell(4.5, 2.5), MouseButton::Left, none);
+        cx.simulate_event(ScrollEvent {
+            position: cell(4.5, 2.5),
+            delta: gpui::ScrollDelta::Lines(point(0., 10.)),
+            ..Default::default()
+        });
+        assert_eq!(term.lock().grid().display_offset(), 10);
+        // The moving end is the cell under the mouse now, ten lines back.
+        let (start, end) = selection_range(&term).unwrap();
+        assert_eq!(start.line.0, 2 - 10);
+        assert_eq!(end.line.0, 4);
+        cx.simulate_mouse_up(cell(4.5, 2.5), MouseButton::Left, none);
+        assert!(!view.read_with(&cx, |view, _| view.selecting));
+    }
+
+    #[gpui::test]
+    async fn a_tiny_canvas_keeps_the_grid_and_its_scrollback(cx: &mut TestAppContext) {
+        let (view, cx) = scrolled_terminal(cx, 300).await;
+        let term = view.read_with(&cx, |view, _| view.term.clone());
+        let before = view.read_with(&cx, |view, _| view.grid_size());
+        let history = term.lock().history_size();
+        cx.simulate_resize(size(px(60.), px(30.)));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(&cx, |view, _| view.grid_size()), before);
+        assert_eq!(term.lock().columns(), before.0);
+        assert_eq!(term.lock().history_size(), history);
+    }
+
+    /// Too narrow to lay the text out again, the rows didn't follow the
+    /// height either, so the last lines, the prompt's, were cut off.
+    #[gpui::test]
+    async fn a_narrow_canvas_still_follows_the_height(cx: &mut TestAppContext) {
+        let (view, cx) = scrolled_terminal(cx, 300).await;
+        let grid = |cx: &VisualTestContext| view.read_with(cx, |view, _| view.grid_size());
+        let (cols, rows) = grid(&cx);
+        cx.simulate_resize(size(px(60.), px(200.)));
+        cx.run_until_parked();
+        let (narrow_cols, narrow_rows) = grid(&cx);
+        assert_eq!(narrow_cols, cols);
+        assert!(
+            (MIN_ROWS..rows).contains(&narrow_rows),
+            "{narrow_rows} of {rows}"
+        );
+        let line = (px(FONT_SIZE) * LINE_HEIGHT).round();
+        assert!(line * narrow_rows as f32 <= px(200.));
+    }
+
+    /// Searching again after output held up the UI, so it's done in the
+    /// background; what comes while it's under way must still be found.
+    #[gpui::test]
+    async fn output_during_a_search_is_searched_too(cx: &mut TestAppContext) {
+        let (view, mut cx) = open_shell(cx, "/bin/cat", &[]).await;
+        cx.run_until_parked();
+        feed(&view, &cx, "match one\r\n");
+        view.update_in(&mut cx, |view, window, cx| {
+            view.open_find(window, cx);
+            view.type_find("match", cx);
+        });
+        let output = |view: &Entity<TerminalView>, cx: &mut VisualTestContext, text: &str| {
+            feed(view, cx, text);
+            view.update(cx, |view, cx| view.handle_event(TermEvent::Wakeup, cx));
+        };
+        let count = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| view.find.as_ref().unwrap().matches.len())
+        };
+        output(&view, &mut cx, "match two\r\n");
+        // Not while the output is handled: a moment later, in the background.
+        cx.run_until_parked();
+        assert_eq!(count(&cx), 1);
+        // One task at a time, to stop with the search under way.
+        let executor = cx.executor();
+        let clock = executor.dispatcher().as_test().unwrap();
+        while !view.read_with(&cx, |view, _| view.find.as_ref().unwrap().searching) {
+            assert!(
+                executor.tick() || clock.advance_clock_to_next_timer(),
+                "no search started"
+            );
+        }
+        output(&view, &mut cx, "match three\r\n");
+        view.update(&mut cx, |view, _| {
+            assert!(view.find.as_ref().unwrap().stale);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(find::RERUN * 2);
+        cx.run_until_parked();
+        let (found, fresh) = view.read_with(&cx, |view, cx| view.find_matches(cx));
+        assert_eq!((found.len(), fresh), (3, true));
+    }
+
+    /// Matches are drawn where the text is now, between the output that
+    /// moves it and the search that finds it there.
+    #[gpui::test]
+    async fn matches_move_with_the_text_until_theyre_read_again(cx: &mut TestAppContext) {
+        let (view, mut cx) = open_shell(cx, "/bin/cat", &[]).await;
+        cx.run_until_parked();
+        feed(&view, &cx, "needle\r\n");
+        view.update_in(&mut cx, |view, window, cx| {
+            view.open_find(window, cx);
+            view.type_find("needle", cx);
+        });
+        let rows = view.read_with(&cx, |view, _| view.grid_size().1);
+        // Three more lines than fit: the match is scrolled back.
+        feed(&view, &cx, &"more\r\n".repeat(rows + 1));
+        view.read_with(&cx, |view, _| assert!(view.matches_on_screen().is_empty()));
+        view.update(&mut cx, |view, _| {
+            view.term.lock().scroll_display(Scroll::Top);
+            let shown = view.matches_on_screen();
+            let term = view.term.lock();
+            let fresh = find::matches(&term, "needle");
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].0, fresh[0]);
+        });
+    }
+
+    /// Dropping a terminal only starts its shell going, and one can write
+    /// on its way out.
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn a_dropped_terminals_shell_can_be_waited_for(cx: &mut TestAppContext) {
+        let script = "trap 'sleep 0.3; exit' HUP; echo ready; while :; do sleep 0.05; done";
+        let (view, mut cx) = open_shell(cx, "/bin/sh", &["-c", script]).await;
+        wait_for_screen(&view, &mut cx, "the trap", |screen| {
+            screen.contains("ready")
+        });
+        let (pid, gone) = view.update(&mut cx, |view, _| (view.process.0, view.watch_shell()));
+        let started = Instant::now();
+        // As the view does when it's dropped.
+        view.update(&mut cx, |view, _| {
+            let gone = view.hangup.gone.take();
+            let pty = view.hangup.pty.take();
+            drop(Hangup {
+                sender: view.hangup.sender.clone(),
+                pty,
+                gone,
+            });
+        });
+        wait_until_gone(gone.into_iter().collect());
+        // SAFETY: signal 0 only checks the process exists.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "it's still there");
+        assert!(started.elapsed() >= Duration::from_millis(250));
+    }
+
+    #[gpui::test]
+    async fn find_waits_while_the_terminal_is_off_screen(cx: &mut TestAppContext) {
+        let (view, mut cx) = open_shell(cx, "/bin/cat", &[]).await;
+        cx.run_until_parked();
+        feed(&view, &cx, "match one\r\n");
+        view.update_in(&mut cx, |view, window, cx| {
+            view.open_find(window, cx);
+            view.type_find("match", cx);
+        });
+        let rerun = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(find::RERUN * 2);
+            cx.run_until_parked();
+        };
+        // Off screen, output doesn't search the scrollback again.
+        view.update(&mut cx, |view, _| view.set_on_screen(false));
+        feed(&view, &cx, "match two\r\n");
+        view.update(&mut cx, |view, cx| view.handle_event(TermEvent::Wakeup, cx));
+        rerun(&mut cx);
+        let (found, fresh) = view.read_with(&cx, |view, cx| view.find_matches(cx));
+        assert_eq!((found.len(), fresh), (1, false));
+        // Shown again, it does, once.
+        view.update(&mut cx, |view, cx| {
+            view.set_on_screen(true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        rerun(&mut cx);
+        let (found, fresh) = view.read_with(&cx, |view, cx| view.find_matches(cx));
+        assert_eq!((found.len(), fresh), (2, true));
+    }
+
+    #[test]
+    fn matches_are_found_in_one_pass() {
+        use alacritty_terminal::index::Line;
+        let p = |line: i32, col: usize| GridPoint::new(Line(line), Column(col));
+        let found = vec![
+            (p(-1, 3)..=p(0, 1), false),
+            (p(0, 4)..=p(0, 4), true),
+            (p(2, 0)..=p(2, 5), false),
+        ];
+        let mut next = 0;
+        for line in -2..4 {
+            for col in 0..8 {
+                let point = p(line, col);
+                let each = found
+                    .iter()
+                    .find(|(m, _)| m.contains(&point))
+                    .map(|(_, current)| *current);
+                assert_eq!(match_at(&found, &mut next, point), each, "{point:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_last_clipboard_write_is_made() {
+        use alacritty_terminal::term::ClipboardType;
+        let store = |text: &str| TermEvent::ClipboardStore(ClipboardType::Clipboard, text.into());
+        let mut batch = vec![store("a"), TermEvent::Wakeup, store("b"), TermEvent::Bell];
+        last_clipboard_write_only(&mut batch);
+        let stored: Vec<&str> = batch
+            .iter()
+            .filter_map(|event| match event {
+                TermEvent::ClipboardStore(_, text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stored, ["b"]);
+        assert_eq!(batch.len(), 3);
+    }
+
+    #[gpui::test]
+    async fn an_unchanged_title_doesnt_redraw(cx: &mut TestAppContext) {
+        let (view, mut cx) = open_shell(cx, "/bin/cat", &[]).await;
+        cx.run_until_parked();
+        let notified = Rc::new(Cell::new(0));
+        let count = notified.clone();
+        cx.update(|_, cx| {
+            cx.observe(&view, move |_, _| count.set(count.get() + 1))
+                .detach()
+        });
+        let send = |cx: &mut VisualTestContext, event: TermEvent| {
+            view.update(cx, |view, cx| view.handle_event(event, cx));
+            cx.run_until_parked();
+        };
+        for _ in 0..3 {
+            send(&mut cx, TermEvent::Title("agent".into()));
+        }
+        assert_eq!(notified.get(), 1);
+        send(&mut cx, TermEvent::ResetTitle);
+        send(&mut cx, TermEvent::ResetTitle);
+        assert_eq!(notified.get(), 2);
+    }
+
+    /// Whether `pid` is gone, reaped, within `within`.
+    #[cfg(unix)]
+    fn gone_within(pid: i32, within: Duration) -> bool {
+        let started = Instant::now();
+        loop {
+            // SAFETY: signal 0 only checks the process exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return true;
+            }
+            if started.elapsed() > within {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A shell dropped before it got a view, without `stop`, still stops.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_shell_is_hung_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = spawn_shell(dir.path(), "/bin/sleep", &["30"]).unwrap();
+        let pid = shell.process.0;
+        drop(shell);
+        assert!(gone_within(pid, Duration::from_secs(10)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_ignores_hangups_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "trap '' HUP; echo ready; sleep 30; sleep 30";
+        let shell = spawn_shell(dir.path(), "/bin/sh", &["-c", script]).unwrap();
+        let pid = shell.process.0;
+        // Only once the trap is set does the shell ignore SIGHUP.
+        let started = Instant::now();
+        loop {
+            let term = shell.term.lock();
+            let row = &term.grid()[alacritty_terminal::index::Line(0)];
+            let text: String = (0..5).map(|c| row[Column(c)].c).collect();
+            drop(term);
+            if text == "ready" {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "{text:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(shell);
+        assert!(
+            !gone_within(pid, Duration::from_secs(1)),
+            "it ignores SIGHUP"
+        );
+        assert!(gone_within(pid, HANGUP_GRACE + Duration::from_secs(5)));
     }
 
     #[gpui::test]

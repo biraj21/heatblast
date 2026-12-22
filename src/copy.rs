@@ -7,7 +7,9 @@
 //! taken meanwhile, so a failed copy leaves nothing and can simply be tried
 //! again. Files are cloned where the disk can (APFS), which is instant and
 //! takes no space. Links inside a folder are copied as links, so a link
-//! loop can't copy forever, and folders keep their permissions.
+//! loop can't copy forever, and folders keep their permissions. What's
+//! copied is on the disk before it gets its name, and the name after, so a
+//! power cut can't leave an empty file under the new name.
 
 use std::fs;
 use std::io;
@@ -45,6 +47,81 @@ pub enum TopLink {
     Follow,
 }
 
+/// Many copies made together, such as a worktree's `.worktreeinclude`
+/// files. On its own each asks Git where to stage it and flushes the
+/// drive's cache twice, which takes 15 ms or so, over a minute for
+/// thousands. Here all are staged in one place, flushed once, and only then
+/// given their names, so what [`copy_new`] promises of one holds for each.
+pub struct Batch {
+    staging: tempfile::TempDir,
+    staged: usize,
+    flushed: bool,
+    /// The folders that got a name, whose lists are flushed at the end.
+    changed: std::collections::BTreeSet<std::path::PathBuf>,
+}
+
+/// A copy that has yet to get its name.
+pub struct Staged(std::path::PathBuf);
+
+impl Batch {
+    /// For copies that go in `folder` or below it.
+    pub fn new(folder: &Path) -> io::Result<Self> {
+        Ok(Self {
+            staging: crate::git::private_staging(folder, crate::git::Staging::Copy)?,
+            staged: 0,
+            flushed: false,
+            changed: Default::default(),
+        })
+    }
+
+    /// Copies `source` to where [`Self::place`] takes it from.
+    pub fn stage(&mut self, source: &Path, top: TopLink) -> io::Result<Staged> {
+        let metadata = match top {
+            TopLink::Keep => fs::symlink_metadata(source)?,
+            TopLink::Follow => fs::metadata(source)?,
+        };
+        let staged = self.staging.path().join(self.staged.to_string());
+        self.staged += 1;
+        self.flushed = false;
+        copy_tree(source, &staged, &metadata)?;
+        Ok(Staged(staged))
+    }
+
+    /// Gives a copy its name, unless something has it. Everything staged so
+    /// far is on the disk first.
+    pub fn place(&mut self, staged: Staged, target: &Path) -> Result<(), Failure> {
+        if !std::mem::replace(&mut self.flushed, true) {
+            crate::safe_write::sync_folder(self.staging.path());
+        }
+        match rename_new(&staged.0, target) {
+            // Below `folder`, but on another disk.
+            Err(Failure::Io(error)) if error.kind() == io::ErrorKind::CrossesDevices => {
+                copy_new(&staged.0, target, TopLink::Keep)
+            }
+            placed => {
+                placed?;
+                self.changed.extend(target.parent().map(Path::to_path_buf));
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        // The names, then the drive's cache, once, with the last.
+        let last = self.changed.pop_last();
+        for folder in &self.changed {
+            let _ = push_to_disk(folder);
+        }
+        if let Some(last) = last {
+            crate::safe_write::sync_folder(&last);
+        }
+        // Whatever wasn't placed.
+        discard(self.staging.path());
+    }
+}
+
 /// Copies `source` to `target`, which must not exist.
 pub fn copy_new(source: &Path, target: &Path, top: TopLink) -> Result<(), Failure> {
     let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
@@ -63,11 +140,46 @@ pub fn copy_new(source: &Path, target: &Path, top: TopLink) -> Result<(), Failur
     }
     let staged = staging.path().join(name);
     let copied = copy_tree(source, &staged, &metadata).map_err(Failure::from);
-    let placed = copied.and_then(|()| rename_new(&staged, target));
+    let placed = copied.and_then(|()| {
+        // Everything pushed to the disk by `copy_tree` reaches it before the
+        // rename can.
+        crate::safe_write::sync_folder(staging.path());
+        rename_new(&staged, target)
+    });
     if placed.is_err() {
         discard(staging.path());
+    } else {
+        crate::safe_write::sync_folder(parent);
     }
     placed
+}
+
+/// Hands what was written at `path` to the disk. A plain `fsync`: on macOS
+/// `sync_all` also flushes the drive's cache each time, which would make
+/// pasting a folder of thousands of files take minutes; the folder syncs
+/// around the rename do that once for the whole copy. A clone has no bytes
+/// to write, so it costs little.
+fn push_to_disk(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        // A copy of a file only its group can read can't be opened by its
+        // new owner; it's left to the system.
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        crate::safe_write::plain_flush(&file)
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows flushes only a handle that can write; a read-only file
+        // can't have one, and is left to the system.
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+            crate::safe_write::flush(&file)?;
+        }
+        Ok(())
+    }
 }
 
 fn copy_tree(source: &Path, target: &Path, metadata: &fs::Metadata) -> io::Result<()> {
@@ -86,12 +198,17 @@ fn copy_tree(source: &Path, target: &Path, metadata: &fs::Metadata) -> io::Resul
                 &fs::symlink_metadata(&path)?,
             )?;
         }
-        // Last, so a read-only folder can still be filled.
+        // Its names, then last its permissions, so a read-only folder can
+        // still be filled. A folder that can't be opened to sync is left
+        // to the system.
+        #[cfg(unix)]
+        let _ = push_to_disk(target);
         fs::set_permissions(target, metadata.permissions())
     } else if kind.is_file() {
         // Contents and permissions; on macOS a clone where the disk allows,
         // which works because `target` doesn't exist yet.
-        fs::copy(source, target).map(drop)
+        fs::copy(source, target)?;
+        push_to_disk(target)
     } else {
         // Reading a named pipe would wait for a writer forever.
         Err(io::Error::other(format!(
@@ -312,6 +429,41 @@ mod tests {
             .filter(|name| name.starts_with(".heatblast"))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_batch_gives_names_only_when_asked_and_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        fs::create_dir_all(from.join("folder")).unwrap();
+        fs::create_dir(&to).unwrap();
+        for name in ["a", "b", "c", "folder/d"] {
+            fs::write(from.join(name), name).unwrap();
+        }
+        let listed = |dir: &Path| {
+            let mut names: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let mut batch = Batch::new(&to).unwrap();
+        let mut stage = |name: &str| batch.stage(&from.join(name), TopLink::Keep).unwrap();
+        let (a, b, _never, folder) = (stage("a"), stage("b"), stage("c"), stage("folder"));
+        assert!(batch.stage(&from.join("missing"), TopLink::Keep).is_err());
+        assert!(!to.join("a").exists());
+        fs::write(to.join("b"), "mine").unwrap();
+        batch.place(a, &to.join("a")).unwrap();
+        assert!(matches!(batch.place(b, &to.join("b")), Err(Failure::Taken)));
+        batch.place(folder, &to.join("folder")).unwrap();
+        drop(batch);
+        // Nothing left of what had no name, or of the staging.
+        assert_eq!(listed(&to), ["a", "b", "folder"]);
+        assert_eq!(fs::read_to_string(to.join("a")).unwrap(), "a");
+        assert_eq!(fs::read_to_string(to.join("b")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(to.join("folder/d")).unwrap(), "folder/d");
+        assert_eq!(listed(dir.path()), ["from", "to"]);
     }
 
     #[cfg(unix)]

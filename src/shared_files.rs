@@ -29,6 +29,9 @@ pub struct SharedFile {
     pub path: String,
     #[serde(default, skip_serializing_if = "ShareMode::is_link")]
     pub mode: ShareMode,
+    /// Settings a newer Heatblast added, kept when this one saves.
+    #[serde(flatten)]
+    pub extra: crate::config::Extra,
 }
 
 /// How a file is shared. New ones are only ever linked; `Copy` is a setting
@@ -654,6 +657,7 @@ mod tests {
         let files = [SharedFile {
             path: ".env".into(),
             mode: ShareMode::Copy,
+            ..SharedFile::default()
         }];
         update_exclude(&repo, &files).unwrap();
         let worktree = git::tests::worktree_path(&repo, "feat");

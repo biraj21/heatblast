@@ -15,16 +15,70 @@ use serde::{Deserialize, Serialize};
 
 use crate::shared_files::SharedFile;
 
+/// Settings this copy doesn't know, written by a newer one (or one built
+/// from a branch), kept as they were so saving doesn't erase them: serde
+/// skips unknown fields when reading, and a save writes the whole file.
+pub type Extra = serde_json::Map<String, serde_json::Value>;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "ConfigFile", into = "ConfigFile")]
 pub struct Config {
     /// The file's shape. Files from before this field have the same shape
     /// as version 1, and read as 0.
-    #[serde(default)]
     pub version: u32,
-    #[serde(default)]
     pub projects: Vec<ProjectConfig>,
-    #[serde(default)]
     pub layout: Layout,
+    /// Unknown settings at the top level.
+    pub extra: Extra,
+    /// Unknown settings in `layout`, kept here so [`Layout`] stays `Copy`.
+    pub layout_extra: Extra,
+}
+
+/// [`Config`] as it's written in the file.
+#[derive(Serialize, Deserialize)]
+struct ConfigFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    projects: Vec<ProjectConfig>,
+    #[serde(default)]
+    layout: LayoutFile,
+    #[serde(flatten)]
+    extra: Extra,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct LayoutFile {
+    #[serde(flatten)]
+    layout: Layout,
+    #[serde(flatten)]
+    extra: Extra,
+}
+
+impl From<ConfigFile> for Config {
+    fn from(file: ConfigFile) -> Self {
+        Self {
+            version: file.version,
+            projects: file.projects,
+            layout: file.layout.layout,
+            extra: file.extra,
+            layout_extra: file.layout.extra,
+        }
+    }
+}
+
+impl From<Config> for ConfigFile {
+    fn from(config: Config) -> Self {
+        Self {
+            version: config.version,
+            projects: config.projects,
+            layout: LayoutFile {
+                layout: config.layout,
+                extra: config.layout_extra,
+            },
+            extra: config.extra,
+        }
+    }
 }
 
 /// The window's sidebars: projects on the left; files, changes or history
@@ -99,6 +153,8 @@ pub struct ProjectConfig {
     /// Folded in the sidebar, so it opens the way it was left.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collapsed: bool,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 impl ProjectConfig {
@@ -108,6 +164,7 @@ impl ProjectConfig {
             shared_files: Vec::new(),
             base_branch: None,
             collapsed: false,
+            extra: Extra::new(),
         }
     }
 }
@@ -210,10 +267,21 @@ pub fn merge(base: &Config, ours: &Config, theirs: &Config) -> Config {
         if before == Some(project) {
             continue;
         }
-        match (before, find(&projects, &project.path)) {
-            (Some(before), Some(ix)) => merge_project(before, project, &mut projects[ix]),
-            (None, Some(ix)) => projects[ix] = project.clone(),
-            (_, None) => projects.push(project.clone()),
+        let Some(theirs) = find(&projects, &project.path).and_then(|ix| projects.get_mut(ix))
+        else {
+            projects.push(project.clone());
+            continue;
+        };
+        match before {
+            Some(before) => merge_project(before, project, theirs),
+            // Added by both copies: ours, with what only theirs knows.
+            None => {
+                let extra = merge_extra(&Extra::new(), &project.extra, &theirs.extra);
+                *theirs = ProjectConfig {
+                    extra,
+                    ..project.clone()
+                };
+            }
         }
     }
     Config {
@@ -224,6 +292,8 @@ pub fn merge(base: &Config, ours: &Config, theirs: &Config) -> Config {
         } else {
             theirs.layout
         },
+        extra: merge_extra(&base.extra, &ours.extra, &theirs.extra),
+        layout_extra: merge_extra(&base.layout_extra, &ours.layout_extra, &theirs.layout_extra),
     }
 }
 
@@ -234,6 +304,7 @@ fn merge_project(base: &ProjectConfig, ours: &ProjectConfig, theirs: &mut Projec
     if ours.collapsed != base.collapsed {
         theirs.collapsed = ours.collapsed;
     }
+    theirs.extra = merge_extra(&base.extra, &ours.extra, &theirs.extra);
     theirs.shared_files.retain(|entry| {
         !base.shared_files.iter().any(|file| file.path == entry.path)
             || ours.shared_files.iter().any(|file| file.path == entry.path)
@@ -247,11 +318,39 @@ fn merge_project(base: &ProjectConfig, ours: &ProjectConfig, theirs: &mut Projec
             .iter_mut()
             .find(|entry| entry.path == file.path)
         {
-            entry.clone_from(file);
+            let before = base.shared_files.iter().find(|b| b.path == file.path);
+            let extra = merge_extra(
+                before.map_or(&Extra::new(), |before| &before.extra),
+                &file.extra,
+                &entry.extra,
+            );
+            *entry = SharedFile {
+                extra,
+                ..file.clone()
+            };
         } else {
             theirs.shared_files.push(file.clone());
         }
     }
+}
+
+/// Unknown settings merged key by key, as projects are: a key changed here
+/// since `base` takes this copy's value, or goes if it's gone here, and
+/// every other key is as the other copy left it. This copy never changes
+/// them itself, so in practice they're the other copy's.
+fn merge_extra(base: &Extra, ours: &Extra, theirs: &Extra) -> Extra {
+    let mut merged = theirs.clone();
+    for (key, value) in ours {
+        if base.get(key) != Some(value) {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    for key in base.keys() {
+        if !ours.contains_key(key) {
+            merged.remove(key);
+        }
+    }
+    merged
 }
 
 #[cfg(test)]
@@ -424,6 +523,69 @@ mod tests {
         assert_eq!(config.projects.len(), 1);
         assert!(config.save_merged(&config, &path).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+    }
+
+    #[test]
+    fn settings_from_a_newer_copy_survive_a_save_by_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let side = r#"{"open":true,"width":264}"#;
+        let file = |project_key: &str| {
+            format!(
+                r#"{{
+                    "version": 1,
+                    "top": [1, 2],
+                    "layout": {{"left": {side}, "right": {side}, "dock": "bottom"}},
+                    "projects": [
+                        {{"path": "/a", "{project_key}": {{"x": 1}},
+                          "shared_files": [{{"path": ".env", "lazy": true}}]}},
+                        {{"path": "/b", "colour": "red"}}
+                    ]
+                }}"#
+            )
+        };
+        fs::write(&path, file("icon")).unwrap();
+        let base = Config::load(&path).unwrap();
+        // Another copy adds a setting after this one read the file.
+        fs::write(&path, file("pinned")).unwrap();
+
+        // This copy changes a project, its shared file, and the layout.
+        let mut ours = base.clone();
+        let a = ours.project_mut(Path::new("/a")).unwrap();
+        a.collapsed = true;
+        a.shared_files[0].mode = crate::shared_files::ShareMode::Copy;
+        ours.layout.left.width = 300.;
+        ours.save_merged(&base, &path).unwrap();
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["top"], serde_json::json!([1, 2]));
+        assert_eq!(saved["layout"]["dock"], "bottom");
+        assert_eq!(saved["layout"]["left"]["width"], 300.);
+        let a = &saved["projects"][0];
+        assert_eq!(a["collapsed"], true);
+        assert_eq!(a["pinned"], serde_json::json!({"x": 1}));
+        assert_eq!(a["shared_files"][0]["lazy"], true);
+        assert_eq!(a["shared_files"][0]["mode"], "copy");
+        assert_eq!(saved["projects"][1]["colour"], "red");
+        // And what this copy last read is what it would write unchanged.
+        let reread = Config::load(&path).unwrap();
+        assert_eq!(serde_json::to_value(&reread).unwrap(), saved);
+    }
+
+    #[test]
+    fn a_project_added_by_both_copies_keeps_what_only_theirs_knows() {
+        let mut theirs = Config::default();
+        let mut project = ProjectConfig::new("/p".into());
+        project.extra.insert("pinned".into(), true.into());
+        theirs.projects.push(project);
+        let mut ours = Config::default();
+        let mut project = ProjectConfig::new("/p".into());
+        project.collapsed = true;
+        ours.projects.push(project);
+        let merged = merge(&Config::default(), &ours, &theirs);
+        assert!(merged.projects[0].collapsed);
+        assert_eq!(merged.projects[0].extra["pinned"], true);
     }
 
     #[cfg(unix)]

@@ -5,9 +5,12 @@
 //! the user), often in bursts. The queue folds repeats together: a job
 //! already waiting isn't added again, and one requested while it runs is run
 //! once more afterwards, since what it read may already be stale.
+//!
+//! A job for a folder whose Git recently ran out of time is dropped for a
+//! while ([`crate::git::backing_off`]) rather than started again.
 
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Job {
@@ -15,6 +18,15 @@ pub enum Job {
     Project(PathBuf),
     /// Re-read which files a worktree changed.
     Worktree(PathBuf),
+}
+
+impl Job {
+    /// The folder its Git runs in.
+    fn dir(&self) -> &Path {
+        match self {
+            Job::Project(dir) | Job::Worktree(dir) => dir,
+        }
+    }
 }
 
 pub struct Queue {
@@ -48,14 +60,21 @@ impl Queue {
         }
     }
 
-    /// The next job to start, if one may start now.
+    /// The next job to start, if one may start now. A job whose folder
+    /// Git is backing off from is dropped: what it shows stays as last
+    /// read, and the slow poll asks again later.
     pub fn next(&mut self) -> Option<Job> {
         if self.running.len() >= self.limit {
             return None;
         }
-        let job = self.waiting.pop_front()?;
-        self.running.insert(job.clone());
-        Some(job)
+        while let Some(job) = self.waiting.pop_front() {
+            if crate::git::backing_off(job.dir()) {
+                continue;
+            }
+            self.running.insert(job.clone());
+            return Some(job);
+        }
+        None
     }
 
     pub fn finished(&mut self, job: &Job) {
@@ -126,6 +145,24 @@ mod tests {
         assert_eq!(queue.next(), Some(w("a")));
         queue.finished(&w("a"));
         assert_eq!(queue.next(), None);
+    }
+
+    #[test]
+    fn a_folder_whose_git_timed_out_is_left_alone_until_it_answers() {
+        // A folder no other test uses, as the record is shared.
+        let stuck = PathBuf::from("/heatblast-test/refresh/stuck-mount");
+        let mut queue = Queue::new(4);
+        crate::git::stalled(&stuck, "status");
+        queue.request(Job::Worktree(stuck.clone()));
+        queue.request(w("a"));
+        assert_eq!(queue.next(), Some(w("a")), "the stuck one is passed over");
+        assert_eq!(queue.next(), None);
+        queue.finished(&w("a"));
+        assert!(queue.is_idle());
+
+        crate::git::retry_stalled();
+        queue.request(Job::Worktree(stuck.clone()));
+        assert_eq!(queue.next(), Some(Job::Worktree(stuck)));
     }
 
     #[test]

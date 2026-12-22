@@ -23,10 +23,10 @@ use futures::StreamExt as _;
 use futures::channel::oneshot;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, CursorStyle, DragMoveEvent, Entity,
-    FocusHandle, Focusable, Hsla, ListHorizontalSizingBehavior, MouseButton, PathPromptOptions,
-    PromptLevel, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window,
-    actions, div, prelude::*, px, uniform_list,
+    AnyElement, App, AppContext as _, AsyncWindowContext, ClickEvent, Context, CursorStyle,
+    DragMoveEvent, Entity, FocusHandle, Focusable, Hsla, ListHorizontalSizingBehavior, MouseButton,
+    PathPromptOptions, PromptLevel, ScrollStrategy, SharedString, Subscription, Task,
+    UniformListScrollHandle, WeakEntity, Window, actions, div, prelude::*, px, uniform_list,
 };
 use gpui_component::Disableable as _;
 use gpui_component::Sizable as _;
@@ -91,7 +91,8 @@ actions!(
 #[action(namespace = heatblast, no_json)]
 pub struct ActivateTab(pub usize);
 
-/// The centre never gets narrower than this when a sidebar is dragged.
+/// The centre never gets narrower than this when a sidebar is dragged, or
+/// when the window is made narrower with the sidebars open.
 const CENTRE_MIN_WIDTH: f32 = 320.;
 
 /// Everything is re-read this often, in case the file watcher missed
@@ -113,6 +114,9 @@ struct Project {
     /// The shared `.git` folder, watched for Git's own changes.
     git_dir: Option<PathBuf>,
     worktrees: Vec<Worktree>,
+    /// Worktrees made here that Git may not list yet, already open in a
+    /// tab: removing the project closes them too.
+    made: Vec<PathBuf>,
     error: Option<SharedString>,
     loaded: bool,
 }
@@ -345,7 +349,7 @@ impl Session {
 #[derive(Clone)]
 struct DraggedTab {
     worktree: PathBuf,
-    ix: usize,
+    item: Item,
     title: SharedString,
 }
 
@@ -403,6 +407,26 @@ impl DiffState {
         Some((text.into(), false))
     }
 
+    /// Lets go of what was read, keeping the place it was scrolled to:
+    /// for a worktree no longer shown, whose diff can hold up to 100,000
+    /// lines. Showing it again reads it again, as it does anyway.
+    fn unload(&mut self) {
+        if !self.loaded {
+            return;
+        }
+        self.parked = scroll_anchor(self).or(self.parked.take());
+        self.files = Arc::default();
+        // It counts files at the start of `files`, so it goes with them.
+        self.staged = 0;
+        self.colors = Arc::default();
+        self.rows = Rc::default();
+        self.file_rows = Vec::new();
+        self.widest_row = None;
+        self.loaded = false;
+        // Colours on their way are for what was let go.
+        self.generation += 1;
+    }
+
     /// What the changes are since, in words.
     fn since(&self) -> &str {
         match (&self.problem, &self.base) {
@@ -446,6 +470,9 @@ struct DiffState {
     /// A colour job is running, and another was asked for meanwhile.
     coloring: bool,
     color_again: bool,
+    /// Where it was scrolled to when it was put away, to go back to once
+    /// it's read again.
+    parked: Option<ScrollAnchor>,
 }
 
 /// Where the diff is scrolled to: a file, a row of it, and how far into
@@ -630,6 +657,10 @@ pub struct Workspace {
     /// Worktrees Git is deleting. They aren't re-read meanwhile: a folder
     /// half deleted reads as hundreds of deleted files.
     deleting: HashSet<PathBuf>,
+    /// Worktrees Delete was chosen for, from the first check until they're
+    /// gone or it's called off: choosing it again meanwhile does nothing.
+    /// [`Self::remove_worktree`] adds and removes each.
+    removing: HashSet<PathBuf>,
     /// Where new worktrees go: `~/heatblast/workspaces`.
     worktrees_home: PathBuf,
     /// Labels cut off when last drawn, to give them a tooltip.
@@ -799,6 +830,17 @@ impl Workspace {
         })
         .detach();
 
+        // GPUI sends a key to the focused view and up through what holds
+        // it, but only if that view was drawn in the last frame; otherwise
+        // only to the window's root, above this view's actions. So when the
+        // view with the keyboard goes (a panel switched, a sidebar hidden,
+        // a tab closed), Cmd-W, Cmd-T, Cmd-Q and the rest would do nothing,
+        // or skip the question before quitting. Give the keyboard back.
+        cx.on_focus_lost(window, |this, window, cx| {
+            window.focus(&this.fallback_focus(cx), cx);
+        })
+        .detach();
+
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let saves = restore::Saves::new(&config_path);
@@ -822,6 +864,7 @@ impl Workspace {
             sessions: HashMap::new(),
             pushing: HashSet::new(),
             deleting: HashSet::new(),
+            removing: HashSet::new(),
             worktrees_home,
             worktree_menu: None,
             cut_labels: Default::default(),
@@ -860,6 +903,44 @@ impl Workspace {
             }
         })
         .detach();
+        // A save that wrote a file in place keeps its old contents until
+        // it's done. One left over means Heatblast stopped mid-save, and the
+        // file may be cut short: say where the old contents are. (Tests
+        // share one recovery folder, so they skip this.)
+        if !cfg!(test) {
+            cx.spawn(async move |this, cx| {
+                let left = cx
+                    .background_spawn(async { crate::safe_write::leftover_recoveries() })
+                    .await;
+                if left.is_empty() {
+                    return;
+                }
+                let _ = this.update(cx, |this, cx| {
+                    let names: Vec<String> = left
+                        .iter()
+                        .filter_map(|copy| copy.file_name())
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .collect();
+                    // `recovery/`, or where they went if it couldn't be
+                    // written: each is in a folder of its own there.
+                    let mut folders: Vec<String> = left
+                        .iter()
+                        .filter_map(|copy| copy.parent()?.parent())
+                        .map(crate::paths::display)
+                        .collect();
+                    folders.dedup();
+                    this.show_error(format!(
+                        "Heatblast stopped while saving, so it kept the old contents of {} in {}: \
+                         {}. Compare them with the files, then delete the copies.",
+                        plural(left.len(), "file"),
+                        folders.join(" and "),
+                        names.join(", ")
+                    ));
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         workspace.load_saved_terminals(window, cx);
         workspace.refresh_all(cx);
         workspace
@@ -994,7 +1075,7 @@ impl Workspace {
                     self.config.projects.push(project.clone());
                     changed = true;
                 }
-                _ => self.drop_project(root),
+                _ => self.drop_project(root, cx),
             }
         }
         if !added.is_empty() || !removed.is_empty() {
@@ -1019,26 +1100,24 @@ impl Workspace {
     }
 
     /// Forgets a project and everything open in it.
-    fn drop_project(&mut self, root: &Path) {
+    fn drop_project(&mut self, root: &Path, cx: &mut Context<Self>) {
         let worktrees: Vec<PathBuf> = self
             .project(root)
             .map(|p| p.worktrees.iter().map(|w| w.entry.path.clone()).collect())
             .unwrap_or_default();
-        self.forget_saved_project(root, &worktrees);
-        for path in &worktrees {
-            self.sessions.remove(path);
-            self.queue.cancel(&Job::Worktree(path.clone()));
-            self.triggers.remove(path);
-            self.ignored_dirs.remove(path);
+        self.forget_saved_project(root, &worktrees, cx);
+        // Everything open in it goes: its worktrees, its root (a bare
+        // repository's, which Git doesn't list), and worktrees just made
+        // that Git doesn't list yet. Left behind, their terminals would run
+        // on where nothing can reach them.
+        let made = self
+            .project(root)
+            .map(|p| p.made.clone())
+            .unwrap_or_default();
+        for path in worktrees.iter().chain(&made).chain([&root.to_path_buf()]) {
+            self.forget_worktree_state(path);
         }
         self.queue.cancel(&Job::Project(root.to_path_buf()));
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|s| worktrees.contains(s))
-        {
-            self.selected = None;
-        }
         self.projects.retain(|p| p.root != root);
         self.config.projects.retain(|p| p.path != root);
     }
@@ -1109,7 +1188,7 @@ impl Workspace {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
-                this.drop_project(&root);
+                this.drop_project(&root, cx);
                 // Its folders aren't watched any more.
                 this.watch_worktrees();
                 this.modal = None;
@@ -1123,6 +1202,11 @@ impl Workspace {
     // ---------- Sidebars ----------
 
     fn toggle_sidebar(&mut self, edge: Edge, window: &mut Window, cx: &mut Context<Self>) {
+        // Hiding the panel with the keyboard moves it to the shown tab now,
+        // rather than once the next frame finds it gone (`on_focus_lost`).
+        if edge == Edge::Right && self.panel_has_focus(window, cx) {
+            window.focus(&self.fallback_focus(cx), cx);
+        }
         let layout = &mut self.config.layout;
         let shown = match edge {
             Edge::Left => {
@@ -1148,6 +1232,10 @@ impl Workspace {
         if layout.right.open && layout.panel == panel {
             return;
         }
+        if self.panel_has_focus(window, cx) {
+            window.focus(&self.fallback_focus(cx), cx);
+        }
+        let layout = &mut self.config.layout;
         layout.right.open = true;
         layout.panel = panel;
         self.save_config(cx);
@@ -1240,6 +1328,19 @@ impl Workspace {
         layout.right.open && layout.panel == Panel::Changes
     }
 
+    /// Lets go of the diffs of worktrees not shown, so each worktree
+    /// looked at doesn't keep its diffs for good. Only on leaving a
+    /// worktree: switching panels within one would just read it again.
+    fn unload_hidden_diffs(&mut self) {
+        let selected = self.selected.clone();
+        for (path, session) in &mut self.sessions {
+            if Some(path) != selected.as_ref() {
+                session.diff.unload();
+                session.local.unload();
+            }
+        }
+    }
+
     /// Whether the worktree's diff is on screen, in the Changes panel or
     /// tab, and so kept current as files change.
     fn diff_on_screen(&self, path: &Path) -> bool {
@@ -1260,6 +1361,9 @@ impl Workspace {
         let viewport = window.viewport_size().width / px(1.);
         let x = event.event.position.x / px(1.);
         let layout = &mut self.config.layout;
+        // Dragged from the widths they're drawn at, in a window too narrow
+        // for the ones they were given.
+        (layout.left.width, layout.right.width) = shown_widths(layout.left, layout.right, viewport);
         let (sidebar, other, wanted) = match event.drag(cx).0 {
             Edge::Left => (&mut layout.left, layout.right, x),
             Edge::Right => (&mut layout.right, layout.left, viewport - x),
@@ -1603,6 +1707,13 @@ impl Workspace {
         project.base = state.base;
         project.base_commit = state.base_commit;
         project.git_dir = state.git_dir;
+        let listed: HashSet<PathBuf> = project
+            .worktrees
+            .iter()
+            .map(|w| w.entry.path.clone())
+            .collect();
+        project.made.retain(|path| !listed.contains(path));
+        let mut forget = Vec::new();
         for (gone, previous) in old {
             self.queue.cancel(&Job::Worktree(gone.clone()));
             self.triggers.remove(&gone);
@@ -1619,16 +1730,16 @@ impl Workspace {
                     ..previous
                 });
             } else {
-                self.sessions.remove(&gone);
-                if self.selected.as_ref() == Some(&gone) {
-                    self.selected = None;
-                }
+                forget.push(gone);
             }
+        }
+        for gone in forget {
+            self.forget_worktree_state(&gone);
         }
         for path in stale {
             self.refresh_worktree(path, None);
         }
-        self.prune_saved_terminals(root);
+        self.prune_saved_terminals(root, cx);
         // A commit, checkout or rebase moved HEAD: the history follows.
         if let Some(path) = self.selected.clone() {
             self.follow_history(&path, cx);
@@ -1941,6 +2052,7 @@ impl Workspace {
         session.bell = false;
         let focus = session.active_item().and_then(|item| item.focus_handle(cx));
         self.selected = Some(path.clone());
+        self.unload_hidden_diffs();
         self.ensure_tree(&path, window, cx);
         window.focus(&focus.unwrap_or_else(|| self.focus_handle.clone()), cx);
         if self.diff_on_screen(&path) {
@@ -2171,8 +2283,18 @@ impl Workspace {
                 Ok(Some((path, fetched, note))) => {
                     // Terminals saved for an old worktree at the same path
                     // aren't this one's.
-                    this.forget_saved_terminals(&path);
+                    this.forget_saved_terminals(&path, cx);
                     this.refresh_project(&root, cx);
+                    // Its project was removed while it was made: nothing
+                    // opens in it, where nothing could reach it.
+                    let Some(project) = this.projects.iter_mut().find(|p| p.root == root) else {
+                        if this.modal_for(id).is_some() {
+                            this.modal = None;
+                        }
+                        cx.notify();
+                        return;
+                    };
+                    project.made.push(path.clone());
                     if this.modal_for(id).is_some() {
                         this.modal = None;
                         // A problem outranks news about where it started.
@@ -2223,116 +2345,220 @@ impl Workspace {
         .detach();
     }
 
+    /// Delete Worktree: checks, asks, then has Git delete it. The checks
+    /// can take a while in a big worktree or on a slow disk, so its row says
+    /// they're running, and choosing Delete again doesn't ask twice.
     fn remove_worktree(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project_of(&path).map(Path::to_path_buf) else {
             return;
         };
+        if !self.removing.insert(path.clone()) {
+            return;
+        }
         let label = self.worktree_label(&path);
-        let detail = format!(
-            "This deletes its folder, {}, and the files in it. The branch {label} stays, \
-             with its commits, so you can open it again.{}",
-            crate::paths::display(&path),
-            self.what_would_stop(|p| p == path, cx)
-        );
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("Delete the worktree {label}?"),
-            Some(&detail),
-            &["Delete", "Cancel"],
-            cx,
-        );
+        cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            if answer.await != Ok(0) {
-                return;
-            }
-            // Asked before anything stops, so Cancel leaves everything running.
-            let task_path = path.clone();
-            let mut force = false;
-            let uncommitted = cx
-                .background_spawn(async move { git::has_uncommitted(&task_path) })
-                .await
-                .unwrap_or(false);
-            if uncommitted {
-                let Ok(answer) = this.update_in(cx, |_, window, cx| {
-                    window.prompt(
-                        PromptLevel::Critical,
-                        &format!("{label} has changes that aren't committed"),
-                        Some("Deleting it anyway loses those changes for good."),
-                        &["Delete Anyway", "Cancel"],
-                        cx,
-                    )
-                }) else {
-                    return;
-                };
-                if answer.await != Ok(0) {
-                    return;
-                }
-                force = true;
-            }
-            loop {
-                // Stop its terminals first, so nothing is writing in the
-                // folder. Its files stay open until the folder is gone, in
-                // case Git can't delete it.
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.change_tabs(&path, window, cx, |session| {
-                        session
-                            .items
-                            .retain(|item| !matches!(item, Item::Terminal { .. }));
-                        session.active = session.active.min(session.items.len().saturating_sub(1));
-                    });
-                    this.set_deleting(&path, true, cx);
-                });
-                let (task_root, task_path) = (root.clone(), path.clone());
-                let result = cx
-                    .background_spawn(
-                        async move { git::remove_worktree(&task_root, &task_path, force) },
-                    )
-                    .await;
-                // Not deleted after all: it's read again, and the prompt or
-                // error below shows it as it is.
-                if result.is_err() {
-                    let _ = this.update(cx, |this, cx| this.set_deleting(&path, false, cx));
-                }
-                match result {
-                    Ok(()) => break,
-                    Err(error) if !force && is_dirty_error(&error) => {
-                        let Ok(answer) = this.update_in(cx, |_, window, cx| {
-                            window.prompt(
-                                PromptLevel::Critical,
-                                &format!("{label} has changes that aren't committed"),
-                                Some("Deleting it anyway loses those changes for good."),
-                                &["Delete Anyway", "Cancel"],
-                                cx,
-                            )
-                        }) else {
-                            return;
-                        };
-                        if answer.await != Ok(0) {
-                            return;
-                        }
-                        force = true;
-                    }
-                    Err(error) => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.show_error(format!("Couldn't delete {label}: {error:#}"));
-                            cx.notify();
-                        });
-                        return;
-                    }
-                }
-            }
+            Self::ask_and_remove(&this, &root, &path, &label, cx).await;
             let _ = this.update(cx, |this, cx| {
-                this.deleting.remove(&path);
-                this.sessions.remove(&path);
-                this.forget_saved_terminals(&path);
-                if this.selected.as_ref() == Some(&path) {
-                    this.selected = None;
-                }
-                this.refresh_project(&root, cx);
+                this.removing.remove(&path);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    async fn ask_and_remove(
+        this: &WeakEntity<Self>,
+        root: &Path,
+        path: &Path,
+        label: &str,
+        cx: &mut AsyncWindowContext,
+    ) {
+        // What would make Git refuse, or go with the folder, is found
+        // before anything is asked or stopped: agents mustn't be stopped
+        // for a delete Git then won't do.
+        let Some(check) = Self::check_removal(this, root, path, label, cx).await else {
+            return;
+        };
+        let Ok(answer) = this.update_in(cx, |this, window, cx| {
+            let ignored = if check.ignored.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " That includes files Git ignores that are only here: {}.",
+                    some_names(&check.ignored, 3)
+                )
+            };
+            let detail = format!(
+                "This deletes its folder, {}, and the files in it.{ignored} The branch \
+                 {label} stays, with its commits, so you can open it again.{}",
+                crate::paths::display(path),
+                this.what_would_stop(|p| p == path, cx)
+            );
+            window.prompt(
+                PromptLevel::Warning,
+                &format!("Delete the worktree {label}?"),
+                Some(&detail),
+                &["Delete", "Cancel"],
+                cx,
+            )
+        }) else {
+            return;
+        };
+        if answer.await != Ok(0) {
+            return;
+        }
+        // Asked before anything stops, so Cancel leaves everything running.
+        // Its agents worked on while the prompt was up, so it's checked
+        // again after each answer, until it would lose nothing that hasn't
+        // been agreed to.
+        let mut agreed = RemovalCheck::default();
+        // Git refused though the checks found no reason it would.
+        let mut refused = false;
+        let mut stopped = false;
+        loop {
+            let Some(check) = Self::check_removal(this, root, path, label, cx).await else {
+                if stopped {
+                    let _ = this.update(cx, |this, cx| this.set_deleting(path, false, cx));
+                }
+                return;
+            };
+            if check.beyond(&agreed)
+                && let Some(question) = check.needs_force(label)
+            {
+                // It isn't being deleted while this is up: it's read again,
+                // and terminals can be opened in it, so they're stopped and
+                // it's checked once more after.
+                if std::mem::take(&mut stopped) {
+                    let _ = this.update(cx, |this, cx| this.set_deleting(path, false, cx));
+                }
+                if !Self::confirm_force(this, &question, cx).await {
+                    return;
+                }
+                agreed.add(check);
+                continue;
+            }
+            let force = refused || check.forces();
+            if !stopped {
+                Self::stop_terminals(this, path, cx).await;
+                stopped = true;
+                // With `--force`, Git deletes whatever is there, so what an
+                // agent wrote up to the moment it stopped is looked for.
+                // Without, Git looks itself.
+                if force {
+                    continue;
+                }
+            }
+            let (task_root, task_path) = (root.to_path_buf(), path.to_path_buf());
+            let result = cx
+                .background_spawn(
+                    async move { git::remove_worktree(&task_root, &task_path, force) },
+                )
+                .await;
+            let Err(error) = result else {
+                break;
+            };
+            // Not deleted after all: it's read again, and the prompt or
+            // error below shows it as it is.
+            stopped = false;
+            let _ = this.update(cx, |this, cx| this.set_deleting(path, false, cx));
+            let asked = RemovalCheck::refused(&error)
+                .filter(|_| !force)
+                .and_then(|check| Some((check.needs_force(label)?, check)));
+            let Some((question, check)) = asked else {
+                let _ = this.update(cx, |this, cx| {
+                    this.show_error(format!("Couldn't delete {label}: {error:#}"));
+                    cx.notify();
+                });
+                return;
+            };
+            if !Self::confirm_force(this, &question, cx).await {
+                return;
+            }
+            agreed.add(check);
+            refused = true;
+        }
+        let _ = this.update(cx, |this, cx| {
+            this.forget_worktree_state(path);
+            this.forget_saved_terminals(path, cx);
+            this.refresh_project(root, cx);
+            cx.notify();
+        });
+    }
+
+    /// Stops a worktree's terminals before it's deleted, and waits until
+    /// their shells are gone, so nothing they ran is still writing in the
+    /// folder. Its files stay open until the folder is gone, in case Git
+    /// can't delete it.
+    async fn stop_terminals(this: &WeakEntity<Self>, path: &Path, cx: &mut AsyncWindowContext) {
+        let shells = this.update_in(cx, |this, window, cx| {
+            let views: Vec<_> = this
+                .sessions
+                .get(path)
+                .into_iter()
+                .flat_map(|session| session.terminals().cloned())
+                .collect();
+            let shells: Vec<_> = views
+                .iter()
+                .filter_map(|view| view.update(cx, |view, _| view.watch_shell()))
+                .collect();
+            this.change_tabs(path, window, cx, |session| {
+                session
+                    .items
+                    .retain(|item| !matches!(item, Item::Terminal { .. }));
+                session.active = session.active.min(session.items.len().saturating_sub(1));
+            });
+            this.set_deleting(path, true, cx);
+            shells
+        });
+        if let Ok(shells) = shells {
+            cx.background_spawn(async move { crate::terminal::wait_until_gone(shells) })
+                .await;
+        }
+    }
+
+    /// What stands in the way of deleting a worktree, read in the
+    /// background. `None` if it's locked, having said so: Git won't do it.
+    async fn check_removal(
+        this: &WeakEntity<Self>,
+        root: &Path,
+        path: &Path,
+        label: &str,
+        cx: &mut AsyncWindowContext,
+    ) -> Option<RemovalCheck> {
+        let (task_root, task_path) = (root.to_path_buf(), path.to_path_buf());
+        let check = cx
+            .background_spawn(async move { RemovalCheck::read(&task_root, &task_path) })
+            .await;
+        let Some(reason) = &check.locked else {
+            return Some(check);
+        };
+        let _ = this.update(cx, |this, cx| {
+            this.show_error(locked_message(label, reason));
+            cx.notify();
+        });
+        None
+    }
+
+    /// Asks a [`RemovalCheck::needs_force`] question. True for Delete Anyway.
+    async fn confirm_force(
+        this: &WeakEntity<Self>,
+        (title, detail): &(String, String),
+        cx: &mut AsyncWindowContext,
+    ) -> bool {
+        let answer = this.update_in(cx, |_, window, cx| {
+            window.prompt(
+                PromptLevel::Critical,
+                title,
+                Some(detail),
+                &["Delete Anyway", "Cancel"],
+                cx,
+            )
+        });
+        match answer {
+            Ok(answer) => answer.await == Ok(0),
+            Err(_) => false,
+        }
     }
 
     /// Marks a worktree as being deleted, or not any more. While it is, it
@@ -2369,8 +2595,11 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.pushing.remove(&path);
-                // The commits ahead change with the push.
-                this.load_diff(&path, cx);
+                // The commits ahead change with the push. Off screen, it's
+                // read when it's next shown.
+                if this.diff_on_screen(&path) {
+                    this.load_diff(&path, cx);
+                }
                 this.notice = Some(match result {
                     Ok(_) => Notice {
                         text: format!("{name}: pushed to origin.").into(),
@@ -2890,19 +3119,42 @@ impl Workspace {
     }
 
     fn forget_worktree(&mut self, worktree: &Path, cx: &mut Context<Self>) {
-        self.sessions.remove(worktree);
+        self.forget_worktree_state(worktree);
         for project in &mut self.projects {
             project.worktrees.retain(|w| w.entry.path != worktree);
+        }
+        cx.notify();
+    }
+
+    /// Forgets everything kept about a worktree that's going: its tabs,
+    /// diff and tree, refreshes waiting for it, what it ignores, whether
+    /// it's being deleted or pushed, and the selection. Every way a
+    /// worktree goes comes here, so none leaves part of it behind. Its row
+    /// and its saved terminals are for the caller: a worktree Git stopped
+    /// listing keeps both while it has tabs.
+    fn forget_worktree_state(&mut self, worktree: &Path) {
+        self.sessions.remove(worktree);
+        self.queue.cancel(&Job::Worktree(worktree.to_path_buf()));
+        self.triggers.remove(worktree);
+        self.ignored_dirs.remove(worktree);
+        self.deleting.remove(worktree);
+        self.pushing.remove(worktree);
+        if self.worktree_menu.as_deref() == Some(worktree) {
+            self.worktree_menu = None;
         }
         if self.selected.as_deref() == Some(worktree) {
             self.selected = None;
         }
-        cx.notify();
     }
 
     /// Closes a gone worktree's tabs, after asking if that stops or loses
     /// anything.
     fn close_gone_worktree(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // Git may list it again meanwhile: then it isn't closed after all.
+        if !self.worktree(&path).is_some_and(|w| w.gone) {
+            return;
+        }
+        let counts = self.stop_counts(|p| p == path, cx);
         let stops = self.what_would_stop(|p| p == path, cx);
         if stops.is_empty() {
             self.forget_worktree(&path, cx);
@@ -2916,10 +3168,20 @@ impl Workspace {
             &["Close", "Cancel"],
             cx,
         );
-        cx.spawn(async move |this, cx| {
-            if answer.await == Ok(0) {
-                let _ = this.update(cx, |this, cx| this.forget_worktree(&path, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
             }
+            let _ = this.update_in(cx, |this, window, cx| {
+                // While the prompt was up, it may have come back, or more
+                // may have started there than was said: ask again then.
+                let now = this.stop_counts(|p| p == path, cx);
+                if now.0 > counts.0 || now.1 > counts.1 {
+                    this.close_gone_worktree(path, window, cx);
+                } else if this.worktree(&path).is_some_and(|w| w.gone) {
+                    this.forget_worktree(&path, cx);
+                }
+            });
         })
         .detach();
     }
@@ -3030,10 +3292,52 @@ impl Workspace {
     }
 
     /// Puts a dragged tab where it was dropped.
-    fn drop_tab(&mut self, dragged: &DraggedTab, onto: usize, cx: &mut Context<Self>) {
-        if let Some(session) = self.sessions.get_mut(&dragged.worktree) {
-            session.move_item(dragged.ix, onto);
+    fn drop_tab(&mut self, dragged: &DraggedTab, onto: &Item, cx: &mut Context<Self>) {
+        let from = self.tab_position(&dragged.worktree, &dragged.item);
+        let to = self.tab_position(&dragged.worktree, onto);
+        if let (Some(from), Some(to), Some(session)) =
+            (from, to, self.sessions.get_mut(&dragged.worktree))
+        {
+            session.move_item(from, to);
             cx.notify();
+        }
+    }
+
+    /// Where `item` is among the worktree's tabs now. A tab's buttons hold
+    /// the tab itself, not where it was drawn: a tab can open, close or
+    /// move between drawing and a click, and the click must not land on
+    /// whatever took its place.
+    fn tab_position(&self, worktree: &Path, item: &Item) -> Option<usize> {
+        self.sessions
+            .get(worktree)?
+            .items
+            .iter()
+            .position(|other| other.is(item))
+    }
+
+    /// Shows the tab `item`, if it's still open.
+    fn activate_tab(
+        &mut self,
+        worktree: &Path,
+        item: &Item,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self.tab_position(worktree, item) {
+            self.activate(worktree, ix, window, cx);
+        }
+    }
+
+    /// Closes the tab `item`, if it's still open.
+    fn close_tab(
+        &mut self,
+        worktree: &Path,
+        item: &Item,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self.tab_position(worktree, item) {
+            self.close_item(worktree, ix, window, cx);
         }
     }
 
@@ -3057,18 +3361,26 @@ impl Workspace {
             .collect()
     }
 
+    /// How many terminals running a program, and files with unsaved edits,
+    /// closing the worktrees `include` picks would stop or lose.
+    fn stop_counts(&self, include: impl Fn(&Path) -> bool, cx: &App) -> (usize, usize) {
+        (
+            self.running_in(&include, cx),
+            self.dirty_in(&include, cx).len(),
+        )
+    }
+
     /// What closing the worktrees `include` picks would stop or lose, in
     /// words, or nothing.
     fn what_would_stop(&self, include: impl Fn(&Path) -> bool, cx: &App) -> String {
         let mut detail = String::new();
-        let running = self.running_in(&include, cx);
+        let (running, unsaved) = self.stop_counts(include, cx);
         if running > 0 {
             detail.push_str(&format!(
                 " {} running a program will be stopped.",
                 plural(running, "terminal")
             ));
         }
-        let unsaved = self.dirty_in(&include, cx).len();
         if unsaved > 0 {
             detail.push_str(&format!(
                 " {} with unsaved changes will be closed without saving.",
@@ -3085,7 +3397,7 @@ impl Workspace {
         // A prompt on a minimized window wouldn't be seen.
         window.activate_window();
         if self.confirm_quit(window, cx) {
-            cx.quit();
+            crate::quit::quit(cx);
         }
     }
 
@@ -3164,17 +3476,26 @@ impl Workspace {
                 Ok(1) => !dirty.is_empty(),
                 _ => false,
             };
-            if quit {
-                let _ = this.update(cx, |this, cx| {
-                    if !discard && !this.dirty_in(|_| true, cx).is_empty() {
-                        return;
-                    }
-                    this.quit_confirmed = true;
-                    // Before the terminals stop, so what they show is saved.
-                    this.save_terminals(true, cx);
-                    crate::quit::allow();
-                    cx.quit();
-                });
+            let reached = this.update_in(cx, |this, window, cx| {
+                if !quit {
+                    crate::quit::cancelled(cx);
+                    return;
+                }
+                // Edited again while it was saved: ask again, rather than
+                // quietly staying open after Save and Quit.
+                if !discard && !this.dirty_in(|_| true, cx).is_empty() {
+                    this.request_quit(window, cx);
+                    return;
+                }
+                this.quit_confirmed = true;
+                // Before the terminals stop, so what they show is saved.
+                this.save_terminals(true, cx);
+                crate::quit::quit(cx);
+            });
+            // The window went meanwhile; a quit macOS is waiting on mustn't
+            // wait for ever.
+            if reached.is_err() {
+                cx.update(crate::quit::cancelled);
             }
         })
         .detach();
@@ -3772,15 +4093,45 @@ impl Workspace {
 
     fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = None;
-        let focus = self
-            .selected
+        window.focus(&self.fallback_focus(cx), cx);
+        cx.notify();
+    }
+
+    /// Where the keyboard goes when what had it is gone: the shown tab, or
+    /// else the workspace itself, which takes the shortcuts. Never a tab
+    /// behind an open dialog, which would get what's typed into it.
+    fn fallback_focus(&self, cx: &App) -> FocusHandle {
+        self.selected
             .as_ref()
+            .filter(|_| self.modal.is_none())
             .and_then(|s| self.sessions.get(s))
             .and_then(Session::active_item)
             .and_then(|item| item.focus_handle(cx))
-            .unwrap_or_else(|| self.focus_handle.clone());
-        window.focus(&focus, cx);
-        cx.notify();
+            .unwrap_or_else(|| self.focus_handle.clone())
+    }
+
+    /// Whether the keyboard is in the right sidebar's panel: the file
+    /// tree, the search field or the commit message.
+    fn panel_has_focus(&self, window: &Window, cx: &App) -> bool {
+        let Some(session) = self.selected.as_ref().and_then(|s| self.sessions.get(s)) else {
+            return false;
+        };
+        let tree = session
+            .tree
+            .as_ref()
+            .map(|(t, _)| t.read(cx).focus_handle(cx));
+        let find = session
+            .find
+            .as_ref()
+            .map(|(f, _)| f.read(cx).focus_handle(cx));
+        let commit = session
+            .commit_box
+            .as_ref()
+            .map(|(c, _)| c.read(cx).focus_handle(cx));
+        [tree, find, commit]
+            .into_iter()
+            .flatten()
+            .any(|handle| handle.contains_focused(window, cx))
     }
 
     // ---------- Helpers ----------
@@ -3809,7 +4160,11 @@ impl Workspace {
     fn project_of(&self, worktree: &Path) -> Option<&Path> {
         self.projects
             .iter()
-            .find(|p| p.root == worktree || p.worktrees.iter().any(|w| w.entry.path == worktree))
+            .find(|p| {
+                p.root == worktree
+                    || p.worktrees.iter().any(|w| w.entry.path == worktree)
+                    || p.made.iter().any(|made| made == worktree)
+            })
             .map(|p| p.root.as_path())
     }
 
@@ -3908,6 +4263,7 @@ impl Project {
             git_dir: None,
             reflogs: Arc::default(),
             worktrees: Vec::new(),
+            made: Vec::new(),
             error: None,
             loaded: false,
         }
@@ -4051,6 +4407,29 @@ fn sidebar_width(wanted: f32, viewport: f32, other: Option<f32>) -> f32 {
     wanted.clamp(Sidebar::MIN_WIDTH, max).round()
 }
 
+/// How wide the two sidebars are drawn: as wide as they were dragged, or in
+/// a window too narrow for that, narrowed until the centre has its room,
+/// each by its share of what it has above the least it can be. The widths
+/// they were given are kept, for when the window is wide again.
+fn shown_widths(left: Sidebar, right: Sidebar, viewport: f32) -> (f32, f32) {
+    let spare = |sidebar: Sidebar| {
+        if sidebar.open {
+            (sidebar.width - Sidebar::MIN_WIDTH).max(0.)
+        } else {
+            0.
+        }
+    };
+    let taken = |sidebar: Sidebar| if sidebar.open { sidebar.width } else { 0. };
+    let over = taken(left) + taken(right) + CENTRE_MIN_WIDTH - viewport;
+    let both = spare(left) + spare(right);
+    if over <= 0. || both <= 0. {
+        return (left.width, right.width);
+    }
+    let share = (over / both).min(1.);
+    let width = |sidebar: Sidebar| (sidebar.width - spare(sidebar) * share).floor();
+    (width(left), width(right))
+}
+
 struct DiffRows {
     rows: Vec<Row>,
     /// The row where each file starts.
@@ -4069,8 +4448,9 @@ fn take_files(
     rows: DiffRows,
     colors: Option<diff::DiffColors>,
 ) -> bool {
-    // Kept on the line being read, wherever it moved.
-    let anchor = scroll_anchor(diff);
+    // Kept on the line being read, wherever it moved, or where it was
+    // when it was put away.
+    let anchor = scroll_anchor(diff).or(diff.parked.take());
     diff.loaded = true;
     diff.files = Arc::new(files);
     diff.staged = staged;
@@ -4140,16 +4520,156 @@ fn file_size(bytes: u64) -> String {
     }
 }
 
-fn is_dirty_error(error: &anyhow::Error) -> bool {
-    let text = format!("{error:#}");
-    text.contains("modified or untracked files") || text.contains("use --force")
-}
-
 fn plural(n: usize, word: &str) -> String {
     if n == 1 {
         format!("1 {word}")
     } else {
         format!("{n} {word}s")
+    }
+}
+
+/// The first `shown` of `names`, then how many more: "a, b, c and 12
+/// more", or "a, b and c" when that's all.
+fn some_names(names: &[String], shown: usize) -> String {
+    let shown = shown.max(1);
+    if names.len() > shown {
+        let (first, rest) = names.split_at(shown);
+        return format!("{} and {} more", first.join(", "), rest.len());
+    }
+    match names.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
+/// Why a locked worktree isn't deleted, with the reason it was locked.
+fn locked_message(label: &str, reason: &str) -> String {
+    let why = if reason.is_empty() {
+        String::new()
+    } else {
+        format!(" (\u{201c}{reason}\u{201d})")
+    };
+    format!(
+        "Couldn't delete {label}: it's locked{why}, so Git won't remove it. \
+         Unlock it with `git worktree unlock` if nothing needs it, then delete it again."
+    )
+}
+
+/// What Git would refuse to delete a worktree for, or would delete with
+/// it, found before anything stops.
+#[derive(Debug, Default)]
+struct RemovalCheck {
+    /// Locked, with its reason (empty for none): Git refuses it.
+    locked: Option<String>,
+    /// Submodules, or what's left of them: Git refuses without `--force`.
+    submodules: bool,
+    /// Changes or untracked files: Git refuses without `--force`.
+    uncommitted: bool,
+    /// Ignored files only in this worktree, to name in the prompt.
+    ignored: Vec<String>,
+    /// What couldn't be found out, in Git's words. Asked about as if it
+    /// had changes, never taken to mean there are none.
+    unknown: Option<String>,
+}
+
+impl RemovalCheck {
+    fn read(main: &Path, worktree: &Path) -> Self {
+        let mut check = Self::default();
+        let mut unknown = Vec::new();
+        match git::lock_reason(main, worktree) {
+            Ok(locked) => check.locked = locked,
+            Err(error) => unknown.push(format!("{error:#}")),
+        }
+        // Its folder was deleted by hand: there's nothing in it to lose or
+        // to ask Git about, and Git drops its record without `--force`.
+        let folder = std::fs::symlink_metadata(worktree);
+        if matches!(folder, Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+            check.unknown = unknown.pop();
+            return check;
+        }
+        match git::has_submodules(worktree) {
+            Ok(submodules) => check.submodules = submodules,
+            Err(error) => unknown.push(format!("{error:#}")),
+        }
+        match git::has_uncommitted(worktree) {
+            Ok(uncommitted) => check.uncommitted = uncommitted,
+            Err(error) => unknown.push(format!("{error:#}")),
+        }
+        match git::ignored_only_here(main, worktree) {
+            Ok(ignored) => check.ignored = ignored,
+            // Only named in the prompt; it still says the files go.
+            Err(error) => log::warn!(
+                "couldn't list the ignored files in {}: {error:#}",
+                crate::paths::display(worktree)
+            ),
+        }
+        check.unknown = (!unknown.is_empty()).then(|| unknown.join("; "));
+        check
+    }
+
+    /// What Git refused to delete a worktree for, if `--force` gets past
+    /// it: something that turned up after the last check, or that the
+    /// checks don't know to look for.
+    fn refused(error: &anyhow::Error) -> Option<Self> {
+        let text = format!("{error:#}");
+        let check = Self {
+            submodules: text.contains("containing submodules"),
+            uncommitted: text.contains("modified or untracked files")
+                || text.contains("use --force"),
+            ..Self::default()
+        };
+        (check.submodules || check.uncommitted).then_some(check)
+    }
+
+    /// Whether Git would refuse without `--force`, or might.
+    fn forces(&self) -> bool {
+        self.uncommitted || self.submodules || self.unknown.is_some()
+    }
+
+    /// Whether this found something to lose that `agreed` doesn't have.
+    fn beyond(&self, agreed: &Self) -> bool {
+        (self.uncommitted && !agreed.uncommitted)
+            || (self.submodules && !agreed.submodules)
+            || (self.unknown.is_some() && agreed.unknown.is_none())
+    }
+
+    /// Takes what `other` found as agreed to as well.
+    fn add(&mut self, other: Self) {
+        self.uncommitted |= other.uncommitted;
+        self.submodules |= other.submodules;
+        self.unknown = self.unknown.take().or(other.unknown);
+    }
+
+    /// The question to ask before `--force`, if Git would refuse without
+    /// it, or might. It names everything found: agreeing to one loss isn't
+    /// agreeing to another.
+    fn needs_force(&self, label: &str) -> Option<(String, String)> {
+        const CHANGES: &str = "loses those changes for good";
+        const SUBMODULES: &str = "deletes its copies of the submodules' repositories, with any \
+                                  commits in them that aren't pushed";
+        let (title, lost) = match (self.uncommitted, self.submodules, &self.unknown) {
+            (true, true, _) => (
+                format!("{label} has changes that aren't committed, and submodules"),
+                format!("{CHANGES}, and {SUBMODULES}"),
+            ),
+            (true, false, _) => (
+                format!("{label} has changes that aren't committed"),
+                CHANGES.into(),
+            ),
+            (false, true, _) => (format!("{label} has submodules"), SUBMODULES.into()),
+            (false, false, Some(error)) => {
+                return Some((
+                    format!("Couldn't check {label} for changes that aren't committed"),
+                    format!("Git said: {error}. Deleting it anyway loses any for good."),
+                ));
+            }
+            (false, false, None) => return None,
+        };
+        let more = self.unknown.as_ref().map_or(String::new(), |error| {
+            format!(" There may be more to lose, as not everything could be checked: {error}.")
+        });
+        Some((title, format!("Deleting it anyway {lost}.{more}")))
     }
 }
 
@@ -4526,6 +5046,11 @@ const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_height = window.viewport_size().height;
+        let (left_width, right_width) = shown_widths(
+            self.config.layout.left,
+            self.config.layout.right,
+            window.viewport_size().width / px(1.),
+        );
         if let Some(session) = self
             .selected
             .as_ref()
@@ -4646,6 +5171,8 @@ impl Render for Workspace {
                         }
                     }))
                     .on_action(cx.listener(|this, _: &Refresh, _, cx| {
+                        // Asked for, so folders whose Git timed out are tried too.
+                        git::retry_stalled();
                         // Each worktree's reload also loads its diff if it's on screen.
                         this.reload_all_trees(cx);
                         this.invalidate_history(None, cx);
@@ -4661,11 +5188,11 @@ impl Render for Workspace {
             .on_drag_move(cx.listener(Self::resize_sidebar))
             .on_drop(cx.listener(|this, _: &DraggedEdge, _, cx| this.save_config(cx)))
             .when(self.config.layout.left.open, |el| {
-                el.child(self.render_sidebar(cx))
+                el.child(self.render_sidebar(left_width, cx))
             })
             .child(self.render_main(cx))
             .when(self.config.layout.right.open, |el| {
-                el.child(self.render_right_sidebar(cx))
+                el.child(self.render_right_sidebar(right_width, cx))
             })
             .when(self.modal.is_some(), |root| {
                 root.child(self.render_modal(viewport_height, cx))
@@ -4674,7 +5201,7 @@ impl Render for Workspace {
 }
 
 impl Workspace {
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div()
             .id("projects")
             .flex_1()
@@ -4712,7 +5239,7 @@ impl Workspace {
         }
 
         div()
-            .w(px(self.config.layout.left.width))
+            .w(px(width))
             .flex_none()
             .h_full()
             .relative()
@@ -4740,7 +5267,7 @@ impl Workspace {
             .child(list)
     }
 
-    fn render_right_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_right_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = self.config.layout.panel;
         let changes = self
             .selected
@@ -4830,7 +5357,7 @@ impl Workspace {
             }
         };
         div()
-            .w(px(self.config.layout.right.width))
+            .w(px(width))
             .flex_none()
             .h_full()
             .relative()
@@ -5322,6 +5849,8 @@ impl Workspace {
             .map_or(0, |s| s.terminals().count());
         let details = if self.deleting.contains(&path) {
             Some("Deleting…".to_string())
+        } else if self.removing.contains(&path) {
+            Some("Checking…".to_string())
         } else {
             worktree_details(terminals, worktree.changes())
         };
@@ -5724,11 +6253,13 @@ impl Workspace {
             let worktree = path.to_path_buf();
             let dragged = DraggedTab {
                 worktree: worktree.clone(),
-                ix,
+                item: item.clone(),
                 title: title.clone(),
             };
             let (close_path, middle_path, click_path) =
                 (worktree.clone(), worktree.clone(), worktree.clone());
+            let (close_item, middle_item, click_item, drop_item) =
+                (item.clone(), item.clone(), item.clone(), item.clone());
             tabs.push(
                 div()
                     .id(("tab", ix))
@@ -5753,18 +6284,18 @@ impl Workspace {
                             .hover(|s| s.bg(theme::hover()))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate(&click_path, ix, window, cx)
+                        this.activate_tab(&click_path, &click_item, window, cx)
                     }))
                     .on_mouse_up(
                         MouseButton::Middle,
                         cx.listener(move |this, _, window, cx| {
-                            this.close_item(&middle_path, ix, window, cx)
+                            this.close_tab(&middle_path, &middle_item, window, cx)
                         }),
                     )
                     .on_drag(dragged, |tab, _, _, cx| cx.new(|_| tab.clone()))
                     .drag_over::<DraggedTab>(|style, _, _, _| style.bg(theme::selected()))
                     .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
-                        this.drop_tab(dragged, ix, cx)
+                        this.drop_tab(dragged, &drop_item, cx)
                     }))
                     .children(marker)
                     .child(
@@ -5827,7 +6358,7 @@ impl Workspace {
                             .when(!dirty, |el| el.child(close_icon()))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
-                                this.close_item(&close_path, ix, window, cx)
+                                this.close_tab(&close_path, &close_item, window, cx)
                             })),
                     ),
             );
@@ -6095,10 +6626,10 @@ impl Workspace {
                 .child(n.map(|n| n.to_string()).unwrap_or_default())
         };
         range
-            .filter_map(|ix| diff.rows.get(ix).map(|row| (ix, row)))
-            .map(|(ix, row)| {
+            .filter_map(|ix| diff.rows.get(ix))
+            .map(|row| {
                 let base = div()
-                    .id(("row", ix))
+                    .id(scm_panel::diff_row_id(diff, row))
                     .h(px(20.))
                     .flex()
                     .items_center()
@@ -6143,18 +6674,21 @@ impl Workspace {
                                 } else {
                                     button
                                 };
-                                make(("section-action", ix * 4 + n), label)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.act(
-                                            &worktree,
-                                            part,
-                                            scm_panel::Target::All,
-                                            verb,
-                                            window,
-                                            cx,
-                                        )
-                                    }))
-                                    .into_any_element()
+                                make(
+                                    scm_panel::identity_id("section-action", (section, n)),
+                                    label,
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.act(
+                                        &worktree,
+                                        part,
+                                        scm_panel::Target::All,
+                                        verb,
+                                        window,
+                                        cx,
+                                    )
+                                }))
+                                .into_any_element()
                             }))
                             .into_any_element()
                     }
@@ -6191,11 +6725,12 @@ impl Workspace {
                             .when(diff.expanded.contains(&file.path), |el| {
                                 let worktree = path.to_path_buf();
                                 let file = file.path.clone();
-                                el.child(button(("collapse-diff", ix), "Collapse").on_click(
-                                    cx.listener(move |this, _, _, cx| {
+                                let id = scm_panel::identity_id("collapse-diff", &file);
+                                el.child(button(id, "Collapse").on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.toggle_file_diff(&worktree, review, file.clone(), cx)
-                                    }),
-                                ))
+                                    },
+                                )))
                             })
                             .children(file_actions.iter().enumerate().map(|(n, &(label, verb))| {
                                 let (worktree, verb, part) =
@@ -6206,7 +6741,8 @@ impl Workspace {
                                 } else {
                                     button
                                 };
-                                make(("file-action", ix * 4 + n), label)
+                                let id = (section(*file_ix), &file.path, n);
+                                make(scm_panel::identity_id("file-action", id), label)
                                     .font_family(theme::UI_FONT)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.act(&worktree, part, target.clone(), verb, window, cx)
@@ -6262,7 +6798,7 @@ impl Workspace {
                                         .child("Loading…")
                                         .into_any_element()
                                 } else {
-                                    button(("show-diff", ix), "Show diff")
+                                    button(scm_panel::identity_id("show-diff", &name), "Show diff")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.toggle_file_diff(
                                                 &worktree,
@@ -6286,8 +6822,10 @@ impl Workspace {
                         .into_any_element(),
                     Row::Hunk(f, h) => {
                         let file = &diff.files[*f];
+                        // What it is, not where: a reload moves it about.
+                        let id = scm_panel::HunkId::at(diff, *f, *h);
                         let verbs: &[(&'static str, scm::HunkAction)] =
-                            if !local || pending(*f) || !scm::hunks_allowed(file) {
+                            if !local || pending(*f) || !scm::hunks_allowed(file) || id.is_none() {
                                 &[]
                             } else if section(*f) == scm::Section::Staged {
                                 &[("Unstage", scm::HunkAction::Unstage)]
@@ -6312,25 +6850,28 @@ impl Workspace {
                             .text_color(theme::accent().opacity(0.8))
                             .child(display_text(&file.hunks[*h].header))
                             .children(verbs.iter().enumerate().map(|(n, &(verb, action))| {
-                                let (worktree, action, f, h) = (path.to_path_buf(), action, *f, *h);
+                                let (worktree, id) = (path.to_path_buf(), id.clone());
                                 let make = if action == scm::HunkAction::Discard {
                                     danger_button
                                 } else {
                                     button
                                 };
-                                make(("hunk-action", ix * 4 + n), format!("{verb} {what}"))
+                                let element = scm_panel::identity_id("hunk-action", (&id, n));
+                                make(element, format!("{verb} {what}"))
                                     .py_0()
                                     .text_xs()
                                     .font_family(theme::UI_FONT)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.act_on_hunk(&worktree, f, h, action, window, cx)
+                                        if let Some(id) = &id {
+                                            this.act_on_hunk(&worktree, id, action, window, cx)
+                                        }
                                     }))
                                     .into_any_element()
                             }))
                             .when(picked > 0, |el| {
                                 let worktree = path.to_path_buf();
                                 el.child(
-                                    button(("hunk-action", ix * 4 + 3), "Clear")
+                                    button(scm_panel::identity_id("hunk-clear", &id), "Clear")
                                         .py_0()
                                         .text_xs()
                                         .font_family(theme::UI_FONT)
@@ -6397,12 +6938,15 @@ impl Workspace {
                                 .scm
                                 .picked_in(diff, *f, *h)
                                 .is_some_and(|p| p.lines.contains(l));
-                        let base = if pickable {
-                            let (worktree, f, h, l) = (path.to_path_buf(), *f, *h, *l);
+                        let hunk = pickable
+                            .then(|| scm_panel::HunkId::at(diff, *f, *h))
+                            .flatten();
+                        let base = if let Some(hunk) = hunk {
+                            let (worktree, l) = (path.to_path_buf(), *l);
                             base.cursor_pointer().on_click(cx.listener(
                                 move |this, event: &gpui::ClickEvent, _, cx| {
                                     let range = event.modifiers().shift;
-                                    this.pick_line(&worktree, f, h, l, range, cx)
+                                    this.pick_line(&worktree, &hunk, l, range, cx)
                                 },
                             ))
                         } else {

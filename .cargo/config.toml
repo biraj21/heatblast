@@ -1,0 +1,6 @@
+# Tests start real programs: Git for over a third of them, and shells in
+# terminals. As many at once as there are cores froze a Mac until macOS
+# closed every app, so `cargo test` runs two at a time.
+# `RUST_TEST_THREADS=8 cargo test` still overrides it, on a machine that can.
+[env]
+RUST_TEST_THREADS = "2"

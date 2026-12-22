@@ -20,6 +20,8 @@
 //! - **Another repository.** Started from a Git hook or alias, Heatblast
 //!   inherits `GIT_DIR` and the like, which would point every shell's Git at
 //!   that repository instead of the worktree it's in.
+//! - **This repository's own Cargo settings**, when Heatblast is started
+//!   with `cargo run`.
 //!
 //! These are dropped. The terminals run a login shell, which sets the user's
 //! own variables again from their profile, so nothing the user chose is lost.
@@ -61,6 +63,11 @@ const AGENT_NAMES: &[&str] = &["CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT"];
 /// started from one.
 const AGENT_MARK: &str = "CLAUDECODE";
 
+/// Set in `.cargo/config.toml` for `cargo test`, but Cargo gives it to
+/// `cargo run` too. Passed on, it would hold the tests of every Rust project
+/// in these terminals to two at a time.
+const CARGO_NAMES: &[&str] = &["RUST_TEST_THREADS"];
+
 /// `alacritty_terminal` sets these in every child for Alacritty's own use.
 /// Heatblast isn't Alacritty, so they're removed too.
 pub const SET_BY_ALACRITTY: &[&str] = &["ALACRITTY_WINDOW_ID", "WINDOWID"];
@@ -86,6 +93,7 @@ where
                     || AGENT_PREFIXES.iter().any(|prefix| name.starts_with(prefix)));
             agent
                 || TERMINAL_NAMES.contains(&name)
+                || CARGO_NAMES.contains(&name)
                 || crate::git::repository_variables().contains(&name)
                 || TERMINAL_PREFIXES
                     .iter()
@@ -124,6 +132,7 @@ mod tests {
             "TERMINFO",
             "GIT_DIR",
             "GIT_AUTHOR_NAME",
+            "RUST_TEST_THREADS",
         ];
         assert_eq!(
             inherited_to_remove(inherited),
@@ -134,6 +143,7 @@ mod tests {
                 "COLORFGBG",
                 "GHOSTTY_RESOURCES_DIR",
                 "GIT_DIR",
+                "RUST_TEST_THREADS",
                 "TERMINFO",
                 "TMUX",
                 "TMUX_PANE",

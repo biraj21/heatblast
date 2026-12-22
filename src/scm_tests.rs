@@ -428,7 +428,7 @@ fn trashed_with(name: &str) -> Vec<Vec<u8>> {
         .lock()
         .unwrap()
         .iter()
-        .filter(|(n, _)| n == name)
+        .filter(|(n, _)| n.file_name() == Some(name.as_ref()))
         .map(|(_, bytes)| bytes.clone())
         .collect()
 }
@@ -1270,4 +1270,97 @@ fn only_size_errors_suggest_staging_the_whole_file() {
         let message = patch_read_error(Error::from(kind).into()).to_string();
         assert_eq!(message.contains("40 MiB"), kind == ErrorKind::FileTooLarge);
     }
+}
+
+/// An agent's write lands, at the worst moment: just after the copies
+/// reach the Trash, before Git overwrites anything.
+fn write_after_trash(path: PathBuf, text: impl Into<Vec<u8>>) {
+    let text = text.into();
+    crate::file_ops::AFTER_TRASH.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || fs::write(path, text).unwrap()));
+    });
+}
+
+#[test]
+fn a_discard_backs_up_its_files_in_one_folder_by_path() {
+    let (_dir, repo) = repo();
+    fs::create_dir_all(repo.join("src/deep")).unwrap();
+    commit_file(&repo, "src/deep/one-folder.txt", "one\n");
+    commit_file(&repo, "one-folder.txt", "top\n");
+    fs::write(repo.join("src/deep/one-folder.txt"), "one\nthrown away\n").unwrap();
+    fs::write(repo.join("one-folder.txt"), "top\nthrown away\n").unwrap();
+    let local = read_now(&repo).local;
+    let discards: Vec<Discard> = local.unstaged().iter().map(Discard::of).collect();
+    assert_eq!(discards.len(), 2);
+    discard(&repo, &discards).unwrap();
+    let trashed: Vec<PathBuf> = crate::file_ops::TRASHED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| path.file_name() == Some("one-folder.txt".as_ref()))
+        .map(|(path, _)| path.clone())
+        .collect();
+    let folder = trashed[0].components().next().unwrap().as_os_str();
+    assert!(
+        folder.to_string_lossy().starts_with("Heatblast discard "),
+        "{folder:?}"
+    );
+    let mut trashed = trashed.clone();
+    trashed.sort();
+    assert_eq!(
+        trashed,
+        [
+            Path::new(folder).join("one-folder.txt"),
+            Path::new(folder).join("src/deep/one-folder.txt"),
+        ]
+    );
+}
+
+#[test]
+fn a_write_after_the_backup_stops_a_discard() {
+    let (_dir, repo) = repo();
+    commit_file(&repo, "late.txt", "one\n");
+    fs::write(repo.join("late.txt"), "one\nshown\n").unwrap();
+    let local = read_now(&repo).local;
+    let file = unstaged_file(&local, "late.txt");
+    write_after_trash(repo.join("late.txt"), "one\nshown\nan agent's write\n");
+    let error = discard(&repo, &[Discard::of(file)]).unwrap_err();
+    assert!(
+        error.downcast_ref::<ChangedSinceShown>().is_some(),
+        "{error:#}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("late.txt")).unwrap(),
+        "one\nshown\nan agent's write\n"
+    );
+
+    // The same for a hunk: its lines elsewhere stay as written.
+    commit_file(&repo, "hunk.txt", &numbered(10, "\n"));
+    let shown = numbered(10, "\n").replace("line 2\n", "two\n");
+    fs::write(repo.join("hunk.txt"), &shown).unwrap();
+    let local = read_now(&repo).local;
+    let file = unstaged_file(&local, "hunk.txt");
+    let written = shown.replace("line 8\n", "an agent's write\n");
+    write_after_trash(repo.join("hunk.txt"), written.clone());
+    let error = act(&repo, file, HunkAction::Discard, 0, None).unwrap_err();
+    assert!(
+        error.downcast_ref::<ChangedSinceShown>().is_some(),
+        "{error:#}"
+    );
+    assert_eq!(fs::read_to_string(repo.join("hunk.txt")).unwrap(), written);
+}
+
+#[test]
+fn a_new_file_staged_since_shown_is_changed_since_shown() {
+    let (_dir, repo) = repo();
+    fs::write(repo.join("added.txt"), "one\ntwo\n").unwrap();
+    let local = read_now(&repo).local;
+    let file = unstaged_file(&local, "added.txt");
+    assert_eq!(file.status, FileStatus::Untracked);
+    git(&repo, &["add", "added.txt"]);
+    let error = act(&repo, file, HunkAction::Stage, 0, None).unwrap_err();
+    assert!(
+        error.downcast_ref::<ChangedSinceShown>().is_some(),
+        "{error:#}"
+    );
 }

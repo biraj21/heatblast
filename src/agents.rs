@@ -33,6 +33,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::hash::Hash;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -395,7 +396,9 @@ impl Running {
                     label.push_str(&format!(" ({name})"));
                 }
                 if let Some(id) = session {
-                    label.push_str(&format!(" session {}", &id[..id.len().min(8)]));
+                    // Ids are checked when read, but a saved file could
+                    // hold anything: `get` can't cut inside a character.
+                    label.push_str(&format!(" session {}", id.get(..8).unwrap_or(id)));
                 }
                 label
             }
@@ -1085,21 +1088,28 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// The folder Claude Code keeps a working folder's transcripts in:
 /// `projects/` and the path with everything but letters and digits made a
-/// dash. Very long names are cut and given a suffix by Claude, so those are
-/// found by their start.
+/// dash. Claude does this with `replace(/[^a-zA-Z0-9]/g, "-")`, a
+/// JavaScript pattern without the `u` flag, so it replaces UTF-16 units,
+/// not characters: an emoji, two units, becomes two dashes. Very long
+/// names are cut and given a suffix by Claude, so those are found by their
+/// start.
 pub fn claude_project_dir(claude_home: &Path, cwd: &Path) -> Option<PathBuf> {
     const LONGEST: usize = 200;
-    let name: String = cwd
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
+    let mut name = String::new();
+    for c in cwd.to_string_lossy().chars() {
+        if c.is_ascii_alphanumeric() {
+            name.push(c);
+        } else {
+            name.extend(std::iter::repeat_n('-', c.len_utf16()));
+        }
+    }
     let projects = claude_home.join("projects");
     let exact = projects.join(&name);
     if exact.is_dir() || name.len() <= LONGEST {
         return Some(exact);
     }
-    let start = &name[..LONGEST];
+    // The name is ASCII, so bytes are Claude's units.
+    let start = name.get(..LONGEST)?;
     fs::read_dir(&projects).ok()?.flatten().find_map(|entry| {
         let file_name = entry.file_name();
         file_name
@@ -1147,26 +1157,54 @@ pub fn claude_transcripts(dir: &Path, since: SystemTime) -> Vec<Transcript> {
 /// that grew while only that terminal printed. That follows `/clear` and
 /// `/resume`, whose new or reopened file then grows. When it can't tell,
 /// nothing is assigned, rather than a guess.
-#[derive(Default)]
-pub struct ClaudeFolder {
+///
+/// A terminal that already has a session keeps it until another file has
+/// grown in step with it on two looks, with its own file quiet in between.
+/// One look isn't enough: while a Claude waits on a long reply its spinner
+/// prints but its file doesn't grow, so another Claude writing in the same
+/// folder (the VS Code extension, `claude -p` from a hook, a second
+/// Heatblast) looks like a `/clear`. The second look needn't be the next
+/// one, since a short reply may grow the new file only once; what drops
+/// the switch is evidence against it: the old file growing, or the new one
+/// growing while the terminal was quiet.
+pub struct ClaudeFolder<K> {
     sizes: HashMap<String, u64>,
     seen: bool,
+    /// Switches seen once, by terminal.
+    switches: HashMap<K, Switch>,
+}
+
+/// A terminal's session seen to change once: from its file to another.
+struct Switch {
+    from: String,
+    to: String,
+}
+
+impl<K> Default for ClaudeFolder<K> {
+    fn default() -> Self {
+        Self {
+            sizes: HashMap::new(),
+            seen: false,
+            switches: HashMap::new(),
+        }
+    }
 }
 
 /// One terminal running Claude in a folder, as [`ClaudeFolder`] sees it.
 pub struct ClaudeTerminal<K> {
+    /// The same terminal on every look.
     pub key: K,
     pub started: SystemTime,
     /// Whether it printed anything since the last look.
     pub printed: bool,
-    /// Whether it already has a session.
-    pub known: bool,
+    /// The session it's known to be in.
+    pub session: Option<String>,
 }
 
-impl ClaudeFolder {
+impl<K: Clone + Eq + Hash> ClaudeFolder<K> {
     /// Takes in the transcripts as listed now, and returns the sessions
     /// that can be told apart: terminal and session id.
-    pub fn observe<K: Clone>(
+    pub fn observe(
         &mut self,
         files: &[Transcript],
         terminals: &[ClaudeTerminal<K>],
@@ -1181,15 +1219,42 @@ impl ClaudeFolder {
             .collect();
         self.sizes = files.iter().map(|f| (f.id.clone(), f.size)).collect();
         self.seen = true;
+        let grown = |id: &str| grew.iter().any(|f| f.id == id);
+        self.switches.retain(|key, switch| {
+            terminals.iter().find(|t| t.key == *key).is_some_and(|t| {
+                t.session.as_deref() == Some(switch.from.as_str())
+                    && !grown(&switch.from)
+                    && (t.printed || !grown(&switch.to))
+            })
+        });
 
         let mut found = Vec::new();
         let printing: Vec<&ClaudeTerminal<K>> = terminals.iter().filter(|t| t.printed).collect();
         if let ([file], [terminal]) = (grew.as_slice(), printing.as_slice())
             && file.modified + SLACK >= terminal.started
         {
-            found.push((terminal.key.clone(), file.id.clone()));
+            match &terminal.session {
+                None => found.push((terminal.key.clone(), file.id.clone())),
+                Some(id) if *id == file.id => {}
+                Some(id) => {
+                    let again = self
+                        .switches
+                        .get(&terminal.key)
+                        .is_some_and(|switch| switch.to == file.id);
+                    if again {
+                        self.switches.remove(&terminal.key);
+                        found.push((terminal.key.clone(), file.id.clone()));
+                    } else {
+                        let switch = Switch {
+                            from: id.clone(),
+                            to: file.id.clone(),
+                        };
+                        self.switches.insert(terminal.key.clone(), switch);
+                    }
+                }
+            }
         } else if let [terminal] = terminals
-            && !terminal.known
+            && terminal.session.is_none()
         {
             // One Claude in the folder, and one transcript written since it
             // started: that's its own, even before anything grew in step.

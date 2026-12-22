@@ -48,9 +48,10 @@ pub enum Shape {
     Quadrants([bool; 4]),
 }
 
-/// Up, right, down, left for U+2500 to U+254B. `-` marks the dashed lines,
-/// which are handled separately.
-const LINES: [&str; 76] = [
+/// Up, right, down, left for U+2500 to U+254B, read when compiling (see
+/// [`weights`]). `-` marks the dashed lines, which are handled separately.
+const LINES: [[Weight; 4]; 76] = weights(&LINE_CODES);
+const LINE_CODES: [&str; 76] = [
     "0101", "0202", "1010", "2020", "-", "-", "-", "-", "-", "-", "-",
     "-", // ─━│┃┄┅┆┇┈┉┊┋
     "0110", "0210", "0120", "0220", "0011", "0012", "0021",
@@ -72,15 +73,34 @@ const LINES: [&str; 76] = [
 ];
 
 /// Up, right, down, left for the half lines, U+2574 to U+257F.
-const HALF_LINES: [&str; 12] = [
+const HALF_LINES: [[Weight; 4]; 12] = weights(&HALF_LINE_CODES);
+const HALF_LINE_CODES: [&str; 12] = [
     "0001", "1000", "0100", "0010", "0002", "2000", "0200",
     "0020", // ╴╵╶╷╸╹╺╻
     "0201", "1020", "0102", "2010", // ╼╽╾╿
 ];
 
-fn weights(code: &str) -> [Weight; 4] {
-    let digits: Vec<Weight> = code.bytes().map(|b| b - b'0').collect();
-    [digits[0], digits[1], digits[2], digits[3]]
+/// Each code's four digits as weights; `-` as no lines. It runs while
+/// compiling, so a mistyped code fails the build, not a frame.
+const fn weights<const N: usize>(codes: &[&str; N]) -> [[Weight; 4]; N] {
+    let mut out = [[0; 4]; N];
+    let mut ix = 0;
+    while ix < N {
+        let code = codes[ix].as_bytes();
+        if code.len() == 4 {
+            let mut arm = 0;
+            while arm < 4 {
+                assert!(
+                    code[arm] >= b'0' && code[arm] <= b'2',
+                    "a weight is 0, 1 or 2"
+                );
+                out[ix][arm] = code[arm] - b'0';
+                arm += 1;
+            }
+        }
+        ix += 1;
+    }
+    out
 }
 
 /// What `c` is made of, or `None` if the font should draw it. Double lines
@@ -105,7 +125,7 @@ pub fn shape(c: char) -> Option<Shape> {
                 dashes: if n < 4 { 3 } else { 4 },
             }
         }
-        0x2500..=0x254B => Shape::Lines(weights(LINES[(code - 0x2500) as usize])),
+        0x2500..=0x254B => Shape::Lines(*LINES.get((code - 0x2500) as usize)?),
         0x254C..=0x254F => {
             let n = code - 0x254C;
             Shape::Dashed {
@@ -118,7 +138,7 @@ pub fn shape(c: char) -> Option<Shape> {
         0x256E => Shape::Arc([false, false, true, true]), // ╮
         0x256F => Shape::Arc([true, false, false, true]), // ╯
         0x2570 => Shape::Arc([true, true, false, false]), // ╰
-        0x2574..=0x257F => Shape::Lines(weights(HALF_LINES[(code - 0x2574) as usize])),
+        0x2574..=0x257F => Shape::Lines(*HALF_LINES.get((code - 0x2574) as usize)?),
         0x2580 => block(0., 0., 1., 0.5),
         0x2581..=0x2588 => block(0., 1. - eighths(code - 0x2580), 1., 1.),
         0x2589..=0x258F => block(0., 0., eighths(0x2590 - code), 1.),

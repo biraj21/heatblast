@@ -12,6 +12,7 @@
 //! markers asks too.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher as _};
 
 use super::*;
 use crate::scm::{self, Discard, HunkAction, Section};
@@ -79,19 +80,130 @@ pub(super) enum Action {
     },
 }
 
+/// A hunk of the Changes tab by what it is, not where it's drawn. A reload
+/// while an agent writes moves files and hunks about, so a click keeps
+/// this and finds its hunk again when it lands, doing nothing if the hunk
+/// is gone or reads differently now.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct HunkId {
+    pub(super) path: PathBuf,
+    pub(super) section: Section,
+    /// [`diff::Hunk::digest`]: every byte of the hunk, its header's line
+    /// numbers included, so no two hunks of a file share it.
+    pub(super) digest: u64,
+}
+
+impl HunkId {
+    /// Hunk `h` of file `f`, as drawn. None where hunks can't be taken on
+    /// their own, as their digests weren't read.
+    pub(super) fn at(local: &DiffState, f: usize, h: usize) -> Option<Self> {
+        let file = local.files.get(f)?;
+        let digest = file.hunks.get(h)?.digest;
+        (digest != 0).then(|| Self {
+            path: file.path.clone(),
+            section: section_of(local, f),
+            digest,
+        })
+    }
+
+    /// Where the hunk is now: its file, and its place in it.
+    pub(super) fn find<'a>(&self, local: &'a DiffState) -> Option<(&'a FileDiff, usize)> {
+        let staged = local.staged.min(local.files.len());
+        let part = match self.section {
+            Section::Staged => local.files.get(..staged),
+            Section::Unstaged => local.files.get(staged..),
+        };
+        let file = part?.iter().find(|file| file.path == self.path)?;
+        let h = file
+            .hunks
+            .iter()
+            .position(|hunk| self.digest != 0 && hunk.digest == self.digest)?;
+        Some((file, h))
+    }
+
+    /// Whether it's hunk `h` of file `f`: asked as each row is drawn, so
+    /// without copying a path.
+    fn is(&self, local: &DiffState, f: usize, h: usize) -> bool {
+        local.files.get(f).is_some_and(|file| {
+            file.path == self.path
+                && file
+                    .hunks
+                    .get(h)
+                    .is_some_and(|hunk| hunk.digest == self.digest)
+        }) && section_of(local, f) == self.section
+    }
+}
+
 /// Lines picked in the Changes tab, all in one hunk, to stage, unstage or
 /// discard on their own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Picked {
-    pub(super) path: PathBuf,
-    pub(super) section: Section,
-    pub(super) hunk: usize,
-    /// The hunk's [`diff::Hunk::digest`]: a pick outlives a read only while
-    /// its hunk reads exactly the same.
-    digest: u64,
+    /// A pick outlives a read only while its hunk reads exactly the same.
+    pub(super) hunk: HunkId,
     pub(super) lines: BTreeSet<usize>,
     /// Where a Shift-click range starts.
     anchor: usize,
+}
+
+/// A number for what a row shows, the same in every frame it's drawn.
+fn identity(what: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    what.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// An element id from what an element is for, not where it's drawn. GPUI
+/// finishes a click on the element with the id that was pressed, so with
+/// ids by place a reload during a held press (an agent writing) hands the
+/// click to whatever is there now.
+pub(super) fn identity_id(name: &'static str, what: impl Hash) -> gpui::ElementId {
+    (name, identity(what)).into()
+}
+
+/// A row of the Changes or Since tab's id, by its file and, for a hunk or
+/// a line, the hunk.
+pub(super) fn diff_row_id(diff: &DiffState, row: &Row) -> gpui::ElementId {
+    let file = |f: usize| {
+        diff.files
+            .get(f)
+            .map(|file| (section_of(diff, f), &file.path))
+    };
+    // A hunk by its digest, which no other hunk of the file shares; by its
+    // place only where digests weren't read, and nothing can be clicked.
+    let hunk = |f: usize, h: usize| match diff.files.get(f).and_then(|file| file.hunks.get(h)) {
+        Some(hunk) if hunk.digest != 0 => (hunk.digest, None),
+        _ => (0, Some(h)),
+    };
+    match row {
+        Row::Section(section, _) => identity_id("diff-section", section),
+        Row::File(f) => identity_id("diff-file", file(*f)),
+        Row::Note(f) => identity_id("diff-note", file(*f)),
+        Row::Hidden(f) => identity_id("diff-hidden", file(*f)),
+        Row::Hunk(f, h) => identity_id("diff-hunk", (file(*f), hunk(*f, *h))),
+        Row::Line(f, h, l) => identity_id("diff-line", (file(*f), hunk(*f, *h), l)),
+    }
+}
+
+/// A row of the CHANGES panel's identity, for its element ids.
+pub(super) fn panel_row_key(session: &Session, row: &PanelRow) -> u64 {
+    match row {
+        PanelRow::Header(part) => identity(("header", part)),
+        PanelRow::Conflict(c) => identity((
+            "conflict",
+            session.scm.status.conflicts.get(*c).map(|c| &c.path),
+        )),
+        PanelRow::Folder { section, path, .. } => identity(("folder", section, path)),
+        PanelRow::File { file, .. } => identity((
+            "file",
+            session
+                .local
+                .files
+                .get(*file)
+                .map(|f| (section_of(&session.local, *file), &f.path)),
+        )),
+        PanelRow::Since(f) => identity(("since", session.diff.files.get(*f).map(|f| &f.path))),
+        PanelRow::Empty(text) => identity(("empty", text.as_ref())),
+    }
 }
 
 /// Which files of a part an action is for.
@@ -164,7 +276,7 @@ impl ScmState {
         files.extend(self.status.conflicts.iter().map(|c| c.path.as_path()));
         self.changed_files = files.len();
         if let Some(picked) = &self.picked
-            && picked_hunk(local, picked).is_none()
+            && picked.hunk.find(local).is_none()
         {
             self.picked = None;
         }
@@ -172,10 +284,9 @@ impl ScmState {
 
     /// The lines picked in hunk `h` of file `f` of the Changes tab, if any.
     pub(super) fn picked_in(&self, local: &DiffState, f: usize, h: usize) -> Option<&Picked> {
-        let picked = self.picked.as_ref()?;
-        let file = local.files.get(f)?;
-        (picked.hunk == h && picked.path == file.path && picked.section == section_of(local, f))
-            .then_some(picked)
+        self.picked
+            .as_ref()
+            .filter(|picked| picked.hunk.is(local, f, h))
     }
 }
 
@@ -186,23 +297,6 @@ pub(super) fn section_of(local: &DiffState, f: usize) -> Section {
     } else {
         Section::Unstaged
     }
-}
-
-/// Where the picked lines' hunk is now: its file's place and the hunk, if
-/// it still reads as it did.
-fn picked_hunk<'a>(local: &'a DiffState, picked: &Picked) -> Option<(usize, &'a diff::Hunk)> {
-    let range = match picked.section {
-        Section::Staged => 0..local.staged,
-        Section::Unstaged => local.staged..local.files.len(),
-    };
-    let f = range.into_iter().find(|&f| {
-        local
-            .files
-            .get(f)
-            .is_some_and(|file| file.path == picked.path)
-    })?;
-    let hunk = local.files[f].hunks.get(picked.hunk)?;
-    (hunk.digest == picked.digest).then_some((f, hunk))
 }
 
 /// The panel's rows, from what was read.
@@ -498,10 +592,11 @@ impl Workspace {
         };
         let rows = session.scm.rows.clone();
         range
-            .filter_map(|ix| rows.get(ix).map(|row| (ix, row)))
-            .map(|(ix, row)| match row {
-                PanelRow::Header(part) => self.render_panel_header(path, session, ix, *part, cx),
-                PanelRow::Conflict(c) => self.render_conflict_row(path, session, ix, *c, cx),
+            .filter_map(|ix| rows.get(ix))
+            .map(|row| (panel_row_key(session, row), row))
+            .map(|(key, row)| match row {
+                PanelRow::Header(part) => self.render_panel_header(path, session, key, *part, cx),
+                PanelRow::Conflict(c) => self.render_conflict_row(path, session, key, *c, cx),
                 PanelRow::Folder {
                     section,
                     path: folder,
@@ -509,13 +604,13 @@ impl Workspace {
                     depth,
                     expanded,
                 } => self.render_folder_row(
-                    path, session, ix, *section, folder, label, *depth, *expanded, cx,
+                    path, session, key, *section, folder, label, *depth, *expanded, cx,
                 ),
                 PanelRow::File { file, depth } => {
-                    self.render_local_row(path, session, ix, *file, *depth, cx)
+                    self.render_local_row(path, session, key, *file, *depth, cx)
                 }
-                PanelRow::Since(file) => self.render_since_row(path, session, ix, *file, cx),
-                PanelRow::Empty(text) => tree_row(("scm-row", ix), 1)
+                PanelRow::Since(file) => self.render_since_row(path, session, key, *file, cx),
+                PanelRow::Empty(text) => tree_row(("scm-row", key), 1)
                     .text_color(theme::faint())
                     .child(text.clone())
                     .into_any_element(),
@@ -528,7 +623,7 @@ impl Workspace {
         &self,
         path: &Path,
         session: &Session,
-        ix: usize,
+        key: u64,
         part: Part,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -545,7 +640,7 @@ impl Workspace {
         };
         let folded = scm.folded.contains(&part);
         let worktree = path.to_path_buf();
-        let group: SharedString = format!("scm-header-{ix}").into();
+        let group: SharedString = format!("scm-header-{key}").into();
         let buttons = match part {
             Part::Merge => vec![(Icon::Plus, "Stage All Merge Changes", Verb::Stage)],
             Part::Staged => vec![(Icon::Minus, "Unstage All", Verb::Unstage)],
@@ -557,7 +652,7 @@ impl Workspace {
         };
         let since = session.diff.since().to_string();
         div()
-            .id(("scm-row", ix))
+            .id(("scm-row", key))
             .group(group.clone())
             .h(px(22.))
             .w_full()
@@ -584,7 +679,7 @@ impl Workspace {
             )
             .children(self.row_buttons(
                 path,
-                ("scm-header-button", ix),
+                ("scm-header-button", key),
                 &group,
                 part,
                 Target::All,
@@ -624,7 +719,7 @@ impl Workspace {
     fn row_buttons(
         &self,
         worktree: &Path,
-        id: (&'static str, usize),
+        id: (&'static str, u64),
         group: &SharedString,
         part: Part,
         target: Target,
@@ -644,7 +739,7 @@ impl Workspace {
             let (worktree, target) = (worktree.to_path_buf(), target.clone());
             row = row.child(
                 div()
-                    .id((id.0, id.1 * 4 + n))
+                    .id(identity_id(id.0, (id.1, n)))
                     .p(px(3.))
                     .rounded_sm()
                     .cursor_pointer()
@@ -668,7 +763,7 @@ impl Workspace {
     fn stage_checkbox(
         &self,
         worktree: &Path,
-        ix: usize,
+        key: u64,
         section: Section,
         target: Target,
         pending: bool,
@@ -684,13 +779,13 @@ impl Workspace {
         let (workspace, worktree) = (cx.entity().downgrade(), worktree.to_path_buf());
         // Its own click never reaches the row, which would open the diff.
         div()
-            .id(("scm-stage", ix))
+            .id(("scm-stage", key))
             .flex_none()
             .flex()
             .items_center()
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
-                Checkbox::new(("scm-stage-box", ix))
+                Checkbox::new(("scm-stage-box", key))
                     .checked(staged)
                     .disabled(pending)
                     .small()
@@ -711,14 +806,14 @@ impl Workspace {
         &self,
         path: &Path,
         session: &Session,
-        ix: usize,
+        key: u64,
         c: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(conflict) = session.scm.status.conflicts.get(c) else {
-            return tree_row(("scm-row", ix), 1).into_any_element();
+            return tree_row(("scm-row", key), 1).into_any_element();
         };
-        let group: SharedString = format!("scm-row-{ix}").into();
+        let group: SharedString = format!("scm-row-{key}").into();
         let pending = session.scm.is_pending(Part::Merge, &conflict.path);
         let (worktree, file) = (path.to_path_buf(), conflict.path.clone());
         let describe = conflict.describe();
@@ -727,7 +822,7 @@ impl Workspace {
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        tree_row(("scm-row", ix), 1)
+        tree_row(("scm-row", key), 1)
             .group(group.clone())
             .pr_2()
             .cursor_pointer()
@@ -758,7 +853,7 @@ impl Workspace {
             .when(!pending, |el| {
                 el.children(self.row_buttons(
                     path,
-                    ("scm-conflict-button", ix),
+                    ("scm-conflict-button", key),
                     &group,
                     Part::Merge,
                     Target::File(conflict.path.clone()),
@@ -786,7 +881,7 @@ impl Workspace {
         &self,
         path: &Path,
         session: &Session,
-        ix: usize,
+        key: u64,
         section: Section,
         folder: &Path,
         label: &str,
@@ -794,7 +889,7 @@ impl Workspace {
         expanded: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let group: SharedString = format!("scm-row-{ix}").into();
+        let group: SharedString = format!("scm-row-{key}").into();
         let (worktree, toggled) = (path.to_path_buf(), folder.to_path_buf());
         let part = Part::of(section);
         let pending = session
@@ -802,7 +897,7 @@ impl Workspace {
             .pending
             .iter()
             .any(|(p, file)| *p == part && file.starts_with(folder));
-        tree_row(("scm-row", ix), depth + 1)
+        tree_row(("scm-row", key), depth + 1)
             .group(group.clone())
             .pr_2()
             .cursor_pointer()
@@ -812,7 +907,7 @@ impl Workspace {
             .child(div().flex_1().min_w_0().truncate().child(label.to_string()))
             .child(self.stage_checkbox(
                 path,
-                ix,
+                key,
                 section,
                 Target::Folder(folder.to_path_buf()),
                 pending,
@@ -835,13 +930,13 @@ impl Workspace {
         &self,
         path: &Path,
         session: &Session,
-        ix: usize,
+        key: u64,
         f: usize,
         depth: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(file) = session.local.files.get(f) else {
-            return tree_row(("scm-row", ix), depth + 1).into_any_element();
+            return tree_row(("scm-row", key), depth + 1).into_any_element();
         };
         let section = if f < session.local.staged {
             Section::Staged
@@ -851,14 +946,14 @@ impl Workspace {
         let part = Part::of(section);
         let pending = session.scm.is_pending(part, &file.path);
         let submodule = session.scm.status.submodules.contains(&file.path);
-        let group: SharedString = format!("scm-row-{ix}").into();
+        let group: SharedString = format!("scm-row-{key}").into();
         let full_path: SharedString = match &file.old_path {
             Some(old) => format!("{} → {}", old.to_string_lossy(), file.label()).into(),
             None => file.label().into(),
         };
         let (worktree, file_path) = (path.to_path_buf(), file.path.clone());
         let staged = section == Section::Staged;
-        tree_row(("scm-row", ix), depth + 1)
+        tree_row(("scm-row", key), depth + 1)
             .group(group.clone())
             .pr_2()
             .cursor_pointer()
@@ -885,7 +980,7 @@ impl Workspace {
             ))
             .child(self.stage_checkbox(
                 path,
-                ix,
+                key,
                 section,
                 Target::File(file.path.clone()),
                 pending,
@@ -917,16 +1012,16 @@ impl Workspace {
         &self,
         path: &Path,
         session: &Session,
-        ix: usize,
+        key: u64,
         f: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(file) = session.diff.files.get(f) else {
-            return tree_row(("scm-row", ix), 1).into_any_element();
+            return tree_row(("scm-row", key), 1).into_any_element();
         };
         let full_path: SharedString = file.label().into();
         let (worktree, file_path) = (path.to_path_buf(), file.path.clone());
-        tree_row(("scm-row", ix), 1)
+        tree_row(("scm-row", key), 1)
             .pr_2()
             .cursor_pointer()
             .hover(|s| s.bg(theme::hover()))
@@ -1281,6 +1376,23 @@ impl Workspace {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
+                // Agents work on while the prompt is up. A file staged,
+                // committed or newly tracked since isn't what was asked
+                // about; what's written to one is caught as it's copied.
+                let shown = this
+                    .sessions
+                    .get(&worktree)
+                    .is_some_and(|s| still_shown(&s.local, &discards));
+                if !shown {
+                    this.notice = Some(Notice {
+                        text: scm::ChangedSinceShown.to_string().into(),
+                        is_error: false,
+                        command: None,
+                    });
+                    this.load_diff(&worktree, cx);
+                    cx.notify();
+                    return;
+                }
                 let pending = discards
                     .iter()
                     .map(|d| (Part::Unstaged, d.path().to_path_buf()))
@@ -1291,13 +1403,13 @@ impl Workspace {
         .detach();
     }
 
-    /// Stages, unstages or discards hunk `h` of file `f` in the Changes tab:
-    /// the lines picked in it, or all of it. Discarding asks first.
+    /// Stages, unstages or discards the hunk in the Changes tab: the lines
+    /// picked in it, or all of it. Discarding asks first. Nothing happens if
+    /// the hunk isn't there as it was drawn.
     pub(super) fn act_on_hunk(
         &mut self,
         worktree: &Path,
-        f: usize,
-        h: usize,
+        id: &HunkId,
         action: HunkAction,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1305,22 +1417,20 @@ impl Workspace {
         let Some(session) = self.sessions.get(worktree) else {
             return;
         };
-        let Some(file) = session.local.files.get(f) else {
+        let Some((file, h)) = id.find(&session.local) else {
             return;
         };
         let Some(hunk) = file.hunks.get(h) else {
             return;
         };
-        let part = match section_of(&session.local, f) {
-            Section::Staged => Part::Staged,
-            Section::Unstaged => Part::Unstaged,
-        };
-        if session.scm.is_pending(part, &file.path) {
+        if session.scm.is_pending(Part::of(id.section), &file.path) || !scm::hunks_allowed(file) {
             return;
         }
         let picked = session
             .scm
-            .picked_in(&session.local, f, h)
+            .picked
+            .as_ref()
+            .filter(|p| p.hunk == *id)
             .map(|p| p.lines.clone())
             .filter(|lines| !lines.is_empty());
         let lines = picked.as_ref().map(BTreeSet::len);
@@ -1390,14 +1500,14 @@ impl Workspace {
         .detach();
     }
 
-    /// Picks or unpicks changed line `l` of hunk `h` of file `f` in the
-    /// Changes tab; with Shift, every changed line from the last one picked
-    /// to it. Lines are picked in one hunk at a time.
+    /// Picks or unpicks changed line `l` of the hunk in the Changes tab;
+    /// with Shift, every changed line from the last one picked to it. Lines
+    /// are picked in one hunk at a time. Nothing happens if the hunk isn't
+    /// there as it was drawn.
     pub(super) fn pick_line(
         &mut self,
         worktree: &Path,
-        f: usize,
-        h: usize,
+        id: &HunkId,
         l: usize,
         range: bool,
         cx: &mut Context<Self>,
@@ -1406,7 +1516,7 @@ impl Workspace {
             return;
         };
         let local = &session.local;
-        let Some(file) = local.files.get(f) else {
+        let Some((file, h)) = id.find(local) else {
             return;
         };
         let Some(hunk) = file.hunks.get(h) else {
@@ -1420,13 +1530,10 @@ impl Workspace {
         if !changed(l) || !scm::hunks_allowed(file) {
             return;
         }
-        let here = session.scm.picked_in(local, f, h).is_some();
+        let here = session.scm.picked.as_ref().is_some_and(|p| p.hunk == *id);
         if !here {
             session.scm.picked = Some(Picked {
-                path: file.path.clone(),
-                section: section_of(local, f),
-                hunk: h,
-                digest: hunk.digest,
+                hunk: id.clone(),
                 lines: BTreeSet::new(),
                 anchor: l,
             });
@@ -1580,6 +1687,21 @@ impl Workspace {
         }
         cx.notify();
     }
+}
+
+/// Whether each file is still in Changes, to be discarded the same way.
+fn still_shown(local: &DiffState, discards: &[Discard]) -> bool {
+    let staged = local.staged.min(local.files.len());
+    let now: HashMap<&Path, &FileDiff> = local
+        .files
+        .get(staged..)
+        .unwrap_or_default()
+        .iter()
+        .map(|f| (f.path.as_path(), f))
+        .collect();
+    discards
+        .iter()
+        .all(|d| now.get(d.path()).is_some_and(|f| Discard::of(f) == *d))
 }
 
 /// What a button or menu item does.

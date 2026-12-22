@@ -54,32 +54,43 @@ pub struct Query {
 }
 
 impl Query {
-    /// The pattern to match lines with, or why the text isn't one.
+    /// The pattern to match lines with, or why the text isn't one. This
+    /// can take tens of milliseconds for a pattern with large repeats, so
+    /// it's not for the UI thread.
     pub fn pattern(&self) -> Result<Regex, String> {
-        let mut pattern = if self.regex {
+        let build = |pattern: &str| {
+            RegexBuilder::new(pattern)
+                .case_insensitive(!self.match_case)
+                .build()
+                .map_err(|error| {
+                    // The library's message ends with the reason, after a
+                    // picture of where in the pattern it is.
+                    let message = error.to_string();
+                    let reason = message
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("not a pattern")
+                        .trim_start_matches("error: ")
+                        .to_string();
+                    format!("Not a pattern: {reason}")
+                })
+        };
+        let pattern = if self.regex {
             self.text.clone()
         } else {
             regex::escape(&self.text)
         };
-        if self.whole_word {
-            pattern = format!(r"\b(?:{pattern})\b");
+        if !self.whole_word {
+            return build(&pattern);
         }
-        RegexBuilder::new(&pattern)
-            .case_insensitive(!self.match_case)
-            .build()
-            .map_err(|error| {
-                // The library's message ends with the reason, after a
-                // picture of where in the pattern it is.
-                let message = error.to_string();
-                let reason = message
-                    .lines()
-                    .rev()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("not a pattern")
-                    .trim_start_matches("error: ")
-                    .to_string();
-                format!("Not a pattern: {reason}")
-            })
+        // Wrapped, a pattern that isn't one can become one that means
+        // something else: `a)|(b` gives `\b(?:a)|(b)\b`. So what was typed
+        // is checked alone first.
+        if self.regex {
+            build(&pattern)?;
+        }
+        build(&format!(r"\b(?:{pattern})\b"))
     }
 }
 
@@ -583,22 +594,12 @@ impl FindPanel {
             cx.notify();
             return;
         }
-        let filter = Filter::new(self.include.read(cx).text(), self.exclude.read(cx).text());
-        let pattern = match query.pattern().and_then(|p| Ok((p, filter?))) {
-            Ok(pattern) => pattern,
-            Err(error) => {
-                self.error = Some(error.into());
-                self.searching = false;
-                cx.notify();
-                return;
-            }
-        };
-        self.error = None;
+        let include = self.include.read(cx).text().to_string();
+        let exclude = self.exclude.read(cx).text().to_string();
         self.searching = true;
         let cancel = Arc::new(AtomicBool::new(false));
         let worktree = self.worktree.clone();
         let stop = cancel.clone();
-        let (pattern, filter) = pattern;
         let task = cx.spawn(async move |this, cx| {
             if !wait.is_zero() {
                 cx.background_executor().timer(wait).await;
@@ -606,6 +607,34 @@ impl FindPanel {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            // Compiled after the pause in typing, and in the background: a
+            // pattern such as `\w{100}{100}` takes tens of milliseconds.
+            // An error shown stays until the text is a pattern again, so it
+            // doesn't blink while it's being fixed.
+            let compiled = cx
+                .background_spawn(async move {
+                    Ok::<_, String>((query.pattern()?, Filter::new(&include, &exclude)?))
+                })
+                .await;
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let (pattern, filter) = match compiled {
+                Ok(compiled) => compiled,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.error = Some(error.into());
+                        this.searching = false;
+                        this.task = None;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.error = None;
+                cx.notify();
+            });
             let result = cx
                 .background_spawn({
                     let stop = stop.clone();
@@ -1006,6 +1035,24 @@ mod tests {
             ..query("foo(")
         };
         assert!(bad.pattern().unwrap_err().starts_with("Not a pattern"));
+    }
+
+    #[test]
+    fn whole_word_does_not_mend_a_broken_pattern() {
+        let broken = Query {
+            regex: true,
+            whole_word: true,
+            ..query("a)|(b")
+        };
+        let error = broken.pattern().unwrap_err();
+        assert!(error.starts_with("Not a pattern"), "{error}");
+        // A good one is still wrapped.
+        let good = Query {
+            regex: true,
+            whole_word: true,
+            ..query("a|b")
+        };
+        assert_eq!(good.pattern().unwrap().find_iter("a ab b").count(), 2);
     }
 
     #[test]

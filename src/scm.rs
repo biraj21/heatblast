@@ -573,18 +573,13 @@ pub fn discard(worktree: &Path, files: &[Discard]) -> Result<()> {
             _ => None,
         })
         .collect();
-    for path in &restore {
-        crate::file_ops::trash_copy(worktree, path)?;
-    }
     if !restore.is_empty() {
+        let backup = crate::file_ops::trash_copies(worktree, &restore)?;
         let args = ["restore", "--worktree", FROM_STDIN[0], FROM_STDIN[1]];
-        write_checked(worktree, &args, &pathspecs(restore.iter().copied()), || {
-            for path in &restore {
-                crate::file_ops::discard_entry(worktree, path)?;
-            }
-            Ok(())
-        })
-        .context("couldn't discard")?;
+        let restored = write_checked(worktree, &args, &pathspecs(restore.iter().copied()), || {
+            as_copied(&backup)
+        });
+        explained(restored, || "couldn't discard".to_string())?;
     }
     let mut intended = Vec::new();
     for file in files {
@@ -610,6 +605,25 @@ pub fn discard(worktree: &Path, files: &[Discard]) -> Result<()> {
         run_writing(worktree, &args, &pathspecs(intended)).context("couldn't discard")?;
     }
     Ok(())
+}
+
+/// Fails with [`ChangedSinceShown`] if a file was written since its copy
+/// went to the Trash, which happens just before Git runs. An agent's write
+/// in between would otherwise be overwritten with no copy anywhere.
+fn as_copied(backup: &crate::file_ops::Backup) -> Result<()> {
+    match backup.changed()? {
+        Some(_) => Err(ChangedSinceShown.into()),
+        None => Ok(()),
+    }
+}
+
+/// Says what failed, except for [`ChangedSinceShown`], which is shown as
+/// it is.
+fn explained<T>(result: Result<T>, what: impl FnOnce() -> String) -> Result<T> {
+    match result {
+        Err(error) if error.is::<ChangedSinceShown>() => Err(error),
+        result => result.with_context(what),
+    }
 }
 
 /// Whether the file still has conflict markers: a line starting with
@@ -746,7 +760,12 @@ pub fn apply_hunk(
     let chosen = split_patch(&patch)
         .and_then(|(header, hunks)| pick_hunk(&hunks, shown, ix).map(|hunk| (header, hunk)));
     let Some((header, chosen)) = chosen else {
-        if file.untracked && disk_is_shown(worktree, &file.path, shown) {
+        // Only while it's still new: one staged since has no diff here
+        // because it changed, not because of how Git stages it.
+        if file.untracked
+            && untracked(worktree, &file.path)?
+            && disk_is_shown(worktree, &file.path, shown)
+        {
             bail!(
                 "Git changes {} as it stages it (a filter or line endings), so it's staged \
                  as a whole file.",
@@ -756,22 +775,38 @@ pub fn apply_hunk(
         return Err(ChangedSinceShown.into());
     };
     let input = build_patch(header, chosen, action, picked)?;
-    let args: &[&str] = match action {
-        HunkAction::Stage => &["apply", "--cached", "--whitespace=nowarn", "-"],
-        HunkAction::Unstage => &["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"],
-        HunkAction::Discard => {
-            crate::file_ops::trash_copy(worktree, &file.path)?;
-            &["apply", "--reverse", "--whitespace=nowarn", "-"]
-        }
+    let (args, backup): (&[&str], _) = match action {
+        HunkAction::Stage => (&["apply", "--cached", "--whitespace=nowarn", "-"], None),
+        HunkAction::Unstage => (
+            &["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"],
+            None,
+        ),
+        HunkAction::Discard => (
+            &["apply", "--reverse", "--whitespace=nowarn", "-"],
+            Some(crate::file_ops::trash_copies(worktree, &[&file.path])?),
+        ),
     };
     let what = if picked.is_some() {
         "the lines"
     } else {
         "the hunk"
     };
-    run_writing(worktree, args, &input)
-        .map(drop)
-        .with_context(|| format!("couldn't apply {what} to {}", name()))
+    let applied = write_checked(worktree, args, &input, || {
+        backup.as_ref().map_or(Ok(()), as_copied)
+    });
+    explained(applied.map(drop), || {
+        format!("couldn't apply {what} to {}", name())
+    })
+}
+
+/// Whether Git's index doesn't have `path`: it's still a new file, not
+/// one staged since it was shown.
+fn untracked(worktree: &Path, path: &Path) -> Result<bool> {
+    let args = ["--literal-pathspecs", "ls-files", "-z", "--"];
+    let mut cmd = git::command(worktree);
+    cmd.args(args).arg(path);
+    let output = git::execute(&mut cmd, None, git::TIMEOUT)?;
+    Ok(git::check(output, &args)?.is_empty())
 }
 
 /// Whether Git LFS stores `path`, whose diff is then of its pointer.

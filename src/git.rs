@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
@@ -26,7 +26,9 @@ pub struct WorktreeEntry {
     pub head: Option<String>,
     pub is_main: bool,
     pub is_bare: bool,
-    pub locked: bool,
+    /// Why it's locked (`git worktree lock`), if it is: the reason given,
+    /// or `""` for none.
+    pub locked: Option<String>,
     pub prunable: bool,
 }
 
@@ -35,7 +37,7 @@ impl WorktreeEntry {
     pub fn label(&self) -> String {
         match (&self.branch, &self.head) {
             (Some(branch), _) => branch.clone(),
-            (None, Some(head)) => format!("detached {}", &head[..head.len().min(7)]),
+            (None, Some(head)) => format!("detached {}", head.get(..7).unwrap_or(head)),
             (None, None) => "detached".into(),
         }
     }
@@ -70,11 +72,49 @@ pub fn repository_variables() -> &'static [&'static str] {
     REPOSITORY_VARIABLES
 }
 
+/// The locale categories `LC_ALL` sets, apart from `LC_MESSAGES`: the
+/// POSIX ones and glibc's own. Setting one a system lacks does nothing.
+const LOCALE_CATEGORIES: &[&str] = &[
+    "LC_CTYPE",
+    "LC_COLLATE",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LC_MONETARY",
+    "LC_PAPER",
+    "LC_NAME",
+    "LC_ADDRESS",
+    "LC_TELEPHONE",
+    "LC_MEASUREMENT",
+    "LC_IDENTIFICATION",
+];
+
+/// Makes Git's messages English, as Heatblast reads some of them ("not a
+/// git repository", "index.lock': File exists", "Binary files"), leaving
+/// every other part of the locale as inherited. In particular the
+/// character set (`LC_CTYPE`) stays, so a hook printing UTF-8, and the
+/// programs it runs, work as in a terminal.
+///
+/// gettext takes messages' language from `LANGUAGE`, unless the messages
+/// locale is "C", which ignores it; that locale comes from `LC_ALL`, else
+/// `LC_MESSAGES`, else `LANG`. So `LC_MESSAGES=C`, and an inherited
+/// `LC_ALL`, which would override it, is replaced by its value for each
+/// other category. `inherited` reads the environment Git would inherit.
+fn english_messages(cmd: &mut Command, inherited: impl Fn(&str) -> Option<OsString>) {
+    if let Some(all) = inherited("LC_ALL").filter(|value| !value.is_empty()) {
+        cmd.env_remove("LC_ALL");
+        for name in LOCALE_CATEGORIES {
+            cmd.env(name, &all);
+        }
+    }
+    cmd.env("LC_MESSAGES", "C").env_remove("LANGUAGE");
+}
+
 pub fn command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     for name in REPOSITORY_VARIABLES {
         cmd.env_remove(name);
     }
+    english_messages(&mut cmd, |name| std::env::var_os(name));
     cmd.arg("-C")
         .arg(dir)
         // Never wait for a password on a terminal we don't have.
@@ -100,13 +140,151 @@ pub const TIMEOUT: Duration = Duration::from_secs(120);
 /// Past this the connection is taken to be hung.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// How long background refreshes leave a folder alone after its Git ran
+/// out of time: 2 minutes, doubling each time it happens again, up to 30.
+/// A Git stuck on a network share that stopped answering can't even be
+/// killed, and the 30 s poll would otherwise start another every time,
+/// each one a process and threads that never go away.
+const BACKOFF_FIRST: Duration = Duration::from_secs(2 * 60);
+const BACKOFF_MOST: Duration = Duration::from_secs(30 * 60);
+
+/// Folders whose Git ran out of time, and until when they're left alone.
+#[derive(Default)]
+struct Stalls(HashMap<PathBuf, Stall>);
+
+struct Stall {
+    /// How many times in a row it ran out of time.
+    times: u32,
+    until: Instant,
+    /// The Git commands that ran out of time there (`status`) and haven't
+    /// finished since. Another one finishing says nothing: on a slow disk
+    /// `rev-parse` answers at once while `status` hangs.
+    commands: HashSet<String>,
+}
+
+impl Stalls {
+    /// Notes that `command` in `dir` ran out of time at `now`. Returns how
+    /// long the folder is now left alone, unless it already was: several
+    /// commands of one refresh time out together, and count once.
+    fn timed_out(&mut self, dir: &Path, command: &str, now: Instant) -> Option<Duration> {
+        let stall = self.0.entry(dir.to_path_buf()).or_insert(Stall {
+            times: 0,
+            until: now,
+            commands: HashSet::new(),
+        });
+        // In a folder that's stuck, the next refresh runs out of time too,
+        // soon after the wait. This one is trouble of its own: what ran out
+        // of time before may be a command that was only ever run once.
+        if now.saturating_duration_since(stall.until) > BACKOFF_MOST {
+            stall.times = 0;
+            stall.commands.clear();
+        }
+        stall.commands.insert(command.to_string());
+        if now < stall.until {
+            return None;
+        }
+        stall.times = stall.times.saturating_add(1);
+        let doublings = stall.times.saturating_sub(1).min(5);
+        let wait = BACKOFF_FIRST
+            .saturating_mul(1 << doublings)
+            .min(BACKOFF_MOST);
+        stall.until = now + wait;
+        Some(wait)
+    }
+
+    /// Notes that `command` in `dir` finished in time. Returns whether that
+    /// ends the folder's wait: every command that ran out of time has now
+    /// finished.
+    fn answered(&mut self, dir: &Path, command: &str) -> bool {
+        let Some(stall) = self.0.get_mut(dir) else {
+            return false;
+        };
+        stall.commands.remove(command);
+        stall.commands.is_empty() && self.0.remove(dir).is_some()
+    }
+
+    fn waiting(&self, dir: &Path, now: Instant) -> bool {
+        self.0.get(dir).is_some_and(|stall| now < stall.until)
+    }
+}
+
+static STALLS: std::sync::LazyLock<std::sync::Mutex<Stalls>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn stalls() -> std::sync::MutexGuard<'static, Stalls> {
+    STALLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Notes that Git's `command` ran out of time in `dir`, so background
+/// refreshes of it wait a while (see [`BACKOFF_FIRST`]).
+pub(crate) fn stalled(dir: &Path, command: &str) {
+    let Some(wait) = stalls().timed_out(dir, command, Instant::now()) else {
+        return;
+    };
+    log::warn!(
+        "git {command} in {} didn't finish in {} s; background refreshes of it wait {} min",
+        crate::paths::display(dir),
+        TIMEOUT.as_secs(),
+        wait.as_secs() / 60
+    );
+}
+
+fn answered(dir: &Path, command: &str) {
+    if stalls().answered(dir, command) {
+        log::info!("Git in {} answers again", crate::paths::display(dir));
+    }
+}
+
+/// Whether background refreshes should leave `dir` alone for now, because
+/// Git there ran out of time lately. Commands the person asks for still
+/// run, and the ones that ran out of time finishing ends the wait.
+pub fn backing_off(dir: &Path) -> bool {
+    stalls().waiting(dir, Instant::now())
+}
+
+/// Ends every wait [`backing_off`] reports, for a refresh the person asked for.
+pub fn retry_stalled() {
+    stalls().0.clear();
+}
+
+/// How long a wait on Git's pipes goes on once Git itself has exited.
+/// Something Git started can still hold them: a hook's `indexer &` that
+/// didn't redirect its output keeps them open for as long as it runs.
+///
+/// On Unix the thread reading a pipe takes exactly what Git left in it, then
+/// says that's all (see [`until_readable`]), so this only bounds how long a
+/// machine under heavy load may take to run that thread. Past it, reading
+/// fails: output cut short must never pass for all of it.
+///
+/// Elsewhere there's no telling, so what's read later than this isn't taken
+/// for Git's, and what hasn't come by then isn't waited for.
+const AFTER_EXIT: Duration = if cfg!(unix) {
+    Duration::from_secs(30)
+} else {
+    Duration::from_millis(1500)
+};
+
+/// How often a wait on Git's pipes looks whether Git has exited.
+const EXIT_POLL: Duration = Duration::from_millis(50);
+
 /// The child and all its I/O share one deadline. A helper can keep a pipe
 /// open after Git exits, and Git can close its own pipes before exiting.
 struct Guarded {
+    /// Until Git has exited and been reaped.
     child: Option<Child>,
+    /// Git's status, and when its exit was seen.
+    exited: Option<(ExitStatus, Instant)>,
     #[cfg(windows)]
     job: Option<WindowsJob>,
     deadline: Instant,
+    /// Tells the threads reading Git's pipes when it exited, or stopped
+    /// being waited for.
+    done: Arc<OnceLock<Instant>>,
+    /// The folder Git was run in and which command it is, when running out
+    /// of time there counts towards [`backing_off`].
+    counted: Option<(PathBuf, String)>,
 }
 
 impl Guarded {
@@ -116,6 +294,11 @@ impl Guarded {
             use std::os::unix::process::CommandExt as _;
             cmd.process_group(0);
         }
+        // Only the usual deadline says the folder stopped answering; a push
+        // or fetch runs out of time on the network, and a commit in its hooks.
+        let counted = (timeout == TIMEOUT)
+            .then(|| folder_and_command(cmd))
+            .flatten();
         let mut child = cmd.spawn().context("could not run git. Is it installed?")?;
         #[cfg(windows)]
         let job = WindowsJob::assign(&child);
@@ -127,32 +310,126 @@ impl Guarded {
         Ok((
             Self {
                 child: Some(child),
+                exited: None,
                 #[cfg(windows)]
                 job,
                 deadline: Instant::now() + timeout,
+                done: Arc::default(),
+                counted,
             },
             pipes,
         ))
     }
 
-    fn receive<T>(&self, receiver: &mpsc::Receiver<T>) -> io::Result<T> {
-        receive(receiver, self.deadline)
+    /// Notes Git's exit if it has happened, without waiting for it.
+    fn poll_exit(&mut self) -> io::Result<()> {
+        if self.exited.is_none()
+            && let Some(child) = self.child.as_mut()
+            && let Some(status) = child.try_wait()?
+        {
+            self.child = None;
+            let now = Instant::now();
+            self.exited = Some((status, now));
+            let _ = self.done.set(now);
+            if let Some((dir, command)) = &self.counted {
+                answered(dir, command);
+            }
+        }
+        Ok(())
+    }
+
+    /// The error for running out of time, noting it for [`backing_off`].
+    fn timed_out(&self) -> io::Error {
+        if let Some((dir, command)) = &self.counted {
+            stalled(dir, command);
+        }
+        timed_out()
+    }
+
+    /// The next thing `receiver` brings, waiting until the deadline while
+    /// Git runs, and [`AFTER_EXIT`] once it has exited; then, where that's
+    /// no error, `None`.
+    ///
+    /// Git's exit and the deadline are looked at before each wait, not only
+    /// once nothing comes: something Git started that keeps printing would
+    /// put that off for ever.
+    fn receive<T>(&mut self, receiver: &mpsc::Receiver<T>) -> io::Result<Option<T>> {
+        let started = Instant::now();
+        loop {
+            self.poll_exit()?;
+            let now = Instant::now();
+            let until = match self.exited {
+                None if now >= self.deadline => return Err(self.timed_out()),
+                None => self.deadline.min(now + EXIT_POLL),
+                // Counted from when it's waited for: the caller may have
+                // been busy with the piece before.
+                Some((_, at)) => at.max(started) + AFTER_EXIT,
+            };
+            match receiver.recv_timeout(until.saturating_duration_since(now)) {
+                Ok(value) => return Ok(Some(value)),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if self.exited.is_none() => {}
+                Err(mpsc::RecvTimeoutError::Timeout) if cfg!(unix) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "git finished, but its output couldn't be read in time",
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(None),
+            }
+        }
+    }
+
+    /// Everything Git wrote to a pipe read by [`read_bounded`].
+    fn collect(&mut self, pieces: &mpsc::Receiver<io::Result<Vec<u8>>>) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        while let Some(piece) = self.receive(pieces)? {
+            let piece = piece?;
+            if piece.is_empty() {
+                break;
+            }
+            bytes.extend_from_slice(&piece);
+        }
+        Ok(bytes)
     }
 
     fn wait(mut self) -> Result<ExitStatus> {
-        let child = self.child.as_mut().expect("the child is still owned");
         loop {
-            if let Some(status) = child.try_wait()? {
-                self.child.take();
+            self.poll_exit()?;
+            if let Some((status, _)) = self.exited {
                 return Ok(status);
             }
             let remaining = self.deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(timed_out().into());
+                return Err(self.timed_out().into());
             }
             std::thread::sleep(remaining.min(Duration::from_millis(5)));
         }
     }
+}
+
+/// The folder a command made by [`command`] runs in, which follows its
+/// leading `-C`, and which Git command it is: the first argument after
+/// Git's own options, of which `-c` takes a value.
+fn folder_and_command(cmd: &Command) -> Option<(PathBuf, String)> {
+    if cmd.get_program() != "git" {
+        return None;
+    }
+    let mut args = cmd.get_args();
+    let dir = match (args.next(), args.next()) {
+        (Some(flag), Some(dir)) if flag == "-C" => PathBuf::from(dir),
+        _ => return None,
+    };
+    while let Some(arg) = args.next() {
+        if arg == "-c" {
+            args.next();
+        } else if !arg.as_encoded_bytes().starts_with(b"-") {
+            return Some((dir, arg.to_string_lossy().into_owned()));
+        }
+    }
+    None
 }
 
 /// How long a Git that's being stopped gets to finish on its own after
@@ -162,6 +439,7 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 
 impl Drop for Guarded {
     fn drop(&mut self) {
+        let _ = self.done.set(Instant::now());
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
             {
@@ -204,7 +482,7 @@ impl Drop for Guarded {
 /// Whether the child `pid` has exited, without reaping it, so its id stays
 /// reserved until it's waited for.
 #[cfg(unix)]
-fn exited(pid: libc::pid_t) -> bool {
+pub(crate) fn exited(pid: libc::pid_t) -> bool {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // WNOWAIT leaves the child waitable; WNOHANG returns at once.
     let result = unsafe {
@@ -262,102 +540,186 @@ fn timed_out() -> io::Error {
     )
 }
 
-fn receive<T>(receiver: &mpsc::Receiver<T>, deadline: Instant) -> io::Result<T> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(timed_out());
-    }
-    receiver
-        .recv_timeout(remaining)
-        .map_err(|error| match error {
-            mpsc::RecvTimeoutError::Timeout => timed_out(),
-            mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::UnexpectedEof.into(),
-        })
+/// Git's end of a pipe, for a thread to read.
+#[cfg(unix)]
+trait Pipe: io::Read + std::os::fd::AsRawFd + Send + 'static {}
+#[cfg(unix)]
+impl<T: io::Read + std::os::fd::AsRawFd + Send + 'static> Pipe for T {}
+#[cfg(not(unix))]
+trait Pipe: io::Read + Send + 'static {}
+#[cfg(not(unix))]
+impl<T: io::Read + Send + 'static> Pipe for T {}
+
+fn read_on_thread(pipe: impl Pipe, process: &Guarded) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+    read_bounded(pipe, process, u64::MAX)
 }
 
-fn read_on_thread(pipe: impl io::Read + Send + 'static) -> mpsc::Receiver<io::Result<Vec<u8>>> {
-    read_bounded(pipe, u64::MAX)
-}
-
+/// Reads `pipe` on its own thread, in pieces as they come, for
+/// [`Guarded::collect`]: an empty piece says that's all. Past `limit` bytes
+/// it stops, with an error.
 fn read_bounded(
-    mut pipe: impl io::Read + Send + 'static,
+    pipe: impl Pipe,
+    process: &Guarded,
     limit: u64,
 ) -> mpsc::Receiver<io::Result<Vec<u8>>> {
     let (send, receive) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = pipe
-            .by_ref()
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .and_then(|_| {
-                if bytes.len() as u64 > limit {
-                    Err(io::Error::new(
-                        io::ErrorKind::FileTooLarge,
-                        "output too large for this operation",
-                    ))
-                } else {
-                    Ok(bytes)
-                }
-            });
-        let _ = send.send(result);
-    });
+    let done = process.done.clone();
+    read_pieces(pipe, limit, done, move |piece| send.send(piece).is_ok());
     receive
 }
 
-fn write_on_thread(mut pipe: std::process::ChildStdin, input: Vec<u8>) -> mpsc::Receiver<()> {
-    let (send, receive) = mpsc::channel();
+/// Waits until `pipe` has something to read, or has closed: `None`. Or, once
+/// Git has exited, says how many bytes are in it: the last that Git wrote,
+/// however long something it started keeps the pipe open and prints to it.
+#[cfg(unix)]
+fn until_readable(pipe: &impl Pipe, done: &OnceLock<Instant>) -> io::Result<Option<usize>> {
+    let fd = pipe.as_raw_fd();
+    loop {
+        // Asked before the pipe is looked at, not after: what's in the pipe
+        // then includes everything Git wrote.
+        if done.get().is_some() {
+            let mut waiting: libc::c_int = 0;
+            // SAFETY: the pipe is open for the length of the call, which
+            // writes one int.
+            if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut waiting) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(Some(usize::try_from(waiting).unwrap_or(0)));
+        }
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd, open and writable for the length of the call.
+        match unsafe { libc::poll(&mut poll, 1, EXIT_POLL.as_millis() as libc::c_int) } {
+            0 => {}
+            ready if ready > 0 => return Ok(None),
+            _ => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+/// Elsewhere a pipe can't be waited on this way, so it's just read, until
+/// Git has been gone for [`AFTER_EXIT`].
+#[cfg(not(unix))]
+fn until_readable(_: &impl Pipe, done: &OnceLock<Instant>) -> io::Result<Option<usize>> {
+    let over = done.get().is_some_and(|at| at.elapsed() > AFTER_EXIT);
+    Ok(over.then_some(0))
+}
+
+/// Reads `pipe` on its own thread, handing each piece to `send` until it
+/// closes or holds nothing more from a Git that's `done` (an empty piece),
+/// fails, passes `limit` bytes, or `send` says no one is listening.
+fn read_pieces(
+    mut pipe: impl Pipe,
+    limit: u64,
+    done: Arc<OnceLock<Instant>>,
+    send: impl Fn(io::Result<Vec<u8>>) -> bool + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let mut buffer = vec![0; 1 << 16];
+        let mut total: u64 = 0;
+        // How much is left of what Git wrote, once it has exited.
+        let mut left: Option<usize> = None;
+        loop {
+            if left.is_none() {
+                left = match until_readable(&pipe, &done) {
+                    Ok(left) => left,
+                    Err(error) => {
+                        send(Err(error));
+                        break;
+                    }
+                };
+            }
+            if left == Some(0) {
+                send(Ok(Vec::new()));
+                // Something Git started may go on printing, and closing the
+                // pipe would stop it: it's read, for nothing, until then.
+                let _ = io::copy(&mut pipe, &mut io::sink());
+                break;
+            }
+            let most = left.unwrap_or(usize::MAX).min(buffer.len());
+            match pipe.read(buffer.get_mut(..most).unwrap_or_default()) {
+                Ok(0) => {
+                    send(Ok(Vec::new()));
+                    break;
+                }
+                Ok(n) => {
+                    left = left.map(|left| left.saturating_sub(n));
+                    total = total.saturating_add(n as u64);
+                    if total > limit {
+                        send(Err(io::Error::new(
+                            io::ErrorKind::FileTooLarge,
+                            "output too large for this operation",
+                        )));
+                        break;
+                    }
+                    let piece = buffer.get(..n).unwrap_or_default().to_vec();
+                    if !send(Ok(piece)) {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    send(Err(error));
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// Writes `input` to Git on its own thread, as Git may print before it has
+/// read it all. It isn't waited for: Git reads what it wants, and how it
+/// exits says how that went.
+fn write_on_thread(mut pipe: std::process::ChildStdin, input: Vec<u8>) {
     std::thread::spawn(move || {
         let _ = pipe.write_all(&input);
-        let _ = send.send(());
     });
-    receive
 }
 
-struct TimedReader {
+/// Git's standard output as it streams, within the process's deadline.
+struct TimedReader<'a> {
     chunks: mpsc::Receiver<io::Result<Vec<u8>>>,
     current: io::Cursor<Vec<u8>>,
-    deadline: Instant,
+    process: &'a mut Guarded,
     eof: bool,
 }
 
-impl TimedReader {
-    fn new(mut pipe: impl io::Read + Send + 'static, deadline: Instant) -> Self {
+impl<'a> TimedReader<'a> {
+    fn new(pipe: impl Pipe, process: &'a mut Guarded) -> Self {
+        // A couple of pieces ahead at most, so a huge output isn't all
+        // held at once.
         let (send, chunks) = mpsc::sync_channel(2);
-        std::thread::spawn(move || {
-            let mut buffer = vec![0; 1 << 16];
-            loop {
-                match pipe.read(&mut buffer) {
-                    Ok(0) => {
-                        let _ = send.send(Ok(Vec::new()));
-                        break;
-                    }
-                    Ok(n) if send.send(Ok(buffer[..n].to_vec())).is_ok() => {}
-                    Ok(_) => break,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => {
-                        let _ = send.send(Err(error));
-                        break;
-                    }
-                }
-            }
-        });
+        let done = process.done.clone();
+        read_pieces(pipe, u64::MAX, done, move |piece| send.send(piece).is_ok());
         Self {
             chunks,
             current: io::Cursor::default(),
-            deadline,
+            process,
             eof: false,
         }
     }
 }
 
-impl io::Read for TimedReader {
+impl io::Read for TimedReader<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let n = self.current.read(out)?;
         if n != 0 || out.is_empty() || self.eof {
             return Ok(n);
         }
-        let chunk = receive(&self.chunks, self.deadline)??;
+        // Nothing (`None`) is the end too: see [`AFTER_EXIT`].
+        let chunk = self
+            .process
+            .receive(&self.chunks)?
+            .transpose()?
+            .unwrap_or_default();
         self.eof = chunk.is_empty();
         self.current = io::Cursor::new(chunk);
         self.current.read(out)
@@ -373,7 +735,8 @@ pub(crate) fn execute(
 }
 
 /// The same deadline covers the child and both pipes, even when a
-/// descendant inherits a pipe and outlives its parent.
+/// descendant inherits a pipe and outlives its parent. Such a descendant
+/// isn't waited for once Git has exited.
 pub(crate) fn execute_bounded(
     cmd: &mut Command,
     input: Option<Vec<u8>>,
@@ -387,18 +750,14 @@ pub(crate) fn execute_bounded(
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let (process, pipes) = Guarded::spawn(cmd, timeout)?;
-    let writer = pipes
-        .stdin
-        .zip(input)
-        .map(|(stdin, input)| write_on_thread(stdin, input));
-    let stdout = read_bounded(pipes.stdout.context("no stdout for git")?, limit);
-    let stderr = read_bounded(pipes.stderr.context("no stderr for git")?, limit);
-    let stdout = process.receive(&stdout)??;
-    let stderr = process.receive(&stderr)??;
-    if let Some(writer) = writer {
-        process.receive(&writer)?;
+    let (mut process, pipes) = Guarded::spawn(cmd, timeout)?;
+    if let Some((stdin, input)) = pipes.stdin.zip(input) {
+        write_on_thread(stdin, input);
     }
+    let stdout = read_bounded(pipes.stdout.context("no stdout for git")?, &process, limit);
+    let stderr = read_bounded(pipes.stderr.context("no stderr for git")?, &process, limit);
+    let stdout = process.collect(&stdout)?;
+    let stderr = process.collect(&stderr)?;
     let status = process.wait()?;
     Ok(Output {
         status,
@@ -434,11 +793,10 @@ pub fn stream_command(
     line: &mut dyn FnMut(&[u8], bool, u64),
 ) -> Result<()> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (process, pipes) = Guarded::spawn(cmd, TIMEOUT)?;
-    let errors = read_on_thread(pipes.stderr.context("no stderr for git")?);
+    let (mut process, pipes) = Guarded::spawn(cmd, TIMEOUT)?;
+    let errors = read_on_thread(pipes.stderr.context("no stderr for git")?, &process);
     let stdout = pipes.stdout.context("no stdout for git")?;
-    let mut reader =
-        io::BufReader::with_capacity(1 << 16, TimedReader::new(stdout, process.deadline));
+    let mut reader = io::BufReader::with_capacity(1 << 16, TimedReader::new(stdout, &mut process));
     let mut buffer = Vec::new();
     let mut cut = false;
     let mut sum = text::FNV_START;
@@ -468,7 +826,8 @@ pub fn stream_command(
             sum = text::FNV_START;
         }
     }
-    let stderr = process.receive(&errors)??;
+    drop(reader);
+    let stderr = process.collect(&errors)?;
     let status = process.wait()?;
     check(
         Output {
@@ -561,7 +920,7 @@ pub fn parse_worktree_list(output: &[u8]) -> Vec<WorktreeEntry> {
                 head: None,
                 is_main: entries.is_empty(),
                 is_bare: false,
-                locked: false,
+                locked: None,
                 prunable: false,
             });
             continue;
@@ -583,7 +942,7 @@ pub fn parse_worktree_list(output: &[u8]) -> Vec<WorktreeEntry> {
                 )
             }
             b"bare" => entry.is_bare = true,
-            b"locked" => entry.locked = true,
+            b"locked" => entry.locked = Some(value.trim().to_string()),
             b"prunable" => entry.prunable = true,
             _ => {}
         }
@@ -1311,7 +1670,8 @@ fn add_checkout(
     Ok(record_base(repo, branch, &base).err().map(|error| {
         log::warn!("couldn't record where {branch} started: {error:#}");
         format!(
-            "Couldn't record that {branch} started from {}, so it's compared with the              project's base branch.",
+            "Couldn't record that {branch} started from {}, so it's compared with the \
+             project's base branch.",
             short_ref(&base)
         )
     }))
@@ -1333,9 +1693,13 @@ pub fn listed_path(repo: &Path, path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+/// Deletes a worktree's folder and Git's record of it. Without `force`, Git
+/// refuses one with changes or untracked files. It would delete untracked
+/// ones where `status.showUntrackedFiles` is `no`, so that's overridden: a
+/// file written since [`has_uncommitted`] was asked is still caught.
 pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     let mut cmd = command(repo);
-    cmd.args(["worktree", "remove"]);
+    cmd.args(["-c", "status.showUntrackedFiles=all", "worktree", "remove"]);
     if force {
         cmd.arg("--force");
     }
@@ -1348,6 +1712,10 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
 /// Whether the worktree has what `git worktree remove` refuses to delete
 /// without `--force`: changes, staged or not, and files that are neither
 /// tracked nor ignored. It never takes `index.lock`.
+///
+/// Untracked files are always counted: `git worktree remove` follows the
+/// user's `status.showUntrackedFiles`, so with `no` it deletes them
+/// without `--force`, and only this question stands in the way.
 pub fn has_uncommitted(worktree: &Path) -> Result<bool> {
     let output = run_bytes(
         worktree,
@@ -1357,9 +1725,204 @@ pub fn has_uncommitted(worktree: &Path) -> Result<bool> {
             "--porcelain",
             "-z",
             "--ignore-submodules=none",
+            "--untracked-files=all",
         ],
     )?;
     Ok(!output.is_empty())
+}
+
+/// Why `worktree` is locked, if it is (see [`WorktreeEntry::locked`]).
+/// `git worktree remove` refuses a locked worktree unless forced twice,
+/// which Heatblast never does. Asked of the repository, not the worktree,
+/// whose folder may be on a disk that isn't there: what locks are for.
+pub fn lock_reason(repo: &Path, worktree: &Path) -> Result<Option<String>> {
+    Ok(list_worktrees(repo)?
+        .into_iter()
+        .find(|entry| entry.path == worktree)
+        .and_then(|entry| entry.locked))
+}
+
+/// Whether `worktree` has submodules, which makes `git worktree remove`
+/// refuse without `--force`. Asked as Git asks it: either its Git folder
+/// has a `modules` folder, where the submodules' own repositories are, and
+/// stay after `git submodule deinit` or a switch to a branch without them;
+/// or a submodule in the index has a `.git` in its folder.
+pub fn has_submodules(worktree: &Path) -> Result<bool> {
+    let dir = run_bytes(
+        worktree,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    )?;
+    if path_from_bytes(dir.trim_ascii_end())
+        .join("modules")
+        .is_dir()
+    {
+        return Ok(true);
+    }
+    let staged = run_bytes(worktree, &["ls-files", "--stage", "-z"])?;
+    Ok(nul_fields(&staged).any(|record| {
+        // `<mode> <id> <stage>\t<path>`
+        let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+            return false;
+        };
+        let (info, path) = record.split_at(tab);
+        let path = path.get(1..).unwrap_or_default();
+        info.starts_with(b"160000 ")
+            && std::fs::symlink_metadata(worktree.join(path_from_bytes(path)).join(".git")).is_ok()
+    }))
+}
+
+/// Files Git ignores in `worktree` that nothing else keeps, relative to it,
+/// a folder as `name/`: what deleting the worktree loses for good, such as
+/// a `.env.local` made there or a local database. Links (shared files) are
+/// left out, as deleting one leaves what it points to, and so is whatever
+/// the main worktree has too: a `.worktreeinclude` copy still the same, or
+/// what tools make again (see [`MADE_AGAIN`]). A folder both have is looked
+/// through; one too big for that is named whole, as it may hold something.
+pub fn ignored_only_here(main: &Path, worktree: &Path) -> Result<Vec<String>> {
+    ignored_only_here_within(main, worktree, 5_000)
+}
+
+/// [`ignored_only_here`], looking at `entries` files and folders at most in
+/// each folder both worktrees have.
+fn ignored_only_here_within(main: &Path, worktree: &Path, entries: usize) -> Result<Vec<String>> {
+    let output = run_bytes(
+        worktree,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ],
+    )?;
+    let mut names = Vec::new();
+    for field in nul_fields(&output) {
+        let relative = path_from_bytes(field.strip_suffix(b"/").unwrap_or(field));
+        let mut look = OnlyHere {
+            main,
+            worktree,
+            entries,
+            bytes: 32 << 20,
+            names: Vec::new(),
+        };
+        if look.at(&relative) {
+            names.append(&mut look.names);
+        } else {
+            names.push(format!("{}/", crate::paths::display(&relative)));
+        }
+    }
+    Ok(names)
+}
+
+/// Ignored folders that installing or building makes again. The main
+/// worktree's differ from another's as a matter of course, by thousands of
+/// files, and none of them is work to lose.
+const MADE_AGAIN: &[&str] = &[
+    "node_modules",
+    "target",
+    "build",
+    "dist",
+    "out",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    ".gradle",
+    "Pods",
+    "DerivedData",
+];
+
+/// Looks for what's in `worktree` but not the same in `main`, by name and
+/// contents, within limits.
+struct OnlyHere<'a> {
+    main: &'a Path,
+    worktree: &'a Path,
+    /// How many more files and folders to look at.
+    entries: usize,
+    /// How many more bytes to compare.
+    bytes: u64,
+    names: Vec<String>,
+}
+
+impl OnlyHere<'_> {
+    /// Names what's only here of `relative`, a file or a folder. False once
+    /// past a limit.
+    fn at(&mut self, relative: &Path) -> bool {
+        let Some(entries) = self.entries.checked_sub(1) else {
+            return false;
+        };
+        self.entries = entries;
+        let folder = self.worktree.join(relative);
+        let Ok(here) = std::fs::symlink_metadata(&folder) else {
+            return true;
+        };
+        if here.is_symlink() {
+            return true;
+        }
+        let name = crate::paths::display(relative);
+        let there = std::fs::symlink_metadata(self.main.join(relative)).ok();
+        if !here.is_dir() {
+            return match self.same_file(relative, &here, there.as_ref()) {
+                Some(true) => true,
+                Some(false) => {
+                    self.names.push(name);
+                    true
+                }
+                None => false,
+            };
+        }
+        let children = std::fs::read_dir(&folder)
+            .and_then(|children| children.map(|c| Ok(c?.file_name())).collect());
+        let mut children: Vec<OsString> = match children {
+            Ok(children) if there.is_some_and(|there| there.is_dir()) => children,
+            // Not in the main worktree, or it can't be read to tell.
+            _ => {
+                self.names.push(format!("{name}/"));
+                return true;
+            }
+        };
+        if relative
+            .file_name()
+            .is_some_and(|name| MADE_AGAIN.iter().any(|made| name == *made))
+        {
+            return true;
+        }
+        children.sort();
+        children.iter().all(|child| self.at(&relative.join(child)))
+    }
+
+    /// Whether the main worktree's `relative` is a file with the same
+    /// contents, or `None` past the limit on bytes. Files over 1 MB aren't
+    /// compared, so a big database both have still counts as only here.
+    fn same_file(
+        &mut self,
+        relative: &Path,
+        here: &std::fs::Metadata,
+        there: Option<&std::fs::Metadata>,
+    ) -> Option<bool> {
+        const COMPARED: u64 = 1 << 20;
+        let same_size = there.is_some_and(|there| there.is_file() && there.len() == here.len());
+        if !here.is_file() || !same_size || here.len() > COMPARED {
+            return Some(false);
+        }
+        self.bytes = self.bytes.checked_sub(here.len())?;
+        Some(matches!(
+            (
+                std::fs::read(self.main.join(relative)),
+                std::fs::read(self.worktree.join(relative)),
+            ),
+            (Ok(a), Ok(b)) if a == b
+        ))
+    }
 }
 
 /// Pushes the worktree's branch to a same-named branch on `origin`.
@@ -2325,21 +2888,29 @@ impl PrivateIndex {
 /// for Git to answer.
 fn index_path(worktree: &Path) -> Option<PathBuf> {
     let dot_git = worktree.join(".git");
-    let info = std::fs::symlink_metadata(&dot_git).ok()?;
-    if info.is_dir() {
+    if std::fs::symlink_metadata(&dot_git).ok()?.is_dir() {
         return Some(dot_git.join("index"));
     }
-    if !info.is_file() {
+    linked_git_dir(worktree).map(|dir| dir.join("index"))
+}
+
+/// The folder Git keeps a linked worktree's own state in (its HEAD and
+/// index), from the `.git` file at its top: `gitdir: <path>`, absolute or
+/// relative to the worktree. `None` for a main worktree, whose `.git` is
+/// that folder, and for a `.git` that's a link, or doesn't name a folder
+/// that exists, which Git would refuse too.
+pub fn linked_git_dir(worktree: &Path) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    if !std::fs::symlink_metadata(&dot_git).ok()?.is_file() {
         return None;
     }
-    // `gitdir: <path>`, absolute or relative to the worktree.
     let text = std::fs::read_to_string(&dot_git).ok()?;
     let dir = text.lines().next()?.strip_prefix("gitdir:")?.trim();
     if dir.is_empty() {
         return None;
     }
     let dir = worktree.join(dir);
-    dir.is_dir().then(|| dir.join("index"))
+    dir.is_dir().then_some(dir)
 }
 
 /// Every file that differs from the compare point, committed or not, plus
@@ -2571,18 +3142,27 @@ pub fn ignored(worktree: &Path, paths: &[PathBuf]) -> Result<HashSet<PathBuf>> {
         .collect();
     outermost.sort();
     let mut tracked = Vec::new();
-    for chunk in outermost.chunks(500) {
+    for batch in argument_batches(&outermost) {
         let mut cmd = command(worktree);
         // Paths are names, not patterns: `[` or `*` in one means itself.
         cmd.args(["--literal-pathspecs", "ls-files", "-z", "--cached", "--"]);
-        cmd.args(chunk);
+        cmd.args(batch);
         let output = execute(&mut cmd, None, TIMEOUT)?;
         tracked.extend(nul_fields(&check(output, &["ls-files"])?).map(path_from_bytes));
     }
+    tracked.sort();
     Ok(matched
         .into_iter()
-        .filter(|p| !tracked.iter().any(|t| t.starts_with(p)))
+        .filter(|p| !holds_any(&tracked, p))
         .collect())
+}
+
+/// Whether `sorted` has `path` or anything inside it. Paths sort by their
+/// parts, so those come together, right where `path` would go: `a`, `a/b`,
+/// then `a-b`.
+fn holds_any(sorted: &[PathBuf], path: &Path) -> bool {
+    let at = sorted.partition_point(|p| p.as_path() < path);
+    sorted.get(at).is_some_and(|p| p.starts_with(path))
 }
 
 /// The paths an ignore rule matches, tracked or not.
@@ -2620,7 +3200,6 @@ pub fn read_blobs(
     max: u64,
     total: u64,
 ) -> Result<HashMap<String, Vec<u8>>> {
-    let mut blobs = HashMap::new();
     let mut unique: Vec<&str> = Vec::new();
     let mut seen = HashSet::new();
     for id in ids {
@@ -2629,7 +3208,7 @@ pub fn read_blobs(
         }
     }
     if unique.is_empty() {
-        return Ok(blobs);
+        return Ok(HashMap::new());
     }
     let lines = |ids: &[&str]| -> Vec<u8> {
         ids.iter()
@@ -2656,44 +3235,67 @@ pub fn read_blobs(
         })
         .collect();
     if small.is_empty() {
-        return Ok(blobs);
+        return Ok(HashMap::new());
     }
-    let args = ["cat-file", "--batch"];
     let mut cmd = command(repo);
-    cmd.args(args)
-        .stdin(Stdio::piped())
+    cmd.args(["cat-file", "--batch"]);
+    read_batch(&mut cmd, lines(&small), TIMEOUT)
+}
+
+/// Runs `cmd`, a `cat-file --batch`, asking for the objects in `input` and
+/// reading each one straight into its place. An object that's gone since
+/// it was asked about is passed over; output that isn't what's expected
+/// ends the reading there, with Git stopped, and what was read is kept.
+fn read_batch(
+    cmd: &mut Command,
+    input: Vec<u8>,
+    timeout: Duration,
+) -> Result<HashMap<String, Vec<u8>>> {
+    let args = ["cat-file", "--batch"];
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (process, pipes) = Guarded::spawn(&mut cmd, TIMEOUT)?;
-    let input = lines(&small);
-    let writer = pipes.stdin.map(|stdin| write_on_thread(stdin, input));
-    let errors = read_on_thread(pipes.stderr.context("no stderr for git")?);
+    let (mut process, pipes) = Guarded::spawn(cmd, timeout)?;
+    if let Some(stdin) = pipes.stdin {
+        write_on_thread(stdin, input);
+    }
+    let errors = read_on_thread(pipes.stderr.context("no stderr for git")?, &process);
     let stdout = pipes.stdout.context("no stdout for git")?;
-    let mut reader = io::BufReader::new(TimedReader::new(stdout, process.deadline));
-    // Each is `<id> blob <size>\n`, the contents, and `\n`.
+    let mut reader = io::BufReader::new(TimedReader::new(stdout, &mut process));
+    let mut blobs = HashMap::new();
+    // Each is `<id> blob <size>\n`, the contents, and `\n`; or
+    // `<id> missing\n` with nothing after.
     let mut header = String::new();
-    loop {
+    let complete = loop {
         header.clear();
         if std::io::BufRead::read_line(&mut reader, &mut header)? == 0 {
-            break;
+            break true;
         }
         let mut parts = header.trim_end().split(' ');
-        let (Some(id), Some(_), Some(size)) = (parts.next(), parts.next(), parts.next()) else {
-            break;
-        };
-        let Ok(size) = size.parse::<usize>() else {
-            break;
+        let (id, kind, size) = (parts.next(), parts.next(), parts.next());
+        if matches!(kind, Some("missing" | "ambiguous")) && size.is_none() {
+            continue;
+        }
+        let (Some(id), Some(_), Some(Ok(size))) = (id, kind, size.map(str::parse::<usize>)) else {
+            break false;
         };
         let mut contents = vec![0; size];
         reader.read_exact(&mut contents)?;
         let mut newline = [0];
         let _ = reader.read_exact(&mut newline);
         blobs.insert(id.to_string(), contents);
+    };
+    drop(reader);
+    if !complete {
+        // Git may still have more to write, and would wait for it to be
+        // read until the deadline; dropping `process` stops it.
+        log::warn!(
+            "git cat-file --batch printed {:?}; stopped reading",
+            header.trim_end()
+        );
+        return Ok(blobs);
     }
-    if let Some(writer) = writer {
-        process.receive(&writer)?;
-    }
-    let stderr = process.receive(&errors)??;
+    let stderr = process.collect(&errors)?;
     let status = process.wait()?;
     check(
         Output {
@@ -2770,23 +3372,68 @@ pub mod tests {
         assert!(status.success(), "git {args:?} failed");
     }
 
-    /// A repository with one commit on `main`, inside a temporary folder.
     /// Where a test's new worktree goes: beside its repository, in the
     /// test's own temporary folder, never in the real `~/heatblast/workspaces`.
     pub fn worktree_path(repo: &Path, branch: &str) -> PathBuf {
         default_worktree_path(&repo.with_file_name("worktrees"), repo, branch)
     }
 
+    /// A repository with one commit on `main`, inside a temporary folder.
+    ///
+    /// Git makes it once and each test gets a copy: some 170 tests want one,
+    /// and three `git`s for each was most of what the suite started. To Git
+    /// the copy's files have been touched but not changed.
     pub fn repo() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().canonicalize().unwrap().join("app");
         std::fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "-q"]);
-        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
-        std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-qm", "first"]);
+        for (path, file) in first_commit() {
+            let path = repo.join(path);
+            match file {
+                None => std::fs::create_dir(path).unwrap(),
+                Some((bytes, permissions)) => {
+                    std::fs::write(&path, bytes).unwrap();
+                    std::fs::set_permissions(&path, permissions.clone()).unwrap();
+                }
+            }
+        }
         (dir, repo)
+    }
+
+    /// A file's contents and permissions, or `None` for a folder.
+    type Copied = Option<(Vec<u8>, std::fs::Permissions)>;
+
+    /// What [`repo`] copies: everything in a new repository with one commit,
+    /// each folder before what's in it. Kept in memory, so nothing is left
+    /// in the temporary folder. Git's sample hooks are left out.
+    fn first_commit() -> &'static [(PathBuf, Copied)] {
+        static MADE: OnceLock<Vec<(PathBuf, Copied)>> = OnceLock::new();
+        MADE.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path();
+            git(repo, &["init", "-q"]);
+            std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+            std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-qm", "first"]);
+            let mut made = Vec::new();
+            let mut folders = vec![PathBuf::new()];
+            while let Some(folder) = folders.pop() {
+                for entry in std::fs::read_dir(repo.join(&folder)).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = folder.join(entry.file_name());
+                    let info = entry.metadata().unwrap();
+                    if info.is_dir() {
+                        made.push((path.clone(), None));
+                        folders.push(path);
+                    } else if path.extension().is_none_or(|kind| kind != "sample") {
+                        let bytes = std::fs::read(entry.path()).unwrap();
+                        made.push((path, Some((bytes, info.permissions()))));
+                    }
+                }
+            }
+            made
+        })
     }
 
     #[test]
@@ -2799,7 +3446,7 @@ pub mod tests {
         assert_eq!(entries[0].branch.as_deref(), Some("main"));
         assert!(!entries[1].is_main);
         assert_eq!(entries[1].branch, None);
-        assert!(entries[1].locked);
+        assert_eq!(entries[1].locked.as_deref(), Some(""));
         assert_eq!(entries[1].label(), "detached bbbbbbb");
     }
 
@@ -3948,5 +4595,489 @@ pub mod tests {
         let files = files(&repo).unwrap();
         let files: Vec<_> = files.iter().map(|p| crate::paths::display(p)).collect();
         assert_eq!(files, [".gitignore", "README.md", "new.txt", "src/main.rs"]);
+    }
+
+    #[test]
+    fn removing_refuses_untracked_files_whatever_status_shows() {
+        let (_dir, repo) = repo();
+        git(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        let path = worktree_path(&repo, "feat");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                path.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(path.join("draft.md"), "not committed\n").unwrap();
+        assert!(remove_worktree(&repo, &path, false).is_err());
+        assert!(path.join("draft.md").is_file());
+        remove_worktree(&repo, &path, true).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn submodules_count_even_once_deinitialized_as_git_counts_them() {
+        let (dir, repo) = repo();
+        let lib = dir.path().join("lib");
+        std::fs::create_dir(&lib).unwrap();
+        git(&lib, &["init", "-q"]);
+        git(&lib, &["commit", "-q", "--allow-empty", "-m", "lib"]);
+        let file = ["-c", "protocol.file.allow=always", "submodule", "--quiet"];
+        let add = ["add", lib.to_str().unwrap(), "sub"];
+        git(&repo, &[&file[..], &add].concat());
+        git(&repo, &["commit", "-qm", "a submodule"]);
+        let path = worktree_path(&repo, "feat");
+        git(
+            &repo,
+            &["worktree", "add", "-qb", "feat", path.to_str().unwrap()],
+        );
+        assert!(!has_submodules(&path).unwrap(), "none checked out yet");
+        git(&path, &[&file[..], &["update", "--init"]].concat());
+        assert!(has_submodules(&path).unwrap());
+        // Its folder is empty again and nothing is uncommitted, but its
+        // repository stays in the worktree's Git folder.
+        git(&path, &["submodule", "--quiet", "deinit", "-f", "sub"]);
+        assert!(!path.join("sub/.git").exists());
+        assert!(!has_uncommitted(&path).unwrap());
+        assert!(has_submodules(&path).unwrap());
+        let refused = remove_worktree(&repo, &path, false).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("containing submodules"),
+            "{refused:#}"
+        );
+        remove_worktree(&repo, &path, true).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_lock_is_found_even_with_the_folder_missing() {
+        let (_dir, repo) = repo();
+        let path = worktree_path(&repo, "feat");
+        add_worktree(&repo, &path, "feat", Some("main")).unwrap();
+        let path = listed_path(&repo, &path);
+        assert_eq!(lock_reason(&repo, &path).unwrap(), None);
+        let lock = ["worktree", "lock", "--reason", "on a USB disk"];
+        git(&repo, &[&lock[..], &[path.to_str().unwrap()]].concat());
+        std::fs::remove_dir_all(&path).unwrap();
+        let reason = lock_reason(&repo, &path).unwrap();
+        assert_eq!(reason.as_deref(), Some("on a USB disk"));
+    }
+
+    #[test]
+    fn a_detached_label_never_cuts_a_character_in_two() {
+        let entry = |head: &str| WorktreeEntry {
+            path: PathBuf::from("/src/app"),
+            branch: None,
+            head: Some(head.into()),
+            is_main: false,
+            is_bare: false,
+            locked: None,
+            prunable: false,
+        };
+        assert_eq!(entry("0123456789abcdef").label(), "detached 0123456");
+        assert_eq!(entry("abc").label(), "detached abc");
+        // Byte 7 falls inside the fourth `é`.
+        assert_eq!(entry("éééééé").label(), "detached éééééé");
+    }
+
+    #[test]
+    fn a_base_that_couldnt_be_recorded_is_said_plainly() {
+        let (_dir, repo) = repo();
+        // Git won't write its config while another writer holds the lock.
+        let lock = common_dir(&repo).unwrap().join("config.lock");
+        std::fs::write(&lock, "").unwrap();
+        let path = worktree_path(&repo, "feat");
+        let note = add_checkout(&repo, &path, "feat", Some("main"), None, Checkout::New)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            note,
+            "Couldn't record that feat started from main, so it's compared with the \
+             project's base branch."
+        );
+    }
+
+    /// What `english_messages` sets, as `(name, value)`, `None` for removed.
+    fn locale_of(inherited: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+        let mut cmd = Command::new("git");
+        english_messages(&mut cmd, |name| {
+            inherited
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, value)| OsString::from(value))
+        });
+        let mut envs: Vec<_> = cmd
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        envs.sort();
+        envs
+    }
+
+    #[test]
+    fn git_messages_are_english_but_the_character_set_stays() {
+        let set = |name: &str, value: &str| (name.to_string(), Some(value.to_string()));
+        let removed = |name: &str| (name.to_string(), None);
+        // LANG alone: only the messages change, and LANGUAGE, which "C"
+        // ignores anyway, goes.
+        assert_eq!(
+            locale_of(&[("LANG", "de_DE.UTF-8"), ("LANGUAGE", "de")]),
+            [removed("LANGUAGE"), set("LC_MESSAGES", "C")]
+        );
+        // LC_ALL would override LC_MESSAGES, so it becomes each category.
+        let envs = locale_of(&[("LC_ALL", "de_DE.UTF-8"), ("LC_CTYPE", "C")]);
+        assert!(envs.contains(&removed("LC_ALL")));
+        assert!(envs.contains(&set("LC_CTYPE", "de_DE.UTF-8")));
+        assert!(envs.contains(&set("LC_COLLATE", "de_DE.UTF-8")));
+        assert!(envs.contains(&set("LC_MESSAGES", "C")));
+        // An empty LC_ALL counts as unset.
+        assert_eq!(
+            locale_of(&[("LC_ALL", "")]),
+            [removed("LANGUAGE"), set("LC_MESSAGES", "C")]
+        );
+    }
+
+    /// Checked against a Git that translates its messages, where there's
+    /// one; Apple's Git, for one, doesn't.
+    #[test]
+    fn a_translating_git_speaks_english() {
+        let dir = tempfile::tempdir().unwrap();
+        let german = [
+            ("LANG", "de_DE.UTF-8"),
+            ("LC_ALL", "de_DE.UTF-8"),
+            ("LANGUAGE", "de"),
+        ];
+        let said = |english: bool| {
+            let mut cmd = Command::new("git");
+            cmd.envs(german).arg("-C").arg(dir.path());
+            if english {
+                english_messages(&mut cmd, |name| {
+                    german
+                        .iter()
+                        .find(|(n, _)| *n == name)
+                        .map(|(_, value)| OsString::from(value))
+                });
+            }
+            let output = cmd.args(["rev-parse", "--git-dir"]).output().unwrap();
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        };
+        if said(false).contains("not a git repository") {
+            eprintln!("skipped: this Git doesn't translate its messages");
+            return;
+        }
+        assert!(
+            said(true).contains("not a git repository"),
+            "{}",
+            said(true)
+        );
+    }
+
+    #[test]
+    fn unexpected_batch_output_stops_git_and_keeps_what_was_read() {
+        // One blob, a line that isn't a header, then more than a pipe holds,
+        // which a Git left running would block on.
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(
+            "printf 'aaa blob 3\\nabc\\n'; echo 'warning: odd'; \
+             head -c 1000000 /dev/zero; sleep 60",
+        );
+        let started = Instant::now();
+        let blobs = read_batch(&mut cmd, Vec::new(), Duration::from_secs(30)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs.get("aaa").map(Vec::as_slice), Some(&b"abc"[..]));
+    }
+
+    #[test]
+    fn a_blob_gone_since_it_was_asked_about_is_passed_over() {
+        let (_dir, repo) = repo();
+        let readme = run(&repo, &["rev-parse", "HEAD:README.md"]).unwrap();
+        let readme = readme.trim();
+        let input = format!("{}\n{readme}\n", "1".repeat(40));
+        let mut cmd = command(&repo);
+        cmd.args(["cat-file", "--batch"]);
+        let blobs = read_batch(&mut cmd, input.into_bytes(), TIMEOUT).unwrap();
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs.get(readme).map(Vec::as_slice), Some(&b"hello\n"[..]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn something_left_running_with_gits_pipes_doesnt_hold_up_the_result() {
+        // As a hook's `indexer &` does: its output still goes to the pipes.
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 20 & echo done; echo said >&2");
+        let started = Instant::now();
+        let output = execute(&mut cmd, Some(Vec::new()), Duration::from_secs(15)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"done\n");
+        assert_eq!(output.stderr, b"said\n");
+
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 20 & printf 'a\\nb\\n'");
+        let mut lines = Vec::new();
+        let started = Instant::now();
+        stream_command(&mut cmd, &["sh"], 100, false, &mut |line, _, _| {
+            lines.push(line.to_vec())
+        })
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(lines, [b"a".to_vec(), b"b".to_vec()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_starts_something_in_the_background_doesnt_hold_up_commit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, repo) = repo();
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["config", "user.email", "test@example.invalid"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        let hook = common_dir(&repo).unwrap().join("hooks/post-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nsleep 20 &\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        let started = Instant::now();
+        commit(&repo, "with a hook").unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_folder_whose_git_timed_out_is_left_alone_for_longer_each_time() {
+        let dir = Path::new("/mnt/gone");
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        let mut stalls = Stalls::default();
+        let mut now = Instant::now();
+        assert!(!stalls.waiting(dir, now));
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            waits.push(stalls.timed_out(dir, "status", now).unwrap());
+            // The refresh's other commands, timing out with it, count once.
+            let soon = now + Duration::from_secs(1);
+            assert_eq!(stalls.timed_out(dir, "status", soon), None);
+            assert!(stalls.waiting(dir, now + waits[waits.len() - 1] - Duration::from_secs(1)));
+            now += waits[waits.len() - 1];
+            assert!(!stalls.waiting(dir, now));
+        }
+        assert_eq!(
+            waits,
+            [2, 4, 8, 16, 30, 30].map(minutes),
+            "doubling, at most half an hour"
+        );
+        assert!(!stalls.waiting(Path::new("/elsewhere"), now));
+        // Answering in time starts again from the shortest.
+        stalls.timed_out(dir, "status", now);
+        assert!(stalls.answered(dir, "status"));
+        assert!(!stalls.waiting(dir, now));
+        assert_eq!(stalls.timed_out(dir, "status", now), Some(minutes(2)));
+    }
+
+    #[test]
+    fn only_gits_own_folder_and_command_count_for_backing_off() {
+        let mut cmd = command(Path::new("/src/app"));
+        assert_eq!(folder_and_command(&cmd), None, "no command yet");
+        // Git's own options come before the command.
+        cmd.args(["-c", "status.showUntrackedFiles=all"]);
+        cmd.args(["--no-optional-locks", "status", "--porcelain"]);
+        assert_eq!(
+            folder_and_command(&cmd),
+            Some((PathBuf::from("/src/app"), "status".into()))
+        );
+        assert_eq!(
+            folder_and_command(Command::new("opencode").args(["-C", "/x", "run"])),
+            None
+        );
+    }
+
+    /// On a slow disk `rev-parse` answers at once while `status` hangs, and
+    /// that ended every wait, so none ever grew.
+    #[test]
+    fn a_wait_ends_only_when_what_ran_out_of_time_finishes() {
+        let dir = Path::new("/mnt/slow");
+        let minutes = |n: u64| Some(Duration::from_secs(n * 60));
+        let mut stalls = Stalls::default();
+        let now = Instant::now();
+        assert_eq!(stalls.timed_out(dir, "status", now), minutes(2));
+        assert!(!stalls.answered(dir, "rev-parse"));
+        assert!(stalls.waiting(dir, now));
+        let later = now + Duration::from_secs(121);
+        assert_eq!(stalls.timed_out(dir, "status", later), minutes(4));
+        // Two that hang both have to finish.
+        assert_eq!(stalls.timed_out(dir, "diff", later), None);
+        assert!(!stalls.answered(dir, "status"));
+        assert!(stalls.answered(dir, "diff"));
+        assert!(!stalls.waiting(dir, later));
+        // One that never runs again doesn't count against the folder later.
+        assert_eq!(stalls.timed_out(dir, "worktree", now), minutes(2));
+        assert!(!stalls.answered(dir, "status"));
+        let tomorrow = now + Duration::from_secs(24 * 60 * 60);
+        assert_eq!(stalls.timed_out(dir, "status", tomorrow), minutes(2));
+        assert!(stalls.answered(dir, "status"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_keeps_printing_doesnt_hold_up_the_result() {
+        // What a hook's `npm run watch &` does: it prints every 50 ms, for
+        // 5 s here, after what started it has gone. Git's own output is all
+        // that's taken, and at once. Perl, as it can wait between lines
+        // itself, where a shell would start a `sleep` for each.
+        let mut cmd = Command::new("perl");
+        cmd.arg("-e").arg(
+            "$| = 1; if (fork) { print \"done\\n\"; exit } \
+             for (1..100) { print \"noise\\n\"; select(undef, undef, undef, 0.05) }",
+        );
+        let started = Instant::now();
+        let output = execute(&mut cmd, None, Duration::from_secs(60)).unwrap();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.lines().any(|line| line == "done"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_git_started_isnt_stopped_by_a_closed_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let finished = dir.path().join("finished");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("(for i in 1 2 3 4 5 6; do echo noise || exit; sleep 0.1; done; echo > \"$0\") &")
+            .arg(&finished);
+        execute(&mut cmd, None, Duration::from_secs(60)).unwrap();
+        assert!(!finished.exists(), "it was waited for");
+        let started = Instant::now();
+        while !finished.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "it was stopped"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_last_of_the_output_is_read_after_git_has_exited() {
+        use std::io::Write as _;
+        // Git exits with a pipe full, still held open by something it
+        // started, and the thread reading it runs only then.
+        let (pipe, mut held) = std::io::pipe().unwrap();
+        let wrote = vec![b'x'; 60_000];
+        held.write_all(&wrote).unwrap();
+        let (send, pieces) = mpsc::channel();
+        let done = Arc::new(OnceLock::from(Instant::now()));
+        read_pieces(pipe, u64::MAX, done, move |piece| send.send(piece).is_ok());
+        let mut read = Vec::new();
+        loop {
+            let piece = pieces
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            if piece.is_empty() {
+                break;
+            }
+            read.extend(piece);
+        }
+        assert_eq!(read.len(), wrote.len());
+        drop(held);
+    }
+
+    #[test]
+    fn ignored_files_are_found_inside_folders_both_worktrees_have() {
+        let (_dir, repo) = repo();
+        std::fs::write(repo.join(".gitignore"), "data/\nnode_modules/\nbig/\n").unwrap();
+        git(&repo, &["commit", "-qam", "ignore"]);
+        let path = worktree_path(&repo, "feat");
+        add_worktree(&repo, &path, "feat", Some("main")).unwrap();
+        let write = |root: &Path, file: &str, text: &str| {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        for root in [&repo, &path] {
+            write(root, "data/seed.sql", "the same");
+            write(root, "node_modules/lib/index.js", "installed");
+        }
+        assert!(ignored_only_here(&repo, &path).unwrap().is_empty());
+        // Only here, or not the same here, however deep; but not what an
+        // install makes again.
+        write(&path, "data/dev.sqlite", "work");
+        write(&path, "data/notes/mine.txt", "work");
+        write(&repo, "data/deep/a.txt", "one");
+        write(&path, "data/deep/a.txt", "two");
+        write(&path, "node_modules/other/index.js", "installed");
+        assert_eq!(
+            ignored_only_here(&repo, &path).unwrap(),
+            ["data/deep/a.txt", "data/dev.sqlite", "data/notes/"]
+        );
+        // Too many to look through: the folder is named, not passed over.
+        for root in [&repo, &path] {
+            for i in 0..20 {
+                write(root, &format!("big/{i}"), "");
+            }
+        }
+        let names = |entries| ignored_only_here_within(&repo, &path, entries).unwrap();
+        assert!(
+            !names(21).contains(&"big/".to_string()),
+            "the folder and 20"
+        );
+        let names = names(20);
+        assert!(names.contains(&"big/".to_string()), "{names:?}");
+        assert!(names.contains(&"data/dev.sqlite".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn whats_tracked_inside_a_folder_is_found_by_its_parts() {
+        let mut tracked: Vec<PathBuf> = ["a-b/x", "a/b/c", "ab", "z"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        tracked.sort();
+        assert!(holds_any(&tracked, Path::new("a")));
+        assert!(holds_any(&tracked, Path::new("a/b")));
+        assert!(holds_any(&tracked, Path::new("a-b")));
+        assert!(holds_any(&tracked, Path::new("z")));
+        assert!(!holds_any(&tracked, Path::new("a/c")));
+        assert!(!holds_any(&tracked, Path::new("a-")));
+        assert!(!holds_any(&tracked, Path::new("y")));
+        assert!(!holds_any(&[], Path::new("a")));
+    }
+
+    #[test]
+    fn a_linked_worktrees_git_folder_is_read_as_git_reads_it() {
+        let (dir, repo) = repo();
+        assert_eq!(linked_git_dir(&repo), None, "the main worktree's is .git");
+        let state = common_dir(&repo).unwrap().join("worktrees/feat");
+        std::fs::create_dir_all(&state).unwrap();
+        let linked = dir.path().canonicalize().unwrap().join("feat");
+        std::fs::create_dir(&linked).unwrap();
+        let dot_git = linked.join(".git");
+        // Relative to the worktree, with Windows line endings and a line after.
+        std::fs::write(&dot_git, "gitdir: ../app/.git/worktrees/feat\r\nmore\n").unwrap();
+        let found = linked_git_dir(&linked).unwrap();
+        assert_eq!(found.canonicalize().unwrap(), state.canonicalize().unwrap());
+        assert_eq!(index_path(&linked), Some(found.join("index")));
+        std::fs::write(&dot_git, format!("gitdir: {}\n", state.to_str().unwrap())).unwrap();
+        assert_eq!(linked_git_dir(&linked), Some(state.clone()));
+        // A folder that isn't there isn't Git's.
+        std::fs::write(&dot_git, "gitdir: /nowhere/at/all\n").unwrap();
+        assert_eq!(linked_git_dir(&linked), None);
+        assert_eq!(index_path(&linked), None);
+        std::fs::write(&dot_git, "not a pointer\n").unwrap();
+        assert_eq!(linked_git_dir(&linked), None);
     }
 }

@@ -43,6 +43,10 @@ It runs on macOS. It also compiles for Linux and Windows, but hasn't been run th
 
 [docs/notes.md](docs/notes.md) has the rest: usage, shortcuts, design decisions, measurements, and lessons learned.
 
+## Thanks
+
+[wtclean](https://github.com/Ar9av/wtclean) by [Ar9av](https://github.com/Ar9av), for the way Heatblast tells that a branch was squash-merged and is safe to delete. If agents have left you a pile of old worktrees, try it.
+
 ## License
 
 [MIT](LICENSE)

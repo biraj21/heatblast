@@ -5,7 +5,9 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 mod agents;
+mod avatars;
 mod change_tree;
+mod cleanup;
 mod config;
 mod copy;
 mod diff;

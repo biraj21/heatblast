@@ -1208,7 +1208,7 @@ fn is_branch_itself(full: &str, branch: &str) -> bool {
 }
 
 /// Every branch and remote branch, by full name, with its commit.
-fn ref_commits(repo: &Path) -> HashMap<String, String> {
+pub(crate) fn ref_commits(repo: &Path) -> HashMap<String, String> {
     let Ok(output) = run_bytes(
         repo,
         &[
@@ -1231,7 +1231,7 @@ fn ref_commits(repo: &Path) -> HashMap<String, String> {
 }
 
 /// The bases Heatblast recorded, by branch.
-fn recorded_bases(repo: &Path) -> HashMap<String, String> {
+pub(crate) fn recorded_bases(repo: &Path) -> HashMap<String, String> {
     // Exits with 1 when there are none.
     let Ok(output) = run_bytes(
         repo,
@@ -1371,6 +1371,13 @@ impl Branch {
     pub fn is_remote(&self) -> bool {
         self.upstream.is_some()
     }
+}
+
+/// The address of the remote `origin`, with the user's own shorthands
+/// (`url.<base>.insteadOf`) written out, or `None` without one.
+pub fn origin_url(repo: &Path) -> Option<String> {
+    let url = run(repo, &["remote", "get-url", "origin"]).ok()?;
+    Some(url.trim().to_string())
 }
 
 /// The repository's remotes, by name.
@@ -1709,6 +1716,685 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// A local branch, and what deleting it would lose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchTip {
+    pub name: String,
+    /// The commit it's at.
+    pub commit: String,
+    /// How many of its commits are on no other branch, remote branch or
+    /// tag, or `None` if that couldn't be found out.
+    pub only_here: Option<u32>,
+    /// The branch, such as `main` or `origin/main`, that already has all
+    /// its changes, if one of those asked about does (see [`already_in`]).
+    pub in_base: Option<String>,
+    /// What has to stay where it is for that to hold: the branch that has its
+    /// changes, or else refs that keep its commits.
+    pub holds: Vec<Hold>,
+}
+
+/// A ref by its full name, with the object it's at. Deleting something is
+/// only as safe as said while the refs that keep its commits stay there.
+pub type Hold = (String, String);
+
+/// Every branch, remote branch and tag that keeps commits by itself, with
+/// the object it's at. A symbolic one, such as an alias for another branch,
+/// keeps nothing: once the branch it names is deleted it leads nowhere.
+pub(crate) fn keepers(repo: &Path) -> Result<HashMap<String, String>> {
+    let output = run_bytes(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(symref)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    )?;
+    Ok(output
+        .split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let mut fields = std::str::from_utf8(line).ok()?.split('\0');
+            let (full, at, symref) = (fields.next()?, fields.next()?, fields.next()?);
+            symref
+                .is_empty()
+                .then(|| (full.to_string(), at.to_string()))
+        })
+        .collect())
+}
+
+/// How many of the commits `commit` leads to are on none of the refs that
+/// `counts` picks, and refs that keep all the others: as long as those stay
+/// where they are, no more than that many can be lost.
+pub(crate) fn what_keeps(
+    repo: &Path,
+    commit: &str,
+    counts: impl Fn(&str) -> bool,
+) -> Result<(usize, Vec<Hold>)> {
+    let mut refs = keepers(repo)?;
+    refs.retain(|full, _| counts(full));
+    let beyond = |from: &[String], known: &mut dyn Iterator<Item = &String>| {
+        let mut input: String = from.iter().map(|id| format!("{id}\n")).collect();
+        input.extend(known.map(|id| format!("^{id}\n")));
+        let args = ["rev-list", "--boundary", "--stdin"];
+        let output = execute(command(repo).args(args), Some(input.into_bytes()), TIMEOUT)?;
+        let output = check(output, &args)?;
+        let output = String::from_utf8_lossy(&output).into_owned();
+        let (edge, inside): (Vec<_>, Vec<_>) = output
+            .lines()
+            .map(String::from)
+            .partition(|line| line.starts_with('-'));
+        anyhow::Ok((inside, edge))
+    };
+    let (lost, edge) = beyond(&[commit.to_string()], &mut refs.values())?;
+    // The newest ones that are kept, which lead to all the rest.
+    let mut left: Vec<String> = match lost.is_empty() {
+        true => vec![commit.to_string()],
+        false => edge.iter().map(|line| line[1..].to_string()).collect(),
+    };
+    let mut holds: Vec<Hold> = Vec::new();
+    while let Some(next) = left.first() {
+        let args = [
+            "for-each-ref",
+            "--format=%(refname)",
+            "--contains",
+            next,
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ];
+        let names = run(repo, &args)?;
+        let hold = names
+            .lines()
+            .filter_map(|full| Some((full.to_string(), refs.get(full)?.clone())))
+            .find(|hold| !holds.contains(hold))
+            .context("what keeps its commits has just changed")?;
+        holds.push(hold);
+        let known: Vec<String> = holds.iter().map(|(_, at)| at.clone()).collect();
+        let inside: HashSet<String> = beyond(&left, &mut known.iter())?.0.into_iter().collect();
+        left.retain(|id| inside.contains(id));
+    }
+    Ok((lost.len(), holds))
+}
+
+/// The local branch `name` as it is now, or `None` if there isn't one (one
+/// without a commit yet isn't there to delete). `bases` are the branches it
+/// may have been merged into.
+pub fn branch_tip(repo: &Path, name: &str, bases: &[String]) -> Option<BranchTip> {
+    let own = format!("refs/heads/{name}");
+    let commit = resolve(repo, &own)?;
+    // Before looking at what's in them, so one that moves meanwhile isn't
+    // where this says.
+    let refs = keepers(repo).unwrap_or_default();
+    let pairs: Vec<_> = with_counterparts(repo, bases)
+        .into_iter()
+        .filter(|base| *base != own && refs.contains_key(base))
+        .map(|base| (base, commit.clone()))
+        .collect();
+    let in_base = already_in(repo, &pairs)
+        .iter()
+        .position(|&there| there)
+        .map(|ix| &pairs[ix].0);
+    let (only_here, keep) = match what_keeps(repo, &commit, |full| full != own) {
+        Ok((count, holds)) => (u32::try_from(count).ok(), holds),
+        Err(error) => {
+            log::warn!("couldn't tell what keeps the commits of {name}: {error:#}");
+            (None, Vec::new())
+        }
+    };
+    Some(BranchTip {
+        name: name.to_string(),
+        only_here,
+        holds: match in_base {
+            Some(full) => vec![(full.clone(), refs[full].clone())],
+            None => keep,
+        },
+        in_base: in_base.map(|full| short_ref(full).to_string()),
+        commit,
+    })
+}
+
+/// The full refs of `bases`, each followed by its other copy: `main`'s
+/// upstream `origin/main`, or the local `main` that tracks it. A pull
+/// request is merged on the remote, so the local branch often doesn't have
+/// it yet; a merge made here isn't on the remote until it's pushed.
+///
+/// Only the local branch of the same name is a copy: `git switch -c feat
+/// origin/main` makes `feat` track `origin/main` too, and that's work of
+/// its own.
+pub(crate) fn with_counterparts(repo: &Path, bases: &[String]) -> Vec<String> {
+    let args = [
+        "for-each-ref",
+        "--format=%(refname)%00%(upstream)%00%(upstream:remoteref)%00%(symref)",
+        "refs/heads",
+    ];
+    let tracking = run(repo, &args).unwrap_or_default();
+    let mut found: Vec<String> = Vec::new();
+    for base in bases.iter().filter_map(|base| full_ref(repo, base)) {
+        let copies = tracking.lines().filter_map(|line| {
+            let mut fields = line.split('\0');
+            let (local, upstream) = (fields.next()?, fields.next()?);
+            let (there, symref) = (fields.next()?, fields.next()?);
+            match base.as_str() {
+                base if base == local && !upstream.is_empty() => Some(upstream),
+                // The branch itself, if `main` is another name for it.
+                base if base == upstream && there == local => {
+                    Some(if symref.is_empty() { local } else { symref })
+                }
+                _ => None,
+            }
+        });
+        for full in std::iter::once(base.as_str()).chain(copies) {
+            if !found.iter().any(|known| known == full) {
+                found.push(full.to_string());
+            }
+        }
+    }
+    found
+}
+
+/// Whether each of `pairs`, a branch's full ref and a local branch's
+/// commit, has all that the commit changed already in the branch: it was
+/// merged, or squashed or rebased onto it, which leaves its commits out of
+/// the branch's history. That's found with a trial merge, which touches no
+/// branch or folder: if merging the commit would leave the branch's files
+/// as they are, there's nothing in it that the branch lacks.
+///
+/// The trial merge is from wtclean, by Ar9av (MIT):
+/// <https://github.com/Ar9av/wtclean>.
+///
+/// Any doubt is a no: a conflict, as when the branch has since changed the
+/// same lines, or a Git older than 2.39, which has no `merge-tree --stdin`.
+/// That does every trial merge in one process, without the repository's
+/// merge drivers (see [`without_merge_drivers`]).
+pub(crate) fn already_in(repo: &Path, pairs: &[(String, String)]) -> Vec<bool> {
+    // Each base's files, and the local branches in its history.
+    let mut bases: HashMap<&str, (String, HashSet<String>)> = HashMap::new();
+    for (base, _) in pairs {
+        if bases.contains_key(base.as_str()) {
+            continue;
+        }
+        let tree = run(
+            repo,
+            &["rev-parse", "--verify", &format!("{base}^{{tree}}")],
+        );
+        let merged = run(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                &format!("--merged={base}"),
+                "refs/heads",
+            ],
+        );
+        if let (Ok(tree), Ok(merged)) = (tree, merged) {
+            let merged = merged.lines().map(String::from).collect();
+            bases.insert(base, (tree.trim().to_string(), merged));
+        }
+    }
+    let mut found: Vec<bool> = pairs
+        .iter()
+        .map(|(base, commit)| {
+            bases
+                .get(base.as_str())
+                .is_some_and(|(_, merged)| merged.contains(commit))
+        })
+        .collect();
+    let rest: Vec<usize> = (0..pairs.len())
+        .filter(|&ix| !found[ix] && bases.contains_key(pairs[ix].0.as_str()))
+        .collect();
+    if rest.is_empty() {
+        return found;
+    }
+    let input: String = rest
+        .iter()
+        .map(|&ix| format!("{} {}\n", pairs[ix].0, pairs[ix].1))
+        .collect();
+    let mut merge = command(repo);
+    if let Err(error) = without_merge_drivers(repo, &mut merge) {
+        log::warn!("couldn't tell which branches are merged: {error:#}");
+        return found;
+    }
+    let output = execute(
+        merge.args([
+            "merge-tree",
+            "--write-tree",
+            "--stdin",
+            "--name-only",
+            "--no-messages",
+            // Or one such pair ends it for all of them.
+            "--allow-unrelated-histories",
+        ]),
+        Some(input.into_bytes()),
+        TIMEOUT,
+    );
+    // If it stopped partway, what it got to still counts.
+    let output = output.map(|output| output.stdout).unwrap_or_default();
+    let mut fields = output.split(|&b| b == 0);
+    for ix in rest {
+        // Each is `1` for a clean merge, its files, the names of any in
+        // conflict, then an empty field.
+        let (Some(clean), Some(merged)) = (fields.next(), fields.next()) else {
+            break;
+        };
+        for name in fields.by_ref() {
+            if name.is_empty() {
+                break;
+            }
+        }
+        let (base, commit) = &pairs[ix];
+        found[ix] = clean == b"1"
+            && merged == bases[base.as_str()].0.as_bytes()
+            && changes_since_split(repo, base, commit);
+    }
+    found
+}
+
+/// Makes `cmd` count a file both sides changed as a conflict where the
+/// repository has a merge driver for it. A driver may settle it by dropping
+/// one side's changes, as `merge=ours` does for lock files and the built-in
+/// `union` does for deleted lines, and the merge would then look as if
+/// there was nothing to add. It also means none of them is run.
+fn without_merge_drivers(repo: &Path, cmd: &mut Command) -> Result<()> {
+    let args = [
+        "config",
+        "-z",
+        "--name-only",
+        "--get-regexp",
+        r"^merge\..*\.driver$",
+    ];
+    let output = execute(command(repo).args(args), None, TIMEOUT)?;
+    // Exits with 1 when there are none.
+    let output = match output.status.code() {
+        Some(1) => Vec::new(),
+        _ => check(output, &args)?,
+    };
+    let mut keys: Vec<&str> = vec!["merge.union.driver"];
+    for key in nul_fields(&output) {
+        keys.push(std::str::from_utf8(key).context("a merge driver's name isn't UTF-8")?);
+    }
+    // Not with `-c`, which takes a name with `=` in it apart there.
+    cmd.env("GIT_CONFIG_COUNT", keys.len().to_string());
+    for (n, key) in keys.into_iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{n}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{n}"), "false");
+    }
+    Ok(())
+}
+
+/// Whether `commit` differs from where it split from `base`. Commits that
+/// come to no change, such as work that was then undone, aren't in `base`,
+/// though merging them would change nothing.
+fn changes_since_split(repo: &Path, base: &str, commit: &str) -> bool {
+    let args = ["diff-tree", "--quiet", "--merge-base", base, commit];
+    // 1 for a difference, and more for an error, such as no shared history.
+    execute(command(repo).args(args), None, TIMEOUT).is_ok_and(|out| out.status.code() == Some(1))
+}
+
+/// The branch checked out in `worktree`, or `None` with a detached HEAD.
+/// Asked of the repository, so it works with the folder gone.
+pub fn branch_of(repo: &Path, worktree: &Path, bases: &[String]) -> Option<BranchTip> {
+    let entry = list_worktrees(repo)
+        .ok()?
+        .into_iter()
+        .find(|entry| entry.path == worktree)?;
+    branch_tip(repo, &entry.branch?, bases)
+}
+
+/// A branch to delete, as it was when it was looked at.
+#[derive(Clone, Debug)]
+pub struct Doomed {
+    pub name: String,
+    /// The commit it was at.
+    pub commit: String,
+    /// What has to be where it was for no more to be lost than was said.
+    pub holds: Vec<Hold>,
+}
+
+/// Deletes a local branch as [`branch_tip`] found it, whether or not it's
+/// merged, and not if it or what keeps its work has moved since, or a
+/// worktree has it checked out.
+pub fn delete_branch(repo: &Path, tip: &BranchTip) -> Result<()> {
+    let picked = [Doomed {
+        name: tip.name.clone(),
+        commit: tip.commit.clone(),
+        holds: tip.holds.clone(),
+    }];
+    match delete_branches(repo, &picked)?.pop().flatten() {
+        Some(why) => bail!("{why}"),
+        None => Ok(()),
+    }
+}
+
+const CHECKED_OUT: &str = "it's checked out in a worktree";
+
+/// Deletes local branches, each only if it, and what keeps its work,
+/// are still at the commits given. Returns why not for each that's kept, in the same order.
+///
+/// `git branch -D` deletes a branch wherever it is by then, so a commit
+/// made a moment ago could go unseen. `update-ref` compares and deletes in
+/// one step, but doesn't mind what's checked out, so that's looked at here.
+///
+/// A `git switch` to it that's halfway through isn't seen, by `git branch
+/// -D` either: no lock covers one. Its worktree is then on a branch without
+/// commits, until `git branch <name> <commit>` with the commit in the log.
+/// Waiting such a switch out was tried, and only guessed at its timing.
+pub fn delete_branches(repo: &Path, picked: &[Doomed]) -> Result<Vec<Option<String>>> {
+    let in_use = branches_in_use(repo)?;
+    let mut kept: Vec<Option<String>> = picked
+        .iter()
+        .map(|branch| {
+            in_use
+                .contains(&branch.name)
+                .then(|| CHECKED_OUT.to_string())
+        })
+        .collect();
+    let delete = |some: &[usize]| -> Result<()> {
+        let some = || some.iter().map(|&ix| &picked[ix]);
+        update_refs(
+            repo,
+            some()
+                .map(|branch| format!("delete refs/heads/{} {}", branch.name, branch.commit))
+                .collect(),
+            some().flat_map(|branch| &branch.holds),
+            // One may have been checked out since.
+            || {
+                let in_use = branches_in_use(repo)?;
+                match some().find(|branch| in_use.contains(&branch.name)) {
+                    Some(_) => bail!(CHECKED_OUT),
+                    None => Ok(()),
+                }
+            },
+        )
+    };
+    let free: Vec<usize> = (0..picked.len()).filter(|&ix| kept[ix].is_none()).collect();
+    // All or nothing, so if one can't go they're tried one by one.
+    if !free.is_empty() && delete(&free).is_err() {
+        for ix in free {
+            let Err(error) = delete(&[ix]) else {
+                continue;
+            };
+            let branch = &picked[ix];
+            // Some may be gone by now, so not knowing why this one isn't
+            // mustn't end it for all of them.
+            let Ok(now) = keepers(repo) else {
+                kept[ix] = Some(format!("{error:#}"));
+                continue;
+            };
+            let full = format!("refs/heads/{}", branch.name);
+            let moved = |(full, at): &&Hold| now.get(full) != Some(at);
+            kept[ix] = match branch.holds.iter().find(moved) {
+                // Deleted elsewhere meanwhile.
+                _ if !ref_exists(repo, &full) => None,
+                _ if now.get(&full) != Some(&branch.commit) => {
+                    Some("it has changed since it was listed".into())
+                }
+                Some((full, _)) => Some(format!("{} has just changed", short_ref(full))),
+                None => Some(format!("{error:#}")),
+            };
+        }
+    }
+    let gone: HashSet<&str> = picked
+        .iter()
+        .zip(&kept)
+        .filter(|(_, kept)| kept.is_none())
+        .map(|(branch, _)| branch.name.as_str())
+        .collect();
+    forget_branch_config(repo, &gone);
+    Ok(kept)
+}
+
+/// Makes `changes`, lines for `git update-ref --stdin`, all in one step and
+/// only while each of `holds` is where it was and keeps commits by itself.
+///
+/// Git locks every ref named first. Then, with nothing able to move them,
+/// they're looked at here, and `allowed` is asked, before any is changed:
+/// Git's own `verify` compares a ref's object only, so it would take one
+/// that has since become an alias for the very branch that's deleted. A
+/// ref's name has no space or line break in it.
+fn update_refs<'a>(
+    repo: &Path,
+    changes: Vec<String>,
+    holds: impl Iterator<Item = &'a Hold>,
+    allowed: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    // Once each, as Git takes a ref only once.
+    let holds: HashSet<&Hold> = holds.collect();
+    let verify = holds.iter().map(|(full, at)| format!("verify {full} {at}"));
+    let mut input = vec!["start".to_string()];
+    input.extend(changes.into_iter().chain(verify));
+    input.push("prepare\n".into());
+
+    let args = ["update-ref", "--no-deref", "--stdin"];
+    let mut cmd = command(repo);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (mut process, pipes) = Guarded::spawn(&mut cmd, TIMEOUT)?;
+    let mut stdin = pipes.stdin.context("no stdin for git")?;
+    let (say, said) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for text in said {
+            if stdin.write_all(text.as_bytes()).is_err() || stdin.flush().is_err() {
+                break;
+            }
+        }
+    });
+    let stdout = read_bounded(
+        pipes.stdout.context("no stdout for git")?,
+        &process,
+        u64::MAX,
+    );
+    let stderr = read_bounded(
+        pipes.stderr.context("no stderr for git")?,
+        &process,
+        u64::MAX,
+    );
+    let _ = say.send(input.join("\n"));
+    let mut answer = Vec::new();
+    let mut locked = false;
+    while let Some(piece) = process.receive(&stdout)? {
+        let piece = piece?;
+        if piece.is_empty() {
+            break;
+        }
+        answer.extend_from_slice(&piece);
+        if answer.ends_with(b"prepare: ok\n") {
+            locked = true;
+            break;
+        }
+    }
+    let verdict = if locked {
+        keepers(repo).and_then(|now| {
+            match holds.iter().find(|(full, at)| now.get(full) != Some(at)) {
+                Some((full, _)) => bail!("{} has just changed", short_ref(full)),
+                None => allowed(),
+            }
+        })
+    } else {
+        Ok(())
+    };
+    if locked {
+        // Told to stop, rather than killed, it takes its locks away.
+        let end = if verdict.is_ok() {
+            "commit\n"
+        } else {
+            "abort\n"
+        };
+        let _ = say.send(end.into());
+    }
+    drop(say);
+    let stderr = process.collect(&stderr)?;
+    let status = process.wait()?;
+    verdict?;
+    check(
+        Output {
+            status,
+            stdout: answer,
+            stderr,
+        },
+        &args,
+    )?;
+    if !locked {
+        bail!("git update-ref ended early");
+    }
+    Ok(())
+}
+
+/// A name for the ref that keeps `head` while a worktree is deleted. Each
+/// removal has its own: another worktree at the same commit may be going at
+/// the same time, here or in another copy of Heatblast.
+fn pin_name(head: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let process = std::process::id();
+    format!("refs/heatblast/removing/{head}-{process}-{now}-{next}")
+}
+
+/// Deletes a worktree that's on no branch, at `head`, whose commits are kept
+/// by `holds`. Deleting a big folder takes a while and those can go
+/// meanwhile, so a ref of Heatblast's own keeps the commits until the folder
+/// is gone, and it goes only if they're still there. If not, that becomes a
+/// new branch, whose name is returned.
+pub fn remove_detached(
+    repo: &Path,
+    path: &Path,
+    force: bool,
+    head: &str,
+    holds: &[Hold],
+) -> Result<Option<String>> {
+    let is_there =
+        |entry: &WorktreeEntry| entry.branch.is_none() && entry.head.as_deref() == Some(head);
+    let pin = pin_name(head);
+    update_refs(
+        repo,
+        vec![format!("create {pin} {head}")],
+        [].iter(),
+        || Ok(()),
+    )?;
+    let result = match worktree_entry(repo, path) {
+        Ok(Some(entry)) if is_there(&entry) => remove_worktree(repo, path, force),
+        Ok(_) => Err(anyhow::anyhow!(
+            "it has just moved to another commit or branch"
+        )),
+        Err(error) => Err(error),
+    };
+    let Err(error) = result else {
+        return Ok(unpin(repo, &pin, head, holds));
+    };
+    // Git may have dropped its record of the worktree and only then failed,
+    // on a file it couldn't delete. Its HEAD keeps nothing any more then.
+    let still = worktree_entry(repo, path).is_ok_and(|entry| entry.as_ref().is_some_and(is_there));
+    let made = if still {
+        // HEAD itself has them, as before.
+        let delete = vec![format!("delete {pin} {head}")];
+        if let Err(error) = update_refs(repo, delete, [].iter(), || Ok(())) {
+            log::warn!("couldn't remove {pin}: {error:#}");
+        }
+        None
+    } else {
+        unpin(repo, &pin, head, holds)
+    };
+    Err(match made {
+        Some(name) => error.context(format!("its commits are kept as {name}")),
+        None => error,
+    })
+}
+
+/// Takes away the ref that kept `head`, if `holds` still do. If not, it's
+/// made a branch, never one that's there already, and its name returned.
+fn unpin(repo: &Path, pin: &str, head: &str, holds: &[Hold]) -> Option<String> {
+    let delete = format!("delete {pin} {head}");
+    if update_refs(repo, vec![delete.clone()], holds.iter(), || Ok(())).is_ok() {
+        return None;
+    }
+    let short = head.get(..12).unwrap_or(head);
+    for n in 1..=50 {
+        let branch = match n {
+            1 => format!("recovered-{short}"),
+            n => format!("recovered-{short}-{n}"),
+        };
+        let create = format!("create refs/heads/{branch} {head}");
+        match update_refs(repo, vec![create, delete.clone()], [].iter(), || Ok(())) {
+            Ok(()) => return Some(branch),
+            Err(error) => log::warn!("couldn't make the branch {branch}: {error:#}"),
+        }
+    }
+    // Still kept, by a name Git's commands take too.
+    Some(pin.to_string())
+}
+
+/// The branches a worktree has checked out, or will go back to once a
+/// rebase or bisect in it ends.
+fn branches_in_use(repo: &Path) -> Result<HashSet<String>> {
+    let mut found: HashSet<String> = list_worktrees(repo)?
+        .into_iter()
+        .filter_map(|entry| entry.branch)
+        .collect();
+    let common = common_dir(repo)?;
+    let mut dirs = vec![common.clone()];
+    match std::fs::read_dir(common.join("worktrees")) {
+        Ok(linked) => {
+            for entry in linked {
+                dirs.push(entry?.path());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        // Not knowing isn't knowing there are none.
+        Err(error) => return Err(error.into()),
+    }
+    for dir in dirs {
+        for file in [
+            "rebase-merge/head-name",
+            "rebase-merge/update-refs",
+            "rebase-apply/head-name",
+            "BISECT_START",
+        ] {
+            let text = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+            // Commits among the lines are no branch's name.
+            found.extend(text.lines().map(|line| {
+                let line = line.trim();
+                line.strip_prefix("refs/heads/").unwrap_or(line).to_string()
+            }));
+        }
+    }
+    Ok(found)
+}
+
+/// Removes what Git's config says about deleted branches, as `git branch
+/// -D` does, so a new one of the same name doesn't take it over.
+fn forget_branch_config(repo: &Path, gone: &HashSet<&str>) {
+    if gone.is_empty() {
+        return;
+    }
+    let args = [
+        "config",
+        "--local",
+        "-z",
+        "--name-only",
+        "--get-regexp",
+        r"^branch\.",
+    ];
+    // Exits with 1 when there's nothing.
+    let output = run_bytes(repo, &args).unwrap_or_default();
+    let sections: HashSet<&str> = nul_fields(&output)
+        .filter_map(|key| std::str::from_utf8(key).ok())
+        .filter_map(|key| key.strip_prefix("branch.")?.rsplit_once('.'))
+        .map(|(name, _)| name)
+        .filter(|name| gone.contains(name))
+        .collect();
+    for name in sections {
+        let section = format!("branch.{name}");
+        if let Err(error) = run(repo, &["config", "--local", "--remove-section", &section]) {
+            log::warn!("couldn't remove the settings of the deleted branch {name}: {error:#}");
+        }
+    }
+}
+
 /// Whether the worktree has what `git worktree remove` refuses to delete
 /// without `--force`: changes, staged or not, and files that are neither
 /// tracked nor ignored. It never takes `index.lock`.
@@ -1731,15 +2417,44 @@ pub fn has_uncommitted(worktree: &Path) -> Result<bool> {
     Ok(!output.is_empty())
 }
 
-/// Why `worktree` is locked, if it is (see [`WorktreeEntry::locked`]).
-/// `git worktree remove` refuses a locked worktree unless forced twice,
-/// which Heatblast never does. Asked of the repository, not the worktree,
-/// whose folder may be on a disk that isn't there: what locks are for.
-pub fn lock_reason(repo: &Path, worktree: &Path) -> Result<Option<String>> {
+/// What Git has on `worktree`, if it's one of the repository's. Its lock
+/// matters to deleting it: `git worktree remove` refuses a locked one unless
+/// forced twice, which Heatblast never does. Asked of the repository, not
+/// the worktree, whose folder may be on a disk that isn't there: what locks
+/// are for.
+pub fn worktree_entry(repo: &Path, worktree: &Path) -> Result<Option<WorktreeEntry>> {
     Ok(list_worktrees(repo)?
         .into_iter()
-        .find(|entry| entry.path == worktree)
-        .and_then(|entry| entry.locked))
+        .find(|entry| entry.path == worktree))
+}
+
+/// The commits a detached worktree's HEAD leads to. Those on no branch,
+/// remote branch or tag go with the worktree, and Git says nothing of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LooseCommits {
+    /// Where HEAD is.
+    pub head: String,
+    /// How many go, or `None` if that couldn't be found out.
+    pub count: Option<u32>,
+    /// Refs that keep the others.
+    pub holds: Vec<Hold>,
+}
+
+/// What's known of the commits of `worktree`, or `None` if it's on a
+/// branch, which keeps them.
+pub fn loose_commits(repo: &Path, worktree: &WorktreeEntry) -> Option<LooseCommits> {
+    if worktree.branch.is_some() {
+        return None;
+    }
+    let head = worktree.head.clone()?;
+    let (count, holds) = match what_keeps(repo, &head, |_| true) {
+        Ok((count, holds)) => (u32::try_from(count).ok(), holds),
+        Err(error) => {
+            log::warn!("couldn't tell what keeps the commits at {head}: {error:#}");
+            (None, Vec::new())
+        }
+    };
+    Some(LooseCommits { head, count, holds })
 }
 
 /// Whether `worktree` has submodules, which makes `git worktree remove`
@@ -1813,6 +2528,14 @@ fn ignored_only_here_within(main: &Path, worktree: &Path, entries: usize) -> Res
         }
     }
     Ok(names)
+}
+
+/// Whether `name`, from [`ignored_only_here`], is a folder that installing
+/// or building makes again.
+pub fn made_again(name: &str) -> bool {
+    name.strip_suffix('/')
+        .and_then(|folder| folder.rsplit(['/', '\\']).next())
+        .is_some_and(|last| MADE_AGAIN.contains(&last))
 }
 
 /// Ignored folders that installing or building makes again. The main
@@ -2856,9 +3579,24 @@ impl PrivateIndex {
         let folder = tempfile::Builder::new()
             .prefix("heatblast-index")
             .tempdir()?;
-        // A new name, so on APFS and Btrfs the copy is a clone. No index yet
-        // (nothing ever staged) means none to copy.
-        match std::fs::copy(&index, folder.path().join("index")) {
+        // Read and written, not `fs::copy`: on APFS that makes a clone, which
+        // macOS reports as a change to the original. Heatblast would take it
+        // for something staged, read the changes again with another copy, and
+        // never stop. No index yet (nothing ever staged) means none to copy.
+        //
+        // The copy keeps the index's time. Git compares a file's contents
+        // only if it was written no earlier than the index: with a newer
+        // time, an edit of the same size in the same second as a `git add`
+        // would never show.
+        let copied = std::fs::File::open(&index).and_then(|mut index| {
+            let written = index.metadata()?.modified()?;
+            let mut bytes = Vec::new();
+            index.read_to_end(&mut bytes)?;
+            let mut copy = std::fs::File::create(folder.path().join("index"))?;
+            copy.write_all(&bytes)?;
+            copy.set_modified(written)
+        });
+        match copied {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -4621,6 +5359,480 @@ pub mod tests {
     }
 
     #[test]
+    fn a_branch_knows_which_commits_only_it_has() {
+        let (_dir, repo) = repo();
+        // A name that starts as the branch's does isn't taken for it.
+        git(&repo, &["branch", "feat/one"]);
+        let path = worktree_path(&repo, "feat/one");
+        git(
+            &repo,
+            &["worktree", "add", "-q", path.to_str().unwrap(), "feat/one"],
+        );
+        let only_here = || branch_tip(&repo, "feat/one", &[]).unwrap().only_here;
+        assert_eq!(only_here(), Some(0));
+        git(&path, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        git(&path, &["commit", "-q", "--allow-empty", "-m", "b"]);
+        assert_eq!(only_here(), Some(2));
+        assert_eq!(
+            branch_of(&repo, &path, &[]),
+            branch_tip(&repo, "feat/one", &[])
+        );
+        git(&repo, &["branch", "feat/one-more", "feat/one~1"]);
+        assert_eq!(only_here(), Some(1));
+        // Pushed counts as kept.
+        git(
+            &repo,
+            &["update-ref", "refs/remotes/origin/feat/one", "feat/one"],
+        );
+        assert_eq!(only_here(), Some(0));
+
+        let tip = branch_tip(&repo, "feat/one", &[]).unwrap();
+        assert!(delete_branch(&repo, &tip).is_err(), "checked out");
+        git(&path, &["switch", "-q", "--detach"]);
+        assert_eq!(branch_of(&repo, &path, &[]), None);
+        delete_branch(&repo, &tip).unwrap();
+        assert_eq!(branch_tip(&repo, "feat/one", &[]), None);
+        assert!(branch_tip(&repo, "feat/one-more", &[]).is_some());
+    }
+
+    #[test]
+    fn a_squashed_branch_is_known_to_be_in_its_base() {
+        let (_dir, repo) = repo();
+        let write = |name: &str, text: &str| {
+            std::fs::write(repo.join(name), text).unwrap();
+            git(&repo, &["add", name]);
+            git(&repo, &["commit", "-qm", name]);
+        };
+        let in_base = |branch: &str| {
+            branch_tip(&repo, branch, &["main".into(), "main".into()])
+                .unwrap()
+                .in_base
+        };
+        git(&repo, &["switch", "-qc", "feat"]);
+        write("a.txt", "a\n");
+        write("b.txt", "b\n");
+        assert_eq!(in_base("feat"), None);
+
+        // Squashed, with other work on main after it.
+        git(&repo, &["switch", "-q", "main"]);
+        git(&repo, &["merge", "-q", "--squash", "feat"]);
+        git(&repo, &["commit", "-qm", "feat (#1)"]);
+        write("later.txt", "later\n");
+        assert_eq!(in_base("feat").as_deref(), Some("main"));
+        assert_eq!(branch_tip(&repo, "feat", &[]).unwrap().in_base, None);
+        // Never found in itself.
+        assert_eq!(in_base("main"), None);
+
+        // One more commit, not on main.
+        git(&repo, &["switch", "-q", "feat"]);
+        write("c.txt", "c\n");
+        assert_eq!(in_base("feat"), None);
+        git(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+
+        // Main then took the work out again, so only the branch has it.
+        git(&repo, &["switch", "-q", "main"]);
+        git(&repo, &["rm", "-q", "a.txt"]);
+        git(&repo, &["commit", "-qm", "drop a"]);
+        assert_eq!(in_base("feat"), None);
+
+        // Work done and undone isn't on main, though merging it is a no-op.
+        git(&repo, &["switch", "-qc", "undone"]);
+        write("try.txt", "try\n");
+        git(&repo, &["revert", "--no-edit", "HEAD"]);
+        assert_eq!(in_base("undone"), None);
+
+        // A plain merge counts, as does a branch with nothing of its own.
+        git(&repo, &["branch", "-q", "plain", "main"]);
+        assert_eq!(in_base("plain").as_deref(), Some("main"));
+    }
+
+    /// One that's moved on since is kept, as is one a rebase goes back to.
+    /// What Git's config said about a deleted one goes with it.
+    #[test]
+    fn a_branch_is_deleted_only_at_the_commit_that_was_looked_at() {
+        let (_dir, repo) = repo();
+        let at = |name: &str| resolve(&repo, name).unwrap();
+        for name in ["gone", "gone.too", "moved", "rebasing", "elsewhere"] {
+            git(&repo, &["branch", "-q", name]);
+            record_base(&repo, name, "refs/heads/main").unwrap();
+        }
+        let picked: Vec<_> = ["gone", "moved", "rebasing", "gone.too", "elsewhere"]
+            .map(|name| Doomed {
+                name: name.to_string(),
+                commit: at(name),
+                holds: Vec::new(),
+            })
+            .to_vec();
+        git(&repo, &["switch", "-q", "moved"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "new"]);
+        git(&repo, &["switch", "-q", "main"]);
+        let rebase = common_dir(&repo).unwrap().join("rebase-merge");
+        std::fs::create_dir(&rebase).unwrap();
+        std::fs::write(rebase.join("head-name"), "refs/heads/rebasing\n").unwrap();
+        git(&repo, &["branch", "-qD", "elsewhere"]);
+
+        let kept = delete_branches(&repo, &picked).unwrap();
+        assert_eq!((&kept[0], &kept[3]), (&None, &None));
+        // Someone else deleted it, so it isn't said to be kept.
+        assert_eq!(kept[4], None);
+        assert!(kept[1].as_ref().unwrap().contains("changed"), "{kept:?}");
+        assert!(kept[2].as_ref().unwrap().contains("checked out"));
+        let exists = |name: &str| ref_exists(&repo, &format!("refs/heads/{name}"));
+        assert!(!exists("gone") && !exists("gone.too"));
+        assert!(exists("moved") && exists("rebasing"));
+        let mut recorded: Vec<_> = recorded_bases(&repo).into_keys().collect();
+        recorded.sort();
+        assert_eq!(recorded, ["moved", "rebasing"]);
+    }
+
+    /// Squashed onto main, and main then taken back to before that.
+    #[test]
+    fn a_branch_is_kept_once_its_base_has_moved() {
+        let (_dir, repo) = repo();
+        git(&repo, &["switch", "-qc", "feat"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(&repo, &["commit", "-qm", "a"]);
+        git(&repo, &["switch", "-q", "main"]);
+        git(&repo, &["merge", "-q", "--squash", "feat"]);
+        git(&repo, &["commit", "-qm", "a (#1)"]);
+        let tip = branch_tip(&repo, "feat", &["main".into()]).unwrap();
+        assert_eq!(tip.in_base.as_deref(), Some("main"));
+        git(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+        let error = delete_branch(&repo, &tip).unwrap_err().to_string();
+        assert_eq!(error, "main has just changed");
+        assert!(ref_exists(&repo, "refs/heads/feat"));
+        git(&repo, &["merge", "-q", "feat"]);
+        let tip = branch_tip(&repo, "feat", &["main".into()]).unwrap();
+        delete_branch(&repo, &tip).unwrap();
+        assert!(!ref_exists(&repo, "refs/heads/feat"));
+    }
+
+    /// The one ref that kept a branch's commits is pruned after the last
+    /// look, before the delete.
+    #[test]
+    fn a_branch_is_kept_once_what_kept_its_commits_is_gone() {
+        let (_dir, repo) = repo();
+        for name in ["topic", "partly"] {
+            git(&repo, &["switch", "-qc", name, "main"]);
+            git(&repo, &["commit", "-q", "--allow-empty", "-m", name]);
+            let remote = format!("refs/remotes/origin/{name}");
+            git(&repo, &["update-ref", &remote, name]);
+        }
+        // One more, which was said to be lost, on top of one that's kept.
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        git(&repo, &["switch", "-q", "main"]);
+        for (name, count) in [("topic", 0), ("partly", 1)] {
+            let tip = branch_tip(&repo, name, &["main".into()]).unwrap();
+            assert_eq!((&tip.in_base, tip.only_here), (&None, Some(count)));
+            let remote = format!("refs/remotes/origin/{name}");
+            assert_eq!(tip.holds.len(), 1);
+            assert_eq!(tip.holds[0].0, remote);
+            git(&repo, &["update-ref", "-d", &remote]);
+            let error = delete_branch(&repo, &tip).unwrap_err().to_string();
+            assert_eq!(error, format!("origin/{name} has just changed"));
+            assert!(ref_exists(&repo, &format!("refs/heads/{name}")));
+            // Looked at again, it says so, and that's agreed to.
+            let tip = branch_tip(&repo, name, &["main".into()]).unwrap();
+            assert_eq!(tip.only_here, Some(count + 1));
+            delete_branch(&repo, &tip).unwrap();
+        }
+    }
+
+    /// History that takes more than one ref to keep.
+    #[test]
+    fn every_ref_a_branchs_commits_need_is_held() {
+        let (_dir, repo) = repo();
+        for name in ["a", "b"] {
+            git(&repo, &["switch", "-qc", name, "main"]);
+            git(&repo, &["commit", "-q", "--allow-empty", "-m", name]);
+            git(&repo, &["tag", "-am", name, &format!("v-{name}")]);
+        }
+        git(&repo, &["switch", "-qc", "both", "a"]);
+        git(&repo, &["merge", "-q", "--no-ff", "-m", "both", "b"]);
+        git(&repo, &["switch", "-q", "main"]);
+        git(&repo, &["branch", "-qD", "a", "b"]);
+        let tip = branch_tip(&repo, "both", &[]).unwrap();
+        assert_eq!(tip.only_here, Some(1));
+        let mut held: Vec<_> = tip.holds.iter().map(|(full, _)| full.as_str()).collect();
+        held.sort();
+        assert_eq!(held, ["refs/tags/v-a", "refs/tags/v-b"]);
+        git(&repo, &["tag", "-d", "v-b"]);
+        assert!(delete_branch(&repo, &tip).is_err());
+        let tip = branch_tip(&repo, "both", &[]).unwrap();
+        assert_eq!(tip.only_here, Some(2));
+        delete_branch(&repo, &tip).unwrap();
+    }
+
+    /// A detached worktree's commits were on a remote branch, which was
+    /// pruned while the folder was being deleted.
+    #[test]
+    fn a_detached_worktrees_commits_are_kept_if_nothing_else_does() {
+        let (_dir, repo) = repo();
+        let ours = || run(&repo, &["for-each-ref", "refs/heatblast"]).unwrap();
+        for pruned in [false, true] {
+            let path = worktree_path(&repo, "loose");
+            let to = path.to_str().unwrap();
+            git(&repo, &["worktree", "add", "-q", "--detach", to]);
+            git(&path, &["commit", "-q", "--allow-empty", "-m", "work"]);
+            let head = resolve(&path, "HEAD").unwrap();
+            git(&repo, &["update-ref", "refs/remotes/origin/work", &head]);
+            let entry = worktree_entry(&repo, &path).unwrap().unwrap();
+            let loose = loose_commits(&repo, &entry).unwrap();
+            assert_eq!(loose.count, Some(0));
+            // Refused, it's as it was.
+            std::fs::write(path.join("new"), "x").unwrap();
+            assert!(remove_detached(&repo, &path, false, &head, &loose.holds).is_err());
+            assert_eq!(ours(), "");
+            std::fs::remove_file(path.join("new")).unwrap();
+            if pruned {
+                git(&repo, &["update-ref", "-d", "refs/remotes/origin/work"]);
+            }
+            let made = remove_detached(&repo, &path, false, &head, &loose.holds).unwrap();
+            assert!(!path.exists());
+            assert_eq!(made.is_some(), pruned);
+            assert_eq!(
+                made.and_then(|name| resolve(&repo, &name)),
+                pruned.then_some(head)
+            );
+            assert_eq!(ours(), "");
+        }
+    }
+
+    /// The ref that kept a branch's commits became another name for that
+    /// branch after the last look: it's at the same commit, and keeps nothing.
+    #[test]
+    fn a_ref_that_became_an_alias_doesnt_count_as_a_backup() {
+        let (_dir, repo) = repo();
+        git(&repo, &["switch", "-qc", "topic"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        git(&repo, &["switch", "-q", "main"]);
+        let backup = "refs/remotes/origin/topic";
+        git(&repo, &["update-ref", backup, "topic"]);
+        let tip = branch_tip(&repo, "topic", &[]).unwrap();
+        assert_eq!(tip.only_here, Some(0));
+        git(&repo, &["symbolic-ref", backup, "refs/heads/topic"]);
+        let error = delete_branch(&repo, &tip).unwrap_err().to_string();
+        assert_eq!(error, "origin/topic has just changed");
+        assert_eq!(resolve(&repo, "refs/heads/topic"), Some(tip.commit.clone()));
+        // Nothing is left locked, and with a real one again it goes.
+        git(&repo, &["symbolic-ref", "-d", backup]);
+        git(&repo, &["update-ref", backup, "topic"]);
+        delete_branch(&repo, &tip).unwrap();
+        assert!(!ref_exists(&repo, "refs/heads/topic"));
+    }
+
+    /// While Heatblast has the refs locked, nothing else can change them.
+    #[test]
+    fn refs_cant_move_between_the_last_look_and_the_change() {
+        let (_dir, repo) = repo();
+        git(&repo, &["branch", "topic"]);
+        git(&repo, &["update-ref", "refs/remotes/origin/topic", "topic"]);
+        let at = resolve(&repo, "topic").unwrap();
+        let hold = ("refs/remotes/origin/topic".to_string(), at.clone());
+        let delete = || vec![format!("delete refs/heads/topic {at}")];
+        update_refs(&repo, delete(), [&hold].into_iter(), || {
+            for args in [
+                ["update-ref", "-d", "refs/remotes/origin/topic"].as_slice(),
+                &["symbolic-ref", &hold.0, "refs/heads/topic"],
+                &["branch", "-f", "topic", "main"],
+            ] {
+                assert!(run(&repo, args).is_err(), "{args:?}");
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!ref_exists(&repo, "refs/heads/topic"));
+        assert!(ref_exists(&repo, &hold.0));
+        // Not allowed, nothing changes and nothing stays locked.
+        let delete = vec![format!("delete {} {at}", hold.0)];
+        assert!(update_refs(&repo, delete, [].iter(), || bail!("no")).is_err());
+        git(&repo, &["update-ref", "-d", &hold.0]);
+    }
+
+    /// Recovered commits get a branch of their own, not one that's there,
+    /// and a removal leaves another's ref for the same commit alone.
+    #[test]
+    fn recovering_commits_touches_nothing_that_was_there() {
+        let (_dir, repo) = repo();
+        let path = worktree_path(&repo, "loose");
+        let to = path.to_str().unwrap();
+        git(&repo, &["worktree", "add", "-q", "--detach", to]);
+        git(&path, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        let head = resolve(&path, "HEAD").unwrap();
+        let taken = format!("recovered-{}", &head[..12]);
+        git(&repo, &["branch", &taken, "main"]);
+        let main = resolve(&repo, "main");
+        assert_ne!(pin_name(&head), pin_name(&head));
+        let others = pin_name(&head);
+        git(&repo, &["update-ref", &others, &head]);
+
+        std::fs::write(path.join("new"), "x").unwrap();
+        assert!(remove_detached(&repo, &path, false, &head, &[]).is_err());
+        assert_eq!(resolve(&repo, &others).as_ref(), Some(&head));
+        std::fs::remove_file(path.join("new")).unwrap();
+        // What kept them isn't there.
+        let gone = [("refs/remotes/origin/gone".to_string(), head.clone())];
+        let made = remove_detached(&repo, &path, false, &head, &gone).unwrap();
+        assert_eq!(made, Some(format!("{taken}-2")));
+        assert_eq!(resolve(&repo, &format!("{taken}-2")).as_ref(), Some(&head));
+        assert_eq!(resolve(&repo, &taken), main);
+        let ours = run(
+            &repo,
+            &["for-each-ref", "--format=%(refname)", "refs/heatblast"],
+        );
+        assert_eq!(ours.unwrap().trim(), others);
+    }
+
+    /// Git drops its record of a worktree even when it can't delete all of
+    /// the folder, and then says it failed.
+    #[cfg(unix)]
+    #[test]
+    fn a_half_deleted_worktrees_commits_are_kept() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, repo) = repo();
+        let path = worktree_path(&repo, "loose");
+        let to = path.to_str().unwrap();
+        git(&repo, &["worktree", "add", "-q", "--detach", to]);
+        let stuck = path.join("stuck");
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(stuck.join("file"), "x").unwrap();
+        git(&path, &["add", "."]);
+        git(&path, &["commit", "-qm", "work"]);
+        let head = resolve(&path, "HEAD").unwrap();
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&stuck, mode).unwrap();
+        };
+        allow(0o555);
+        let gone = [("refs/remotes/origin/gone".to_string(), head.clone())];
+        let result = remove_detached(&repo, &path, false, &head, &gone);
+        allow(0o755);
+        let error = format!("{:#}", result.unwrap_err());
+        let entry = worktree_entry(&repo, &path).unwrap();
+        let kept = resolve(&repo, &format!("recovered-{}", &head[..12]));
+        match entry {
+            // Its own HEAD still has them.
+            Some(entry) => assert_eq!(entry.head, Some(head)),
+            None => {
+                assert_eq!(kept, Some(head), "{error}");
+                assert!(
+                    error.contains("its commits are kept as recovered-"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    /// Another name for a branch leads nowhere once the branch is gone.
+    #[test]
+    fn an_alias_doesnt_keep_a_branchs_commits() {
+        let (_dir, repo) = repo();
+        git(&repo, &["switch", "-qc", "feat"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        for alias in [
+            "refs/heads/alias",
+            "refs/remotes/o/alias",
+            "refs/tags/alias",
+        ] {
+            git(&repo, &["symbolic-ref", alias, "refs/heads/feat"]);
+        }
+        git(
+            &repo,
+            &["symbolic-ref", "refs/heads/again", "refs/heads/alias"],
+        );
+        let only_here = || branch_tip(&repo, "feat", &[]).unwrap().only_here;
+        assert_eq!(only_here(), Some(1));
+        // With the branch there, an alias is nothing to lose.
+        assert_eq!(branch_tip(&repo, "alias", &[]).unwrap().only_here, Some(0));
+        // A ref of its own does keep them.
+        git(&repo, &["update-ref", "refs/remotes/o/feat", "feat"]);
+        assert_eq!(only_here(), Some(0));
+    }
+
+    /// A merge driver can drop what the branch changed, which then looks
+    /// like there was nothing to merge.
+    #[test]
+    fn a_merge_driver_doesnt_make_a_branch_look_merged() {
+        for (driver, ours, theirs) in [
+            // Keeps the base's side, as is common for lock files. Its name
+            // mustn't be taken apart at the `=`.
+            ("keep=ours", "a\nBASE\nc\n", "a\nTOPIC\nc\n"),
+            // Built in: keeps both sides' lines, so a deleted one is back.
+            ("union", "a\nBASE\nc\n", "a\nc\n"),
+        ] {
+            let (_dir, repo) = repo();
+            let write = |text: &str| {
+                std::fs::write(repo.join("lock"), text).unwrap();
+                git(&repo, &["add", "."]);
+                git(&repo, &["commit", "-qm", "lock"]);
+            };
+            if driver != "union" {
+                git(&repo, &["config", "merge.keep=ours.driver", "true"]);
+            }
+            let info = common_dir(&repo).unwrap().join("info");
+            std::fs::create_dir_all(&info).unwrap();
+            std::fs::write(info.join("attributes"), format!("lock merge={driver}\n")).unwrap();
+            write("a\nb\nc\n");
+            git(&repo, &["switch", "-qc", "topic"]);
+            write(theirs);
+            git(&repo, &["switch", "-q", "main"]);
+            write(ours);
+            let tip = branch_tip(&repo, "topic", &["main".into()]).unwrap();
+            assert_eq!((tip.in_base, tip.only_here), (None, Some(1)), "{driver}");
+        }
+    }
+
+    /// Git makes a branch started from `origin/main` track it.
+    #[test]
+    fn a_branch_that_tracks_the_base_isnt_a_copy_of_it() {
+        let (_dir, repo) = repo();
+        git(&repo, &["remote", "add", "origin", "."]);
+        git(&repo, &["update-ref", "refs/remotes/origin/main", "main"]);
+        git(&repo, &["branch", "-q", "feat"]);
+        for name in ["main", "feat"] {
+            git(
+                &repo,
+                &["config", &format!("branch.{name}.remote"), "origin"],
+            );
+            let merge = format!("branch.{name}.merge");
+            git(&repo, &["config", &merge, "refs/heads/main"]);
+        }
+        assert_eq!(
+            with_counterparts(&repo, &["origin/main".into()]),
+            ["refs/remotes/origin/main", "refs/heads/main"]
+        );
+        assert_eq!(
+            with_counterparts(&repo, &["main".into()]),
+            ["refs/heads/main", "refs/remotes/origin/main"]
+        );
+    }
+
+    /// GitHub squashes onto `origin/main`; the local `main` is behind it.
+    #[test]
+    fn a_branch_squashed_on_the_remote_is_found_there() {
+        let (_dir, repo) = repo();
+        git(&repo, &["switch", "-qc", "feat"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(&repo, &["commit", "-qm", "a"]);
+        git(&repo, &["switch", "-qc", "merged", "main"]);
+        git(&repo, &["merge", "-q", "--squash", "feat"]);
+        git(&repo, &["commit", "-qm", "a (#1)"]);
+        git(&repo, &["remote", "add", "origin", "."]);
+        git(&repo, &["update-ref", "refs/remotes/origin/main", "merged"]);
+        git(&repo, &["config", "branch.main.remote", "origin"]);
+        git(&repo, &["config", "branch.main.merge", "refs/heads/main"]);
+        let in_base = |base: &str| branch_tip(&repo, "feat", &[base.into()]).unwrap().in_base;
+        assert_eq!(in_base("main").as_deref(), Some("origin/main"));
+        assert_eq!(in_base("origin/main").as_deref(), Some("origin/main"));
+        // The other way: squashed here, and not pushed.
+        git(&repo, &["update-ref", "refs/remotes/origin/main", "main"]);
+        git(&repo, &["update-ref", "refs/heads/main", "merged"]);
+        assert_eq!(in_base("origin/main").as_deref(), Some("main"));
+    }
+
+    #[test]
     fn submodules_count_even_once_deinitialized_as_git_counts_them() {
         let (dir, repo) = repo();
         let lib = dir.path().join("lib");
@@ -4660,11 +5872,12 @@ pub mod tests {
         let path = worktree_path(&repo, "feat");
         add_worktree(&repo, &path, "feat", Some("main")).unwrap();
         let path = listed_path(&repo, &path);
-        assert_eq!(lock_reason(&repo, &path).unwrap(), None);
+        let lock_reason = || worktree_entry(&repo, &path).unwrap().unwrap().locked;
+        assert_eq!(lock_reason(), None);
         let lock = ["worktree", "lock", "--reason", "on a USB disk"];
         git(&repo, &[&lock[..], &[path.to_str().unwrap()]].concat());
         std::fs::remove_dir_all(&path).unwrap();
-        let reason = lock_reason(&repo, &path).unwrap();
+        let reason = lock_reason();
         assert_eq!(reason.as_deref(), Some("on a USB disk"));
     }
 

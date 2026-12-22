@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use gpui::{TestAppContext, VisualTestContext, WindowHandle};
 
 use super::*;
+use crate::cleanup::{Group, Key};
 use crate::git::tests::{git as run_git, repo};
 
 fn open(
@@ -45,6 +46,14 @@ fn wait_for(
         std::thread::sleep(step);
         cx.executor().advance_clock(step);
     }
+}
+
+/// What the notice says, if there's one. Not that folders can't be watched,
+/// which is so where the tests run in a sandbox and isn't what they're about.
+fn said(w: &Workspace) -> Option<String> {
+    let text = w.notice.as_ref()?.text.to_string();
+    let watching = w.watch_failed && text.starts_with("Heatblast can't watch these folders");
+    (!watching).then_some(text)
 }
 
 fn selected_terminals(
@@ -296,6 +305,9 @@ async fn full_worktree_flow(cx: &mut TestAppContext) {
     workspace.update_in(&mut cx, |w, window, cx| {
         w.open_settings(root.clone(), window, cx)
     });
+    cx.run_until_parked();
+    let at = cx.debug_bounds("linked-file").unwrap().center();
+    cx.simulate_click(at, gpui::Modifiers::none());
     cx.simulate_keystrokes(". e n v enter");
     workspace.read_with(&cx, |w, _| {
         let files = &w.config.project(&root).unwrap().shared_files;
@@ -432,8 +444,7 @@ async fn full_worktree_flow(cx: &mut TestAppContext) {
     cx.dispatch_action(DeleteWorktree {
         path: worktree.clone(),
     });
-    cx.run_until_parked();
-    cx.simulate_prompt_answer("Delete");
+    answer_delete(&workspace, &mut cx, "enter");
     wait_for(&mut cx, "the dirty-worktree warning", |cx| {
         cx.has_pending_prompt()
     });
@@ -914,6 +925,7 @@ async fn big_files_wait_behind_show_diff(cx: &mut TestAppContext) {
                     .iter()
                     .map(|row| match row {
                         Row::File(_) => 'F',
+                        Row::FileRest(_) => 'f',
                         Row::Note(_) => 'N',
                         Row::Hunk(..) => 'H',
                         Row::Line(..) => 'L',
@@ -926,7 +938,7 @@ async fn big_files_wait_behind_show_diff(cx: &mut TestAppContext) {
     };
     wait_for(&mut cx, "the diff", |cx| rows(cx).is_some());
     // The big file is counted but not drawn; the small one is.
-    assert_eq!(rows(&mut cx).as_deref(), Some("FNFHL"));
+    assert_eq!(rows(&mut cx).as_deref(), Some("FfNFfHL"));
     workspace.read_with(&cx, |w, _| {
         let file = &w.sessions[&worktree].diff.files[0];
         assert!(file.collapsed);
@@ -940,7 +952,7 @@ async fn big_files_wait_behind_show_diff(cx: &mut TestAppContext) {
         rows(cx).is_some_and(|rows| rows.len() > 3000)
     });
     let rows = rows(&mut cx).unwrap();
-    assert!(rows.starts_with("FHLLL") && rows.ends_with("FHL"));
+    assert!(rows.starts_with("FfHLLL") && rows.ends_with("FfHL"));
 }
 
 #[gpui::test]
@@ -1629,6 +1641,11 @@ async fn tabs_dialogs_and_vanished_worktrees_behave(cx: &mut TestAppContext) {
         w.open_file(&other, Path::new("README.md"), window, cx)
     });
     fs::write(other.join("agent.txt"), "new\n").unwrap();
+    // Asked for, as the file watcher has a test of its own.
+    workspace.update(&mut cx, |w, cx| {
+        w.refresh_worktree(other.clone(), None);
+        w.run_jobs(cx);
+    });
     wait_for(&mut cx, "the count", |cx| {
         workspace.read_with(cx, |w, _| {
             w.worktree(&other).and_then(Worktree::changes) == Some(1)
@@ -1671,7 +1688,7 @@ async fn tabs_dialogs_and_vanished_worktrees_behave(cx: &mut TestAppContext) {
     workspace.read_with(&cx, |w, _| {
         assert_eq!(w.projects[0].worktrees.len(), 2);
         assert!(matches!(w.modal, Some(Modal::Settings { .. })));
-        assert!(w.notice.is_none());
+        assert_eq!(said(w), None);
         assert_eq!(w.selected.as_ref(), Some(&other));
     });
     assert!(git::resolve(&root, "refs/heads/later").is_none());
@@ -1743,11 +1760,7 @@ async fn a_cancelled_fetch_that_fails_says_nothing(cx: &mut TestAppContext) {
     }
     workspace.read_with(&cx, |w, _| {
         assert!(w.modal.is_none());
-        assert!(
-            w.notice.is_none(),
-            "{:?}",
-            w.notice.as_ref().map(|n| &n.text)
-        );
+        assert_eq!(said(w), None);
         assert_eq!(w.projects[0].worktrees.len(), 1);
     });
 }
@@ -2889,7 +2902,7 @@ fn bare_locked_and_vanished_worktrees_load_without_errors() {
         git::main_worktree(&work).unwrap(),
         bare.canonicalize().unwrap()
     );
-    let state = load_project(&bare, None, &mut git::Reflogs::default()).unwrap();
+    let state = load_project(&bare, None, Origin::default(), &mut git::Reflogs::default()).unwrap();
     assert_eq!(state.base.as_deref(), Some("main"));
     let paths: Vec<_> = state
         .worktrees
@@ -2917,7 +2930,7 @@ fn bare_locked_and_vanished_worktrees_load_without_errors() {
     let gone = git::tests::worktree_path(&repo, "gone");
     git::add_worktree(&repo, &gone, "gone", Some("main")).unwrap();
     fs::remove_dir_all(&gone).unwrap();
-    let state = load_project(&repo, None, &mut git::Reflogs::default()).unwrap();
+    let state = load_project(&repo, None, Origin::default(), &mut git::Reflogs::default()).unwrap();
     let find = |name: &str| {
         state
             .worktrees
@@ -2938,7 +2951,7 @@ fn bare_locked_and_vanished_worktrees_load_without_errors() {
     // And it can still be removed.
     git::remove_worktree(&repo, &find("gone").path, false).unwrap();
     assert_eq!(
-        load_project(&repo, None, &mut git::Reflogs::default())
+        load_project(&repo, None, Origin::default(), &mut git::Reflogs::default())
             .unwrap()
             .worktrees
             .len(),
@@ -3643,13 +3656,13 @@ fn bench_refresh() {
         times.sort();
         times[times.len() / 2].as_secs_f64() * 1000.
     };
-    let state = load_project(&repo, None, &mut git::Reflogs::default()).unwrap();
+    let state = load_project(&repo, None, Origin::default(), &mut git::Reflogs::default()).unwrap();
     let paths: Vec<PathBuf> = state.worktrees.iter().map(|w| w.path.clone()).collect();
     let (mut list, mut one, mut serial, mut parallel, mut ignored) =
         (vec![], vec![], vec![], vec![], vec![]);
     for _ in 0..5 {
         let started = Instant::now();
-        load_project(&repo, None, &mut git::Reflogs::default()).unwrap();
+        load_project(&repo, None, Origin::default(), &mut git::Reflogs::default()).unwrap();
         list.push(started.elapsed());
 
         let started = Instant::now();
@@ -3986,6 +3999,342 @@ fn new_worktree_dialog_screenshots() {
             .save(out.join(format!("new-worktree-{name}.png")))
             .unwrap();
     }
+}
+
+/// The diff's file headers, at the top and scrolled into a file, and the
+/// Delete Worktree dialog with its box off and on, at the smallest window
+/// and a usual one. Run with
+/// `cargo test diff_header_and_delete_screenshots -- --ignored`.
+#[test]
+#[ignore = "writes screenshots"]
+#[cfg(target_os = "macos")]
+fn diff_header_and_delete_screenshots() {
+    use gpui::{AppContext as _, HeadlessAppContext, size};
+    use std::sync::Arc;
+
+    let out = std::env::var_os("HEATBLAST_SCREENSHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/screenshots"));
+    fs::create_dir_all(&out).unwrap();
+    let (dir, root) = repo();
+    let wt = dir.path().join("review-ui");
+    run_git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "feat/review-ui",
+            wt.to_str().unwrap(),
+        ],
+    );
+    let wt = git::listed_path(&root, &wt);
+    fs::create_dir_all(wt.join("src/components")).unwrap();
+    let long: String = (0..40)
+        .map(|i| format!("export const value{i} = {i};\n"))
+        .collect();
+    fs::write(wt.join("src/components/sidebar.ts"), &long).unwrap();
+    fs::write(wt.join("src/sync.ts"), "export const port = 3000;\n").unwrap();
+    run_git(&wt, &["add", "."]);
+    run_git(&wt, &["commit", "-qm", "sidebar"]);
+    fs::write(
+        wt.join("src/components/sidebar.ts"),
+        long.replace("value", "item"),
+    )
+    .unwrap();
+    fs::write(wt.join("src/sync.ts"), "export const port = 4000;\n").unwrap();
+    fs::write(wt.join("src/util.ts"), "export {};\n").unwrap();
+    fs::remove_file(wt.join("README.md")).unwrap();
+    run_git(&wt, &["add", "src/util.ts"]);
+    // To clean up: finished work, some with its worktree, and some not
+    // finished, or with something to keep.
+    for name in ["feat/login", "fix/typo-in-readme", "agent/one", "agent/two"] {
+        let file = name.replace('/', "-");
+        run_git(&root, &["switch", "-qc", name, "main"]);
+        fs::write(root.join(&file), "done\n").unwrap();
+        run_git(&root, &["add", &file]);
+        run_git(&root, &["commit", "-qm", name]);
+        run_git(&root, &["switch", "-q", "main"]);
+        run_git(&root, &["merge", "-q", "--squash", name]);
+        run_git(&root, &["commit", "-qm", "squashed"]);
+    }
+    for name in ["codex/try-a-faster-parser", "claude/dark-mode"] {
+        run_git(&root, &["switch", "-qc", name]);
+        run_git(&root, &["commit", "-q", "--allow-empty", "-m", "wip"]);
+        run_git(&root, &["switch", "-q", "main"]);
+    }
+    for (name, new) in [
+        ("feat/login", false),
+        ("fix/typo-in-readme", false),
+        ("idea", true),
+    ] {
+        let path = dir.path().join(name.replace('/', "-"));
+        let path = path.to_str().unwrap();
+        let args = if new {
+            ["worktree", "add", "-qb", name, path]
+        } else {
+            ["worktree", "add", "-q", path, name]
+        };
+        run_git(&root, &args);
+    }
+    let build = dir.path().join("feat-login/target");
+    fs::create_dir(&build).unwrap();
+    fs::write(dir.path().join("feat-login/.gitignore"), "target\n").unwrap();
+    fs::write(build.join("app"), vec![1; 2_500_000]).unwrap();
+    run_git(&dir.path().join("feat-login"), &["add", ".gitignore"]);
+    run_git(&dir.path().join("feat-login"), &["commit", "-qm", "ignore"]);
+    run_git(&root, &["merge", "-q", "--squash", "feat/login"]);
+    run_git(&root, &["commit", "-qm", "squashed"]);
+
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+        Arc::new(crate::icons::Assets),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx.update(crate::init);
+    for (size_name, width, height) in [("short", 720., 420.), ("tall", 1280., 800.)] {
+        let config_path = dir.path().join(format!("config-{size_name}.json"));
+        let window = cx
+            .open_window(size(px(width), px(height)), move |window, cx| {
+                cx.new(|cx| Workspace::new(config_path, window, cx))
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, window, _| window.activate_window())
+            .unwrap();
+        let update =
+            |cx: &mut HeadlessAppContext,
+             f: &mut dyn FnMut(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
+                cx.update(|app| {
+                    window
+                        .update(app, |w, window, cx| f(w, window, cx))
+                        .unwrap()
+                });
+                let until = Instant::now() + Duration::from_millis(600);
+                while Instant::now() < until {
+                    cx.run_until_parked();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+        let shoot = |cx: &mut HeadlessAppContext, name: &str| {
+            cx.update_window(window.into(), |_, window, _| window.refresh())
+                .unwrap();
+            cx.run_until_parked();
+            let image = cx.capture_screenshot(window.into()).unwrap();
+            image
+                .save(out.join(format!("{name}-{size_name}.png")))
+                .unwrap();
+        };
+        update(&mut cx, &mut |w, _, cx| w.insert_project(root.clone(), cx));
+        update(&mut cx, &mut |w, window, cx| {
+            w.select(wt.clone(), window, cx);
+            w.show_panel(Panel::Changes, window, cx);
+            let file = Some(("src/sync.ts".into(), false));
+            w.open_review(&wt, Review::Local, file, window, cx);
+        });
+        shoot(&mut cx, "diff-header-picked");
+        update(&mut cx, &mut |w, _, cx| {
+            let local = &w.sessions[&wt].local;
+            let row = local.file_rows[local.staged + 1];
+            let handle = local.scroll.0.borrow().base_handle.clone();
+            handle.set_offset(gpui::point(px(0.), px(-20. * (row as f32 + 9.5))));
+            cx.notify();
+        });
+        shoot(&mut cx, "diff-header-scrolled");
+        update(&mut cx, &mut |w, window, cx| {
+            w.remove_worktree(wt.clone(), window, cx)
+        });
+        shoot(&mut cx, "delete-worktree");
+        update(&mut cx, &mut |w, _, cx| {
+            if let Some(Modal::DeleteWorktree {
+                folder,
+                ignored,
+                stops,
+                ..
+            }) = &mut w.modal
+            {
+                *folder = "~/heatblast/workspaces/app/feat/review-ui".into();
+                *ignored = [".env.local", "data/dev.sqlite", "notes.txt", "a", "b"]
+                    .map(String::from)
+                    .to_vec();
+                *stops = vec!["2 terminals running a program will be stopped.".into()];
+            }
+            cx.notify();
+        });
+        shoot(&mut cx, "delete-worktree-losses");
+        update(&mut cx, &mut |w, _, cx| w.set_delete_branch(true, cx));
+        shoot(&mut cx, "delete-worktree-branch");
+        update(&mut cx, &mut |w, _, cx| {
+            if let Some(Modal::DeleteWorktree {
+                branch: Some(branch),
+                ..
+            }) = &mut w.modal
+            {
+                branch.in_base = Some("origin/main".into());
+            }
+            w.set_delete_branch(false, cx);
+        });
+        shoot(&mut cx, "delete-worktree-squashed");
+        update(&mut cx, &mut |w, window, cx| w.close_modal(window, cx));
+        update(&mut cx, &mut |w, window, cx| {
+            w.open_clean_up(root.clone(), window, cx)
+        });
+        shoot(&mut cx, "clean-up");
+        update(&mut cx, &mut |w, _, cx| {
+            w.pick_safe(cx);
+            if let Some(Modal::CleanUp(c)) = &mut w.modal {
+                let name = "codex/try-a-faster-parser";
+                let key = c
+                    .items()
+                    .iter()
+                    .find(|item| item.name == name)
+                    .map(|i| i.key());
+                c.picked.extend(key);
+            }
+        });
+        shoot(&mut cx, "clean-up-picked");
+        update(&mut cx, &mut |w, _, cx| {
+            if let Some(Modal::CleanUp(c)) = &mut w.modal {
+                c.with_branches = true;
+                c.note = Some((
+                    "Deleted 3 worktrees and 5 branches, freeing 4.2 GB.".into(),
+                    false,
+                ));
+                c.scroll.scroll_to_bottom();
+            }
+            cx.notify();
+        });
+        shoot(&mut cx, "clean-up-end");
+        update(&mut cx, &mut |w, window, cx| w.close_modal(window, cx));
+        fs::write(root.join(".worktreeinclude"), ".env\n.env.local\n").unwrap();
+        update(&mut cx, &mut |w, window, cx| {
+            w.config.project_mut(&root).unwrap().shared_files = vec![SharedFile {
+                path: "node_modules/.cache".into(),
+                ..SharedFile::default()
+            }];
+            w.open_settings(root.clone(), window, cx)
+        });
+        shoot(&mut cx, "settings");
+        // The base branch's dropdown, open: not cut off in a short window.
+        let at = gpui::point(px(width / 2.), px(if height < 500. { 172. } else { 210. }));
+        for down in [true, false] {
+            let (button, modifiers) = (gpui::MouseButton::Left, gpui::Modifiers::none());
+            let event = if down {
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button,
+                    position: at,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                })
+            } else {
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button,
+                    position: at,
+                    modifiers,
+                    click_count: 1,
+                })
+            };
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(event, cx);
+            })
+            .unwrap();
+        }
+        shoot(&mut cx, "settings-branches");
+        cx.advance_clock(Duration::from_millis(500));
+        shoot(&mut cx, "settings-branches");
+        update(&mut cx, &mut |w, _, cx| {
+            if let Some(Modal::Settings {
+                scroll,
+                note,
+                unlink,
+                ..
+            }) = &mut w.modal
+            {
+                *note = Some("Updated 3 worktrees.".into());
+                *unlink = Some((".env".into(), vec![wt.clone()]));
+                scroll.scroll_to_bottom();
+            }
+            cx.notify();
+        });
+        shoot(&mut cx, "settings-end");
+        fs::remove_file(root.join(".worktreeinclude")).unwrap();
+        update(&mut cx, &mut |w, window, cx| w.close_modal(window, cx));
+    }
+}
+
+/// The sidebar grouped by owner, with a picture and with initials.
+/// `cargo test sidebar_avatar_screenshots -- --ignored`.
+#[test]
+#[ignore = "writes screenshots"]
+#[cfg(target_os = "macos")]
+fn sidebar_avatar_screenshots() {
+    use gpui::{AppContext as _, HeadlessAppContext, size};
+
+    let out = std::env::var_os("HEATBLAST_SCREENSHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/screenshots"));
+    fs::create_dir_all(&out).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut kept = Vec::new();
+    let mut roots = Vec::new();
+    for (name, origin) in [
+        ("heatblast", Some("git@github.com:acme/heatblast.git")),
+        ("billing-service", None),
+        ("web", Some("https://github.com/acme/web")),
+        ("site", Some("https://github.com/some-one/site")),
+        ("dotfiles", None),
+        ("myNotes", None),
+        ("a-project-with-quite-a-long-name-to-cut-off", None),
+    ] {
+        let (made, root) = repo();
+        let named = dir.path().canonicalize().unwrap().join(name);
+        fs::rename(&root, &named).unwrap();
+        if let Some(origin) = origin {
+            run_git(&named, &["remote", "add", "origin", origin]);
+        }
+        kept.push(made);
+        roots.push(named);
+    }
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+        Arc::new(crate::icons::Assets),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx.update(crate::init);
+    let config_path = dir.path().join("config.json");
+    let window = cx
+        .open_window(size(px(900.), px(480.)), move |window, cx| {
+            cx.new(|cx| Workspace::new(config_path, window, cx))
+        })
+        .unwrap();
+    cx.update(|app| {
+        window
+            .update(app, |w, _, cx| {
+                w.avatars.folder = Some(dir.path().join("avatars"));
+                w.avatars.download = Arc::new(|owner| {
+                    anyhow::ensure!(owner == "acme", "no picture");
+                    Ok(include_bytes!("../assets/logo/heatblast-icon.png").to_vec())
+                });
+                for root in &roots {
+                    w.insert_project(root.clone(), cx);
+                }
+            })
+            .unwrap()
+    });
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cx.update_window(window.into(), |_, window, _| window.refresh())
+        .unwrap();
+    cx.run_until_parked();
+    cx.capture_screenshot(window.into())
+        .unwrap()
+        .save(out.join("sidebar-avatars.png"))
+        .unwrap();
 }
 
 fn screen(terminal: &Entity<TerminalView>, cx: &mut VisualTestContext) -> String {
@@ -4627,6 +4976,23 @@ async fn a_failed_restore_can_be_retried_after_a_folder_returns(cx: &mut TestApp
 }
 
 #[gpui::test]
+async fn failing_to_watch_folders_hides_no_other_message(cx: &mut TestAppContext) {
+    let (dir, _root) = repo();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, _| {
+        w.watch_failed = false;
+        w.show_error("Couldn't load saved terminals.");
+        w.watch_failed(&notify::Error::generic("no watcher"));
+        let text = w.notice.as_ref().unwrap().text.clone();
+        assert!(text.starts_with("Couldn't load saved terminals. Heatblast can't watch"));
+        // Said once.
+        w.watch_failed(&notify::Error::generic("no watcher"));
+        assert_eq!(w.notice.as_ref().unwrap().text, text);
+    });
+}
+
+#[gpui::test]
 async fn corrupt_terminal_save_is_reported_and_replaced_after_opening_a_shell(
     cx: &mut TestAppContext,
 ) {
@@ -5156,6 +5522,830 @@ fn load_with_worktree(
     (workspace, cx, path)
 }
 
+/// What the Delete Worktree dialog names, a line each, if it's open.
+fn delete_dialog(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
+    workspace.read_with(cx, |w, _| match &w.modal {
+        Some(Modal::DeleteWorktree {
+            folder,
+            ignored,
+            stops,
+            ..
+        }) => {
+            let mut lines = vec![folder.clone()];
+            lines.extend(ignored.iter().chain(stops).cloned());
+            Some(lines.join("\n"))
+        }
+        _ => None,
+    })
+}
+
+/// Waits for the Delete Worktree dialog and presses `key` in it: "enter"
+/// for Delete, "escape" for Cancel.
+fn answer_delete(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, key: &str) {
+    wait_for(cx, "the delete dialog", |cx| {
+        delete_dialog(workspace, cx).is_some()
+    });
+    cx.simulate_keystrokes(key);
+    cx.run_until_parked();
+    assert!(delete_dialog(workspace, cx).is_none(), "still open");
+}
+
+fn has_branch(root: &Path, name: &str) -> bool {
+    git::ref_exists(root, &format!("refs/heads/{name}"))
+}
+
+/// The box is unchecked, so Delete alone keeps the branch; checked, the
+/// branch goes with the worktree, commits only it has included.
+#[gpui::test]
+async fn deleting_a_worktree_deletes_its_branch_only_if_asked(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "branch");
+    run_git(&wt, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+    cx.dispatch_action(DeleteWorktree { path: wt.clone() });
+    answer_delete(&workspace, &mut cx, "enter");
+    wait_for(&mut cx, "the end of it", |cx| {
+        !wt.exists() && workspace.read_with(cx, |w, _| w.removing.is_empty())
+    });
+    assert!(has_branch(&root, "branch"));
+
+    // The same branch in a worktree again, and Space checks the box.
+    run_git(
+        &root,
+        &["worktree", "add", "-q", wt.to_str().unwrap(), "branch"],
+    );
+    workspace.update(&mut cx, |w, cx| w.refresh_project(&root, cx));
+    wait_for(&mut cx, "the worktree again", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].worktrees.len() == 2)
+    });
+    cx.dispatch_action(DeleteWorktree { path: wt.clone() });
+    wait_for(&mut cx, "the dialog", |cx| {
+        delete_dialog(&workspace, cx).is_some()
+    });
+    let boxed = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| match &w.modal {
+            Some(Modal::DeleteWorktree {
+                branch: Some(branch),
+                delete_branch,
+                ..
+            }) => (branch.name.clone(), branch.only_here, *delete_branch),
+            _ => panic!("no dialog, or no branch in it"),
+        })
+    };
+    assert_eq!(boxed(&mut cx), ("branch".into(), Some(1), false));
+    cx.simulate_keystrokes("space");
+    assert!(boxed(&mut cx).2);
+    answer_delete(&workspace, &mut cx, "enter");
+    wait_for(&mut cx, "the branch to go", |_| {
+        !has_branch(&root, "branch")
+    });
+    assert!(!wt.exists());
+    assert!(!cx.has_pending_prompt(), "it said what would be lost");
+}
+
+/// Projects are listed by GitHub owner, whatever order they were added in,
+/// and stepping through worktrees follows the list. The next start knows the
+/// owners before Git is asked.
+#[gpui::test]
+async fn projects_are_grouped_by_their_github_owner(cx: &mut TestAppContext) {
+    let repos: Vec<_> = (0..4).map(|_| repo()).collect();
+    let roots: Vec<PathBuf> = repos.iter().map(|(_, root)| root.clone()).collect();
+    let config_path = repos[0].0.path().join("config.json");
+    let (window, mut cx) = open(cx, config_path.clone());
+    let workspace = window.root(&mut cx).unwrap();
+    let load = |cx: &mut VisualTestContext| {
+        workspace.update(cx, |w, cx| {
+            for root in &roots {
+                w.insert_project(root.clone(), cx);
+            }
+            w.refresh_all(cx);
+        });
+        wait_for(cx, "the projects", |cx| {
+            workspace.read_with(cx, |w, _| {
+                w.projects
+                    .iter()
+                    .all(|p| p.loaded && !p.worktrees.is_empty())
+            })
+        });
+    };
+    load(&mut cx);
+    assert!(cx.debug_bounds("owner-Not on GitHub").is_none());
+
+    for (ix, url) in [
+        (1, "git@github.com:Acme/one.git"),
+        (2, "https://github.com/me/two"),
+        (3, "https://github.com/acme/three"),
+    ] {
+        run_git(&roots[ix], &["remote", "add", "origin", url]);
+    }
+    let groups = |w: &Workspace| -> Vec<(Option<String>, Vec<usize>)> {
+        w.projects_by_owner()
+            .into_iter()
+            .map(|group| {
+                let places = group.projects.iter().map(|(ix, _)| *ix).collect();
+                (group.owner.map(String::from), places)
+            })
+            .collect()
+    };
+    let expected = vec![
+        (Some("Acme".to_string()), vec![1, 3]),
+        (Some("me".to_string()), vec![2]),
+        (None, vec![0]),
+    ];
+    workspace.update(&mut cx, |w, cx| w.refresh_all(cx));
+    wait_for(&mut cx, "the owners", |cx| {
+        workspace.read_with(cx, |w, _| groups(w) == expected && !w.config_saving)
+    });
+    workspace.read_with(&cx, |w, _| {
+        assert_eq!(
+            w.visible_worktrees(),
+            [1, 3, 2, 0].map(|ix| roots[ix].clone())
+        );
+    });
+    let mut top = |owner: &'static str| cx.debug_bounds(owner).expect(owner).top();
+    let tops = [
+        top("owner-Acme"),
+        top("owner-me"),
+        top("owner-Not on GitHub"),
+    ];
+    assert!(tops.is_sorted(), "{tops:?}");
+
+    let saved = Config::load(&config_path).unwrap();
+    let owners: Vec<_> = saved.projects.iter().map(|p| p.owner.as_deref()).collect();
+    assert_eq!(owners, [None, Some("Acme"), Some("me"), Some("acme")]);
+    let (window, mut second) = open(&mut cx, config_path);
+    let again = window.root(&mut second).unwrap();
+    again.read_with(&second, |w, _| assert_eq!(groups(w), expected));
+}
+
+/// An owner's picture is downloaded once for all of their projects and kept
+/// on disk; without one, nothing is said.
+#[gpui::test]
+async fn projects_of_one_owner_share_a_picture_downloaded_once(cx: &mut TestAppContext) {
+    let ((dir, one), (_dir2, two), (_dir3, three)) = (repo(), repo(), repo());
+    let set_origin = |root: &Path, url: &str| run_git(root, &["remote", "add", "origin", url]);
+    set_origin(&one, "git@github.com:Acme/one.git");
+    set_origin(&two, "https://github.com/acme/two");
+    set_origin(&three, "https://github.com/missing/three");
+    let folder = dir.path().join("avatars");
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let start = |w: &mut Workspace, cx: &mut Context<Workspace>| {
+        w.avatars.folder = Some(folder.clone());
+        let asked = asked.clone();
+        w.avatars.download = Arc::new(move |owner| {
+            asked.lock().unwrap().push(owner.to_string());
+            anyhow::ensure!(owner == "acme", "no such owner");
+            Ok(crate::avatars::tests::png(8))
+        });
+        for root in [&one, &two, &three] {
+            w.insert_project(root.clone(), cx);
+        }
+    };
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| start(w, cx));
+    wait_for(&mut cx, "the pictures", |cx| {
+        workspace.read_with(cx, |w, _| w.avatars.pictures.contains_key("acme"))
+            && asked.lock().unwrap().len() == 2
+    });
+    // Refreshing doesn't ask again, even for the one that failed.
+    workspace.update(&mut cx, |w, cx| w.refresh_all(cx));
+    for _ in 0..10 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut all = asked.lock().unwrap().clone();
+    all.sort();
+    assert_eq!(all, ["acme", "missing"]);
+    workspace.read_with(&cx, |w, _| {
+        let owners: Vec<_> = w
+            .projects
+            .iter()
+            .map(|p| p.origin.owner.as_deref())
+            .collect();
+        assert_eq!(owners, [Some("Acme"), Some("acme"), Some("missing")]);
+        assert_eq!(w.avatars.pictures.len(), 1);
+        assert_eq!(said(w), None);
+    });
+
+    // An hour on, or after a restart, the one on disk is used.
+    asked.lock().unwrap().clear();
+    workspace.update(&mut cx, |w, cx| {
+        w.avatars.pictures.clear();
+        w.avatars.looked.clear();
+        // Moved to an owner without a picture, it's noticed.
+        run_git(&two, &["remote", "set-url", "origin", "git@gitlab.com:a/b"]);
+        w.refresh_all(cx);
+    });
+    wait_for(&mut cx, "the kept picture", |cx| {
+        workspace.read_with(cx, |w, _| {
+            w.avatars.pictures.contains_key("acme") && w.projects[1].origin.owner.is_none()
+        }) && !asked.lock().unwrap().is_empty()
+    });
+    assert_eq!(*asked.lock().unwrap(), ["missing"]);
+}
+
+/// The Clean Up dialog, opened from the project's settings: nothing is
+/// picked to begin with, one click picks what loses nothing, a worktree
+/// that's in use can't be picked, and only what's picked goes, worktrees'
+/// branches only if asked.
+#[gpui::test]
+async fn cleaning_up_deletes_only_what_is_picked(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    for name in ["squashed", "done", "dirty"] {
+        run_git(&root, &["switch", "-qc", name, "main"]);
+        fs::write(root.join(name), "done\n").unwrap();
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "-qm", name]);
+        run_git(&root, &["switch", "-q", "main"]);
+        run_git(&root, &["merge", "-q", "--squash", name]);
+        run_git(&root, &["commit", "-qm", "squashed (#1)"]);
+    }
+    run_git(&root, &["switch", "-qc", "unmerged", "main"]);
+    run_git(&root, &["commit", "-q", "--allow-empty", "-m", "wip"]);
+    run_git(&root, &["switch", "-q", "main"]);
+    let (workspace, mut cx, new) = load_with_worktree(cx, &dir, &root, "new");
+    for name in ["done", "dirty"] {
+        let path = dir.path().join(name);
+        run_git(
+            &root,
+            &["worktree", "add", "-q", path.to_str().unwrap(), name],
+        );
+    }
+    let done = git::listed_path(&root, &dir.path().join("done"));
+    let dirty = git::listed_path(&root, &dir.path().join("dirty"));
+    fs::write(dirty.join("dirty"), "more\n").unwrap();
+    // What a build left doesn't make a worktree one to check first.
+    let exclude = git::common_dir(&root).unwrap().join("info/exclude");
+    fs::write(exclude, "target/\n.env.local\n").unwrap();
+    fs::create_dir(done.join("target")).unwrap();
+    fs::write(done.join("target/app"), "built").unwrap();
+    fs::write(new.join(".env.local"), "SECRET=1\n").unwrap();
+    workspace.update(&mut cx, |w, cx| w.refresh_project(&root, cx));
+    wait_for(&mut cx, "the worktrees", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].worktrees.len() == 4)
+    });
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.open_settings(root.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    // The base branch is picked from the project's branches, and is saved
+    // at once.
+    let at = cx.debug_bounds("base-branch").unwrap().center();
+    let base = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| {
+            let picked = w.config.project(&root).unwrap().base_branch.clone();
+            (picked, w.projects[0].base.clone())
+        })
+    };
+    wait_for(&mut cx, "the branches to pick from", |cx| {
+        workspace.read_with(cx, |w, cx| match &w.modal {
+            Some(Modal::Settings { base, .. }) => {
+                base.read(cx).selected_value().is_none() && w.projects[0].loaded
+            }
+            _ => false,
+        })
+    });
+    cx.simulate_click(at, gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_input("squashed");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    // By its full name, which no tag or remote branch shares.
+    let squashed = Some("refs/heads/squashed".to_string());
+    wait_for(&mut cx, "the base branch", |cx| {
+        base(cx) == (squashed.clone(), squashed.clone())
+    });
+    // One that's gone isn't in the dropdown, but can still be let go of.
+    let gone = Some("release/1.0".to_string());
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.config.project_mut(&root).unwrap().base_branch = gone.clone();
+        w.open_settings(root.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    let at = cx.debug_bounds("detect-base").unwrap().center();
+    cx.simulate_click(at, gpui::Modifiers::none());
+    wait_for(&mut cx, "the detected branch", |cx| {
+        base(cx) == (None, Some("main".into()))
+    });
+    let click = |cx: &mut VisualTestContext, what: &'static str| {
+        let at = cx.debug_bounds(what).expect(what).center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+    click(&mut cx, "clean-up");
+    // What the dialog lists and what's picked in it, once it's read.
+    let shown = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| match &w.modal {
+            Some(Modal::CleanUp(c)) if !c.deleting => {
+                let found = c.found.as_ref()?.as_ref().unwrap();
+                let mut names: Vec<_> = found.iter().map(|b| (b.group(), b.name.clone())).collect();
+                let mut picked: Vec<_> = c.picked().map(|item| item.name.clone()).collect();
+                names.sort();
+                picked.sort();
+                Some((names, picked))
+            }
+            _ => None,
+        })
+    };
+    let listed = |names: &[(Group, &str)]| -> Vec<(Group, String)> {
+        names.iter().map(|(g, n)| (*g, n.to_string())).collect()
+    };
+    wait_for(&mut cx, "the list", |cx| shown(cx).is_some());
+    let (names, picked) = shown(&mut cx).unwrap();
+    assert_eq!(
+        names,
+        listed(&[
+            (Group::Safe, "done"),
+            (Group::Safe, "squashed"),
+            (Group::Check, "new"),
+            (Group::Check, "unmerged"),
+            (Group::InUse, "dirty"),
+        ])
+    );
+    assert!(picked.is_empty());
+    assert!(cx.debug_bounds("delete-picked").is_none(), "none picked");
+    workspace.read_with(&cx, |w, _| {
+        let Some(Modal::CleanUp(c)) = &w.modal else {
+            panic!("closed");
+        };
+        let only_here = |name: &str| {
+            let found = c.found.as_ref().unwrap().as_ref().unwrap();
+            let item = found.iter().find(|item| item.name == name).unwrap();
+            item.folder.as_ref().unwrap().only_here.clone()
+        };
+        assert!(only_here("done").is_empty());
+        assert_eq!(only_here("new"), [".env.local"]);
+    });
+
+    click(&mut cx, "clean-up-unmerged");
+    assert_eq!(shown(&mut cx).unwrap().1, ["unmerged"]);
+    click(&mut cx, "clean-up-unmerged");
+    click(&mut cx, "clean-up-dirty");
+    assert!(shown(&mut cx).unwrap().1.is_empty(), "it's in use");
+    click(&mut cx, "pick-safe");
+    assert_eq!(shown(&mut cx).unwrap().1, ["done", "squashed"]);
+
+    let note = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| match &w.modal {
+            Some(Modal::CleanUp(c)) => c.note.clone().unwrap(),
+            _ => panic!("closed"),
+        })
+    };
+    click(&mut cx, "delete-picked");
+    wait_for(&mut cx, "them to go", |cx| {
+        shown(cx).is_some_and(|(names, _)| names.len() == 4)
+    });
+    let (text, is_error) = note(&mut cx);
+    assert!(
+        text.starts_with("Deleted 1 worktree and 1 branch"),
+        "{text}"
+    );
+    assert!(!is_error);
+    assert!(!done.exists() && !has_branch(&root, "squashed"));
+    // The box wasn't checked, so the worktree's branch is left, and listed
+    // by itself.
+    assert!(has_branch(&root, "done"));
+    let (names, picked) = shown(&mut cx).unwrap();
+    assert!(picked.is_empty());
+    assert_eq!(names[0], (Group::Safe, "done".to_string()));
+
+    // With it, a worktree and its branch go together. One that changed
+    // since it was listed is kept, branch and all, and it says so.
+    click(&mut cx, "clean-up-new");
+    click(&mut cx, "clean-up-with-branches");
+    fs::write(new.join("just-written"), "x").unwrap();
+    click(&mut cx, "delete-picked");
+    wait_for(&mut cx, "the answer", |cx| {
+        shown(cx).is_some_and(|(names, _)| names.contains(&(Group::InUse, "new".into())))
+    });
+    let (text, is_error) = note(&mut cx);
+    assert_eq!(text, "Kept the worktree new: uncommitted changes.");
+    assert!(is_error && new.exists() && has_branch(&root, "new"));
+
+    fs::remove_file(new.join("just-written")).unwrap();
+    cx.simulate_keystrokes("escape");
+    assert!(workspace.read_with(&cx, |w, _| w.modal.is_none()));
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.open_clean_up(root.clone(), window, cx)
+    });
+    wait_for(&mut cx, "the list again", |cx| shown(cx).is_some());
+    click(&mut cx, "clean-up-new");
+    click(&mut cx, "clean-up-with-branches");
+    click(&mut cx, "delete-picked");
+    wait_for(&mut cx, "both to go", |cx| {
+        shown(cx).is_some_and(|(names, _)| names.len() == 3)
+    });
+    assert!(!new.exists() && !has_branch(&root, "new"));
+    assert!(dirty.exists() && has_branch(&root, "dirty") && has_branch(&root, "unmerged"));
+}
+
+/// Not knowing which files are only in a worktree isn't knowing there are
+/// none, so it isn't offered as safe.
+#[test]
+fn a_worktree_that_couldnt_be_checked_isnt_cleaned_up() {
+    assert_eq!(clean_up::in_use(&RemovalCheck::default()), None);
+    let check = RemovalCheck {
+        ignored_unknown: true,
+        ..RemovalCheck::default()
+    };
+    let why = clean_up::in_use(&check);
+    assert_eq!(why.as_deref(), Some("couldn't be checked"));
+}
+
+/// What changed while the Clean Up dialog was open isn't lost: a commit on
+/// no branch, and what was typed after the first look. Two worktrees that are
+/// called the same are picked one by one.
+#[gpui::test]
+async fn cleaning_up_keeps_what_changed_and_what_wasnt_picked(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, work) = load_with_worktree(cx, &dir, &root, "work");
+    for name in ["one", "two"] {
+        let path = dir.path().join(name);
+        run_git(
+            &root,
+            &["worktree", "add", "-q", "--detach", path.to_str().unwrap()],
+        );
+    }
+    let one = git::listed_path(&root, &dir.path().join("one"));
+    let two = git::listed_path(&root, &dir.path().join("two"));
+    workspace.update(&mut cx, |w, cx| w.refresh_project(&root, cx));
+    wait_for(&mut cx, "the worktrees", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].worktrees.len() == 4)
+    });
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.open_clean_up(root.clone(), window, cx)
+    });
+    let listed = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| match &w.modal {
+            Some(Modal::CleanUp(c)) if !c.deleting && c.found.is_some() => c.items().len(),
+            _ => 0,
+        })
+    };
+    wait_for(&mut cx, "the list", |cx| listed(cx) == 3);
+    let delete = |cx: &mut VisualTestContext, path: &Path| {
+        workspace.update_in(cx, |w, window, cx| {
+            w.pick_item(&Key::Worktree(path.to_path_buf()), cx);
+            let Some(Modal::CleanUp(c)) = &w.modal else {
+                panic!("closed");
+            };
+            assert_eq!(c.picked().count(), 1);
+            w.delete_picked(window, cx);
+        });
+        wait_for(cx, "the answer", |cx| {
+            workspace.read_with(cx, |w, _| match &w.modal {
+                Some(Modal::CleanUp(c)) => !c.deleting && c.note.is_some(),
+                _ => false,
+            })
+        });
+        workspace.read_with(cx, |w, _| match &w.modal {
+            Some(Modal::CleanUp(c)) => c.note.clone().unwrap().0.to_string(),
+            _ => panic!("closed"),
+        })
+    };
+
+    // Typed in after the first look, while Git was still checking.
+    fs::write(two.join("notes.txt"), "notes\n").unwrap();
+    run_git(&two, &["add", "."]);
+    run_git(&two, &["commit", "-qm", "notes"]);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(two.clone(), window, cx);
+        w.open_file(&two, Path::new("notes.txt"), window, cx)
+    });
+    let editor = workspace.read_with(&cx, |w, _| match w.sessions[&two].active_item() {
+        Some(Item::Editor(editor)) => editor.clone(),
+        _ => panic!("the file should open in a tab"),
+    });
+    wait_for(&mut cx, "the file to load", |cx| {
+        editor.read_with(cx, |e, _| e.state()).is_some()
+    });
+    let state = editor.read_with(&cx, |e, _| e.state().unwrap());
+    cx.update(|window, cx| state.update(cx, |s, cx| s.focus(window, cx)));
+    cx.simulate_input("y");
+    assert!(editor.read_with(&cx, |e, _| e.is_dirty()));
+    let mut item = workspace.read_with(&cx, |w, _| match &w.modal {
+        Some(Modal::CleanUp(c)) => {
+            let is_two = |item: &&crate::cleanup::Item| item.key() == Key::Worktree(two.clone());
+            c.items().iter().find(is_two).unwrap().clone()
+        }
+        _ => panic!("closed"),
+    });
+    item.commit = git::resolve(&two, "HEAD").unwrap();
+    let (answer, mut answered) = oneshot::channel();
+    let (task_root, task_path) = (root.clone(), two.clone());
+    let staying = crate::cleanup::Staying::default();
+    workspace.update_in(&mut cx, |_, window, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            let result =
+                Workspace::remove_checked(&this, &task_root, &staying, &item, &task_path, cx).await;
+            let _ = answer.send(result);
+        })
+        .detach();
+    });
+    let mut result = None;
+    wait_for(&mut cx, "it to be refused", |_| {
+        result = answered.try_recv().ok().flatten();
+        result.is_some()
+    });
+    assert_eq!(result.unwrap(), Err("1 unsaved file".to_string()));
+    assert!(two.exists() && editor.read_with(&cx, |e, _| e.is_dirty()));
+    workspace.update(&mut cx, |w, _| w.sessions.remove(&two));
+    run_git(&two, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    // Listed on its branch, then moved off it with a commit.
+    run_git(&work, &["switch", "-q", "--detach"]);
+    run_git(&work, &["commit", "-q", "--allow-empty", "-m", "loose"]);
+    let note = delete(&mut cx, &work);
+    assert!(note.contains("changed since it was listed"), "{note}");
+    assert!(work.exists());
+
+    let note = delete(&mut cx, &one);
+    assert!(note.starts_with("Deleted 1 worktree"), "{note}");
+    assert!(!one.exists() && two.exists(), "only the one picked");
+
+    // Its folder deleted by hand, Git's record of it can still go.
+    fs::remove_dir_all(&two).unwrap();
+    let note = delete(&mut cx, &two);
+    assert!(note.starts_with("Deleted 1 worktree"), "{note}");
+}
+
+/// Safe to delete when it was listed, as main had the work, and then main
+/// was reset to before the merge: both the worktree with its branch and the
+/// one on no branch stay.
+#[gpui::test]
+async fn cleaning_up_keeps_what_main_no_longer_has(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, work) = load_with_worktree(cx, &dir, &root, "work");
+    let loose = dir.path().join("loose");
+    run_git(
+        &root,
+        &["worktree", "add", "-q", "--detach", loose.to_str().unwrap()],
+    );
+    for (name, path) in [("work", &work), ("loose", &loose)] {
+        fs::write(path.join(name), "done\n").unwrap();
+        run_git(path, &["add", "."]);
+        run_git(path, &["commit", "-qm", name]);
+        let head = git::resolve(path, "HEAD").unwrap();
+        run_git(&root, &["merge", "-q", "--squash", &head]);
+        run_git(&root, &["commit", "-qm", "squashed"]);
+    }
+    workspace.update(&mut cx, |w, cx| w.refresh_project(&root, cx));
+    wait_for(&mut cx, "the worktrees", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].worktrees.len() == 3)
+    });
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.open_clean_up(root.clone(), window, cx)
+    });
+    wait_for(&mut cx, "the list", |cx| {
+        workspace.read_with(cx, |w, _| match &w.modal {
+            Some(Modal::CleanUp(c)) => c.found.is_some(),
+            _ => false,
+        })
+    });
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.pick_safe(cx);
+        let Some(Modal::CleanUp(c)) = &mut w.modal else {
+            panic!("closed");
+        };
+        assert_eq!(c.picked().count(), 2);
+        c.with_branches = true;
+        run_git(&root, &["reset", "-q", "--hard", "HEAD~2"]);
+        w.delete_picked(window, cx);
+    });
+    let note = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| match &w.modal {
+            Some(Modal::CleanUp(c)) if !c.deleting => c.note.clone(),
+            _ => None,
+        })
+    };
+    wait_for(&mut cx, "the answer", |cx| note(cx).is_some());
+    let (text, is_error) = note(&mut cx).unwrap();
+    assert!(is_error);
+    assert_eq!(text.split("main no longer has its changes").count(), 3);
+    assert!(work.exists() && loose.exists() && has_branch(&root, "work"));
+}
+
+/// After a squash merge the branch's commits are on no other branch, but
+/// its work is on main, so the dialog says so and nothing more is asked.
+#[gpui::test]
+async fn a_squash_merged_branch_is_said_to_be_safe_to_delete(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "squashed");
+    fs::write(wt.join("feature.txt"), "done\n").unwrap();
+    run_git(&wt, &["add", "."]);
+    run_git(&wt, &["commit", "-qm", "feature"]);
+    run_git(&root, &["merge", "-q", "--squash", "squashed"]);
+    run_git(&root, &["commit", "-qm", "feature (#1)"]);
+    cx.dispatch_action(DeleteWorktree { path: wt.clone() });
+    wait_for(&mut cx, "the dialog", |cx| {
+        delete_dialog(&workspace, cx).is_some()
+    });
+    workspace.read_with(&cx, |w, _| match &w.modal {
+        Some(Modal::DeleteWorktree {
+            branch: Some(branch),
+            delete_branch,
+            ..
+        }) => {
+            assert_eq!(branch.only_here, Some(1));
+            assert_eq!(branch.in_base.as_deref(), Some("main"));
+            assert_eq!(lost_commits(branch), None);
+            assert!(!delete_branch, "still only if asked");
+        }
+        _ => panic!("no dialog, or no branch in it"),
+    });
+    cx.simulate_keystrokes("space");
+    answer_delete(&workspace, &mut cx, "enter");
+    wait_for(&mut cx, "the branch to go", |_| {
+        !has_branch(&root, "squashed")
+    });
+    assert!(!cx.has_pending_prompt());
+}
+
+/// The dialog said nothing would be lost with the branch, then an agent
+/// committed while it was up.
+#[gpui::test]
+async fn a_commit_made_while_asking_keeps_the_branch_until_agreed(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "busy");
+    cx.dispatch_action(DeleteWorktree { path: wt.clone() });
+    wait_for(&mut cx, "the dialog", |cx| {
+        delete_dialog(&workspace, cx).is_some()
+    });
+    run_git(&wt, &["commit", "-q", "--allow-empty", "-m", "just now"]);
+    cx.simulate_keystrokes("space");
+    answer_delete(&workspace, &mut cx, "enter");
+    wait_for(&mut cx, "the question", |cx| cx.has_pending_prompt());
+    let (_, detail) = cx.pending_prompt().unwrap();
+    assert!(
+        detail.contains("1 commit is on no other branch"),
+        "{detail}"
+    );
+    assert!(!wt.exists());
+    cx.simulate_prompt_answer("Cancel");
+    wait_for(&mut cx, "the end of it", |cx| {
+        workspace.read_with(cx, |w, _| w.removing.is_empty())
+    });
+    assert!(has_branch(&root, "busy"));
+}
+
+/// Agreeing to lose one commit isn't agreeing to lose the next, made while
+/// the question was up.
+#[gpui::test]
+async fn a_branch_that_moves_during_the_question_is_kept(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "busy");
+    cx.dispatch_action(DeleteWorktree { path: wt.clone() });
+    wait_for(&mut cx, "the dialog", |cx| {
+        delete_dialog(&workspace, cx).is_some()
+    });
+    run_git(&wt, &["commit", "-q", "--allow-empty", "-m", "just now"]);
+    cx.simulate_keystrokes("space");
+    answer_delete(&workspace, &mut cx, "enter");
+    wait_for(&mut cx, "the question", |cx| cx.has_pending_prompt());
+    run_git(&root, &["switch", "-q", "busy"]);
+    run_git(&root, &["commit", "-q", "--allow-empty", "-m", "and again"]);
+    run_git(&root, &["switch", "-q", "main"]);
+    cx.simulate_prompt_answer("Delete Branch");
+    wait_for(&mut cx, "the next question", |cx| {
+        cx.has_pending_prompt() || !has_branch(&root, "busy")
+    });
+    assert!(has_branch(&root, "busy"), "deleted without asking");
+    let (_, detail) = cx.pending_prompt().unwrap();
+    assert!(detail.contains("2 commits are"), "{detail}");
+    cx.simulate_prompt_answer("Delete Branch");
+    wait_for(&mut cx, "the branch to go", |_| !has_branch(&root, "busy"));
+    assert!(!cx.has_pending_prompt(), "nothing more was made");
+}
+
+/// The dialog said main has the branch's changes, and main was then reset to
+/// before the merge.
+#[gpui::test]
+async fn a_base_reset_during_the_question_is_asked_about(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "merged");
+    run_git(&wt, &["commit", "-q", "--allow-empty", "-m", "work"]);
+    run_git(&root, &["merge", "-q", "--no-ff", "merged"]);
+    cx.dispatch_action(DeleteWorktree { path: wt.clone() });
+    wait_for(&mut cx, "the dialog", |cx| {
+        delete_dialog(&workspace, cx).is_some()
+    });
+    run_git(&root, &["reset", "-q", "--hard", "HEAD~1"]);
+    cx.simulate_keystrokes("space");
+    answer_delete(&workspace, &mut cx, "enter");
+    wait_for(&mut cx, "the question", |cx| {
+        cx.has_pending_prompt() || !has_branch(&root, "merged")
+    });
+    assert!(has_branch(&root, "merged"), "deleted without asking");
+    let (_, detail) = cx.pending_prompt().unwrap();
+    assert!(detail.contains("1 commit is on no other"), "{detail}");
+    cx.simulate_prompt_answer("Cancel");
+    wait_for(&mut cx, "the end of it", |cx| {
+        workspace.read_with(cx, |w, _| w.removing.is_empty())
+    });
+    assert!(has_branch(&root, "merged"));
+}
+
+/// The checks take a while, and a dialog opened meanwhile isn't replaced.
+#[gpui::test]
+async fn the_delete_dialog_waits_for_the_one_open(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "waits");
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.remove_worktree(wt.clone(), window, cx);
+        w.open_new_worktree(root.clone(), window, cx);
+    });
+    // Long enough for the checks.
+    std::thread::sleep(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert!(workspace.read_with(&cx, |w, _| matches!(
+        w.modal,
+        Some(Modal::NewWorktree { .. })
+    )));
+    workspace.update_in(&mut cx, |w, window, cx| w.close_modal(window, cx));
+    answer_delete(&workspace, &mut cx, "escape");
+    assert!(wt.is_dir());
+}
+
+/// A header stays at the top while its file is read, is pushed out by what
+/// follows, and is where its file starts otherwise.
+#[test]
+fn file_headers_stay_while_their_file_is_read() {
+    let mut files: Vec<_> = ["a", "b", "c"].map(FileDiff::named).into();
+    for file in &mut files {
+        // One more row each: File, FileRest, Note.
+        file.binary = true;
+    }
+    // Rows: heading, a (1-3), heading, b (5-7), c (8-10).
+    let built = build_rows(&files, Some(1));
+    assert_eq!(built.file_rows, [1, 5, 8]);
+    let places = |top: f32| {
+        let visible = (top / 20.) as usize..built.rows.len().min((top / 20.) as usize + 6);
+        header_places(&built.rows, &built.file_rows, visible, px(top), px(20.))
+            .into_iter()
+            .map(|(f, y)| (f, y / px(1.)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(places(0.), [(0, 20.), (1, 100.)]);
+    // Scrolled past its first row, a's header stays at the top.
+    assert_eq!(places(30.), [(0, 30.), (1, 100.)]);
+    // The heading at 80 pushes it out: it ends there, not below.
+    assert_eq!(places(60.), [(0, 40.), (1, 100.), (2, 160.)]);
+    // The last file has nothing after it to be pushed by but the end.
+    assert_eq!(places(180.), [(2, 180.)]);
+    assert!(header_places(&[], &[], 0..0, px(0.), px(20.)).is_empty());
+}
+
+/// Open File, on a file's header in the diff, opens it in a tab; a deleted
+/// file has none. The one clicked in the panel is marked.
+#[gpui::test]
+async fn a_file_opens_from_its_header_in_the_diff(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "headers");
+    // Wide enough to scroll sideways, which the headers don't.
+    fs::write(wt.join("new.txt"), "wide ".repeat(75) + "\n").unwrap();
+    fs::remove_file(wt.join("README.md")).unwrap();
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(wt.clone(), window, cx);
+        w.open_review(
+            &wt,
+            Review::Local,
+            Some(("new.txt".into(), false)),
+            window,
+            cx,
+        );
+    });
+    wait_for(&mut cx, "the header", |cx| {
+        cx.debug_bounds("diff-header-new.txt").is_some()
+    });
+    assert!(cx.debug_bounds("diff-header-README.md").is_some());
+    assert!(cx.debug_bounds("open-file-README.md").is_none(), "deleted");
+    workspace.read_with(&cx, |w, _| {
+        assert_eq!(
+            w.sessions[&wt].local.picked_file,
+            Some(("new.txt".into(), false))
+        );
+    });
+    let before = cx.debug_bounds("open-file-new.txt").unwrap();
+    let header = cx.debug_bounds("diff-header-new.txt").unwrap();
+    assert_eq!(header.size.height, px(40.));
+    assert!(header.right() >= before.right());
+    workspace.update(&mut cx, |w, cx| {
+        let handle = w.sessions[&wt].local.scroll.0.borrow().base_handle.clone();
+        assert!(handle.max_offset().x > px(100.));
+        handle.set_offset(gpui::point(px(-100.), handle.offset().y));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let button = cx.debug_bounds("open-file-new.txt").unwrap();
+    assert_eq!(button, before, "moved with the lines");
+
+    cx.simulate_click(button.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    workspace.read_with(&cx, |w, cx| match w.sessions[&wt].active_item() {
+        Some(Item::Editor(editor)) => assert_eq!(editor.read(cx).path(), wt.join("new.txt")),
+        _ => panic!("no file opened"),
+    });
+}
+
 /// From the review of 21 December: Delete stopped the worktree's
 /// terminals, then Git refused a locked worktree, so agents were stopped
 /// for nothing. Orca's worktrees really were locked.
@@ -5202,8 +6392,7 @@ async fn deleting_asks_about_untracked_files_whatever_status_shows(cx: &mut Test
     let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "untracked");
     fs::write(wt.join("draft.md"), "not committed\n").unwrap();
     cx.dispatch_action(DeleteWorktree { path: wt.clone() });
-    wait_for(&mut cx, "the prompt", |cx| cx.has_pending_prompt());
-    cx.simulate_prompt_answer("Delete");
+    answer_delete(&workspace, &mut cx, "enter");
     wait_for(&mut cx, "the uncommitted-changes warning", |cx| {
         cx.has_pending_prompt()
     });
@@ -5229,31 +6418,21 @@ async fn deleting_names_ignored_files_only_that_worktree_has(cx: &mut TestAppCon
     run_git(&root, &["commit", "-qam", "ignore more"]);
     fs::write(root.join(".env"), "PORT=3000\n").unwrap();
     fs::write(root.join("linked.txt"), "shared\n").unwrap();
-    let (_workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "ignored");
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "ignored");
     fs::write(wt.join(".env"), "PORT=3000\n").unwrap();
     fs::write(wt.join(".env.local"), "SECRET=1\n").unwrap();
     std::os::unix::fs::symlink(root.join("linked.txt"), wt.join("linked.txt")).unwrap();
     cx.dispatch_action(DeleteWorktree { path: wt.clone() });
-    wait_for(&mut cx, "the prompt", |cx| cx.has_pending_prompt());
-    let (_, detail) = cx.pending_prompt().unwrap();
-    assert!(
-        detail.contains("files Git ignores that are only here: .env.local."),
-        "{detail}"
-    );
-    assert!(!detail.contains("linked.txt"), "{detail}");
-    assert!(!detail.contains(".env,"), "{detail}");
-    cx.simulate_prompt_answer("Cancel");
+    wait_for(&mut cx, "the dialog", |cx| {
+        delete_dialog(&workspace, cx).is_some()
+    });
+    let detail = delete_dialog(&workspace, &mut cx).unwrap();
+    let named = |file: &str| detail.lines().any(|line| line == file);
+    assert!(named(".env.local"), "{detail}");
+    assert!(!named("linked.txt") && !named(".env"), "{detail}");
+    answer_delete(&workspace, &mut cx, "escape");
     cx.run_until_parked();
     assert!(wt.join(".env.local").is_file());
-}
-
-#[test]
-fn names_are_listed_then_counted() {
-    let names = |n: usize| (1..=n).map(|i| format!("f{i}")).collect::<Vec<_>>();
-    assert_eq!(some_names(&names(0), 3), "");
-    assert_eq!(some_names(&names(1), 3), "f1");
-    assert_eq!(some_names(&names(3), 3), "f1, f2 and f3");
-    assert_eq!(some_names(&names(15), 3), "f1, f2, f3 and 12 more");
 }
 
 /// From the review of 21 December: removing a project closed only the
@@ -5463,9 +6642,11 @@ async fn a_file_written_while_the_delete_prompt_is_up(cx: &mut TestAppContext, u
         !selected_terminals(&workspace, cx).is_empty()
     });
     cx.dispatch_action(DeleteWorktree { path: wt.clone() });
-    wait_for(&mut cx, "the prompt", |cx| cx.has_pending_prompt());
+    wait_for(&mut cx, "the dialog", |cx| {
+        delete_dialog(&workspace, cx).is_some()
+    });
     fs::write(wt.join("draft.md"), "not committed\n").unwrap();
-    cx.simulate_prompt_answer("Delete");
+    answer_delete(&workspace, &mut cx, "enter");
     wait_for(&mut cx, "the uncommitted-changes warning", |cx| {
         cx.has_pending_prompt()
     });
@@ -5479,8 +6660,7 @@ async fn a_file_written_while_the_delete_prompt_is_up(cx: &mut TestAppContext, u
 
     // Agreed to, it goes, without being asked the same thing again.
     cx.dispatch_action(DeleteWorktree { path: wt.clone() });
-    wait_for(&mut cx, "the prompt", |cx| cx.has_pending_prompt());
-    cx.simulate_prompt_answer("Delete");
+    answer_delete(&workspace, &mut cx, "enter");
     wait_for(&mut cx, "the warning", |cx| cx.has_pending_prompt());
     cx.simulate_prompt_answer("Delete Anyway");
     wait_for(&mut cx, "the folder to go", |_| !wt.exists());
@@ -5515,8 +6695,81 @@ fn deleting_names_everything_it_would_lose() {
     assert!(check(false, true, Some("no index")).beyond(&agreed));
     agreed.add(check(true, false, None));
     assert!(!check(true, true, None).beyond(&agreed));
+    // Commits on no branch are named too, and only those agreed to go.
+    let loose = |head: &str| RemovalCheck {
+        loose: Some(git::LooseCommits {
+            head: head.into(),
+            count: Some(2),
+            holds: Vec::new(),
+        }),
+        ..check(false, false, None)
+    };
+    let (title, detail) = asked(&loose("a"));
+    assert_eq!(title, "feat has commits that are on no branch");
+    assert!(detail.starts_with("2 commits"), "{detail}");
+    assert!(!loose("a").forces(), "Git doesn't mind them");
+    let both = RemovalCheck {
+        uncommitted: true,
+        ..loose("a")
+    };
+    assert!(asked(&both).1.contains("2 commits"));
+    assert!(loose("a").beyond(&agreed));
+    agreed.add(loose("a"));
+    assert!(!loose("a").beyond(&agreed));
+    assert!(loose("b").beyond(&agreed));
+    // Ones that something else keeps are nothing to lose.
+    let mut kept = loose("c");
+    kept.loose.as_mut().unwrap().count = Some(0);
+    assert!(!kept.beyond(&agreed) && kept.needs_force("feat").is_none());
     // Something agreed to that has gone since asks nothing.
     assert!(!check(true, false, None).beyond(&agreed));
+}
+
+/// A detached worktree's commits go with it, and Git says nothing of it.
+/// The dialog names them, even with the folder gone, and asks about ones made
+/// while it's up.
+#[gpui::test]
+async fn deleting_names_commits_on_no_branch(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "loose");
+    let commit = |name: &str| run_git(&wt, &["commit", "-q", "--allow-empty", "-m", name]);
+    let ask = |cx: &mut VisualTestContext| {
+        cx.dispatch_action(DeleteWorktree { path: wt.clone() });
+        wait_for(cx, "the dialog", |cx| {
+            delete_dialog(&workspace, cx).is_some()
+        });
+        delete_dialog(&workspace, cx).unwrap()
+    };
+    // On its branch when asked about, and moved off it meanwhile.
+    let said = ask(&mut cx);
+    assert!(!said.contains("on no branch"), "{said}");
+    run_git(&wt, &["switch", "-q", "--detach"]);
+    commit("one");
+    answer_delete(&workspace, &mut cx, "enter");
+    wait_for(&mut cx, "the question", |cx| {
+        cx.has_pending_prompt() || !wt.exists()
+    });
+    assert!(wt.exists(), "deleted without asking");
+    let (title, detail) = cx.pending_prompt().unwrap();
+    assert!(title.contains("on no branch"), "{title}");
+    assert!(detail.contains("1 commit here"), "{detail}");
+    cx.simulate_prompt_answer("Cancel");
+    wait_for(&mut cx, "the end of it", |cx| {
+        workspace.read_with(cx, |w, _| w.removing.is_empty())
+    });
+    assert!(wt.exists());
+
+    // Named from the start, so it's asked once.
+    commit("two");
+    fs::remove_dir_all(&wt).unwrap();
+    let said = ask(&mut cx);
+    assert!(said.contains("2 commits here are on no branch"), "{said}");
+    answer_delete(&workspace, &mut cx, "enter");
+    wait_for(&mut cx, "the row to go, or a question", |cx| {
+        cx.has_pending_prompt()
+            || workspace.read_with(cx, |w, _| w.projects[0].worktrees.len() == 1)
+    });
+    assert!(!cx.has_pending_prompt(), "{:?}", cx.pending_prompt());
 }
 
 /// Agreeing to lose the submodules made the delete forced, so a file an
@@ -5543,8 +6796,7 @@ async fn whats_written_as_the_terminals_stop_is_asked_about(cx: &mut TestAppCont
     });
     drop(terminal);
     cx.dispatch_action(DeleteWorktree { path: wt.clone() });
-    wait_for(&mut cx, "the prompt", |cx| cx.has_pending_prompt());
-    cx.simulate_prompt_answer("Delete");
+    answer_delete(&workspace, &mut cx, "enter");
     wait_for(&mut cx, "the submodules warning", |cx| {
         cx.has_pending_prompt()
     });
@@ -5595,8 +6847,7 @@ async fn deleting_asks_about_what_a_submodule_left_before_stopping_anything(
         !selected_terminals(&workspace, cx).is_empty()
     });
     cx.dispatch_action(DeleteWorktree { path: wt.clone() });
-    wait_for(&mut cx, "the prompt", |cx| cx.has_pending_prompt());
-    cx.simulate_prompt_answer("Delete");
+    answer_delete(&workspace, &mut cx, "enter");
     wait_for(&mut cx, "the submodules warning", |cx| {
         cx.has_pending_prompt()
     });
@@ -5639,8 +6890,7 @@ async fn deleting_a_worktree_whose_folder_is_gone_asks_once(cx: &mut TestAppCont
     let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "vanished");
     fs::remove_dir_all(&wt).unwrap();
     cx.dispatch_action(DeleteWorktree { path: wt.clone() });
-    wait_for(&mut cx, "the prompt", |cx| cx.has_pending_prompt());
-    cx.simulate_prompt_answer("Delete");
+    answer_delete(&workspace, &mut cx, "enter");
     wait_for(&mut cx, "the row to go, or a question", |cx| {
         cx.has_pending_prompt()
             || workspace.read_with(cx, |w, _| w.projects[0].worktrees.len() == 1)
@@ -5662,19 +6912,20 @@ async fn deleting_twice_asks_once_and_says_its_checking(cx: &mut TestAppContext)
         w.remove_worktree(wt.clone(), window, cx);
     });
     assert_eq!(removing(&cx), std::slice::from_ref(&wt));
-    wait_for(&mut cx, "the prompt", |cx| cx.has_pending_prompt());
+    wait_for(&mut cx, "the dialog", |cx| {
+        delete_dialog(&workspace, cx).is_some()
+    });
     // Long enough for a second one's checks to finish too.
     std::thread::sleep(Duration::from_millis(500));
+    answer_delete(&workspace, &mut cx, "escape");
+    cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
-    cx.simulate_prompt_answer("Cancel");
-    cx.run_until_parked();
-    assert!(!cx.has_pending_prompt(), "asked twice");
+    assert!(delete_dialog(&workspace, &mut cx).is_none(), "asked twice");
     assert!(removing(&cx).is_empty());
 
     // Called off, it can be chosen again.
     cx.dispatch_action(DeleteWorktree { path: wt.clone() });
-    wait_for(&mut cx, "the prompt again", |cx| cx.has_pending_prompt());
-    cx.simulate_prompt_answer("Delete");
+    answer_delete(&workspace, &mut cx, "enter");
     wait_for(&mut cx, "the folder to go", |_| !wt.exists());
     wait_for(&mut cx, "the end of it", |cx| removing(cx).is_empty());
 }

@@ -1,0 +1,60 @@
+# Checks every push to main: formatting, Clippy and the tests, on a Mac, as
+# that's where Heatblast runs. How it's kept fast: docs/notes.md, "CI".
+name: CI
+
+on:
+  push:
+    branches: [main]
+    # Nothing in these is built or tested.
+    paths-ignore: ["docs/**", "**/*.md", LICENSE]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Nothing is debugged here. Without debug info there's far less to build,
+  # link and cache. A panic still says its file and line.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # Only helps when the last build is still there.
+  CARGO_INCREMENTAL: "0"
+
+# Side by side, each with a cache of its own: Clippy only checks the
+# dependencies, and the tests need them compiled.
+jobs:
+  lint:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fmt --check
+      # The compiled dependencies, saved again when Cargo.lock or Rust changes.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      # `runtime_shaders`, so it doesn't need the Metal Toolchain, which
+      # GitHub's Macs don't always have.
+      - run: cargo clippy --locked --all-targets --features runtime_shaders -- -D warnings
+
+  test:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # A failing test doesn't cost the next run its dependencies.
+          cache-on-failure: true
+      - name: Build the tests
+        run: cargo test --locked --features runtime_shaders --no-run
+      - name: Run the tests
+        run: cargo test --locked --features runtime_shaders
+        env:
+          # One per core. (`.cargo/config.toml` has two, to spare a Mac
+          # that's being used.) Set here, not above, as it would otherwise
+          # be part of the cache's key.
+          RUST_TEST_THREADS: "3"

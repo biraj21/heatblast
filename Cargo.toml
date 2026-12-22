@@ -57,6 +57,11 @@ tree-sitter-typescript = "0.23.2"
 tree-sitter-yaml = "0.7.2"
 unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
+# Downloading the pictures of projects' GitHub owners: a small HTTP client
+# that needs no async runtime. The system's certificates are used, and ring
+# for the encryption, as ureq's own choice, aws-lc, needs CMake to build.
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"

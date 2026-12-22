@@ -555,6 +555,34 @@ fn hunks_stage_unstage_and_discard_one_at_a_time() {
     assert!(trashed_with("f.txt").iter().any(|b| b == text.as_bytes()));
 }
 
+/// Git writes only whole seconds in the index, so an edit of the same size
+/// in the same second as a `git add` looks unchanged there. It compares the
+/// contents if the index is no newer than the file, which goes for
+/// Heatblast's copy of the index only if that keeps its time.
+#[test]
+fn an_edit_in_the_same_second_as_git_add_shows() {
+    let (_dir, repo) = repo();
+    // The time a file was changed at can't be set, unlike when it was written.
+    git(&repo, &["config", "core.trustctime", "false"]);
+    let second = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let written_then = |path: PathBuf| {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(second).unwrap();
+    };
+    fs::write(repo.join("f.txt"), "line one\n").unwrap();
+    written_then(repo.join("f.txt"));
+    git(&repo, &["add", "f.txt"]);
+    git(&repo, &["commit", "-qm", "f"]);
+    fs::write(repo.join("f.txt"), "line two\n").unwrap();
+    written_then(repo.join("f.txt"));
+    written_then(repo.join(".git/index"));
+
+    let local = read_now(&repo).local;
+    let file = unstaged_file(&local, "f.txt");
+    act(&repo, file, HunkAction::Stage, 0, None).unwrap();
+    assert_eq!(index_text(&repo, "f.txt"), "line two\n");
+}
+
 #[test]
 fn a_hunk_changed_since_shown_is_refused() {
     let (_dir, repo) = repo();

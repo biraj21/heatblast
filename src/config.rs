@@ -153,6 +153,10 @@ pub struct ProjectConfig {
     /// Folded in the sidebar, so it opens the way it was left.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collapsed: bool,
+    /// Its GitHub owner when last read, so the sidebar opens with it in its
+    /// group instead of moving it there a moment later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -164,6 +168,7 @@ impl ProjectConfig {
             shared_files: Vec::new(),
             base_branch: None,
             collapsed: false,
+            owner: None,
             extra: Extra::new(),
         }
     }
@@ -303,6 +308,9 @@ fn merge_project(base: &ProjectConfig, ours: &ProjectConfig, theirs: &mut Projec
     }
     if ours.collapsed != base.collapsed {
         theirs.collapsed = ours.collapsed;
+    }
+    if ours.owner != base.owner {
+        theirs.owner.clone_from(&ours.owner);
     }
     theirs.extra = merge_extra(&base.extra, &ours.extra, &theirs.extra);
     theirs.shared_files.retain(|entry| {

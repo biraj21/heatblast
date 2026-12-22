@@ -62,6 +62,16 @@ pub fn yellow() -> Hsla {
 pub fn red() -> Hsla {
     hex(0xe06c75)
 }
+/// Behind an owner's initials: one of a few quiet colours, always the same
+/// for the same name.
+pub fn initials_bg(name: &str) -> Hsla {
+    const COLOURS: [u32; 8] = [
+        0x3f6796, 0x7a4f8f, 0x3f7a62, 0x96603a, 0x8c4a5a, 0x3b7a86, 0x5b5a9e, 0x6f7238,
+    ];
+    let hash = crate::text::fnv1a(crate::text::FNV_START, name.as_bytes());
+    // Its high half: the low bits alone follow the last letter.
+    hex(COLOURS[(hash >> 32) as usize % COLOURS.len()])
+}
 pub fn added_bg() -> Hsla {
     rgba(0x98c3791f).into()
 }

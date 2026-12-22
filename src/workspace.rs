@@ -113,12 +113,39 @@ struct Project {
     base_commit: Option<String>,
     /// The shared `.git` folder, watched for Git's own changes.
     git_dir: Option<PathBuf>,
+    origin: Origin,
     worktrees: Vec<Worktree>,
     /// Worktrees made here that Git may not list yet, already open in a
     /// tab: removing the project closes them too.
     made: Vec<PathBuf>,
     error: Option<SharedString>,
     loaded: bool,
+}
+
+/// Whose a project is, from its remote `origin`.
+#[derive(Clone, Default)]
+struct Origin {
+    /// Its GitHub user or organisation, if that's where it is.
+    owner: Option<String>,
+    /// When Git's config was last changed as this was read, as only then
+    /// does it need reading again.
+    config_changed: Option<std::time::SystemTime>,
+}
+
+impl Origin {
+    fn read(self, root: &Path, git_dir: Option<&Path>) -> Self {
+        let config_changed = git_dir
+            .and_then(|dir| std::fs::metadata(dir.join("config")).ok())
+            .and_then(|info| info.modified().ok());
+        if config_changed.is_some() && config_changed == self.config_changed {
+            return self;
+        }
+        Self {
+            owner: git::origin_url(root)
+                .and_then(|url| crate::avatars::github_owner(&url, crate::avatars::ssh_host)),
+            config_changed,
+        }
+    }
 }
 
 struct Worktree {
@@ -465,6 +492,9 @@ struct DiffState {
     /// A file to scroll to once the diff has loaded, and in the Changes
     /// tab whether it's the staged one.
     reveal: Option<(PathBuf, bool)>,
+    /// The file last picked in the panel, as in `reveal`: its header is
+    /// marked, since one near the end can't be scrolled to the top.
+    picked_file: Option<(PathBuf, bool)>,
     /// The widest row, which sets how far the diff scrolls sideways.
     widest_row: Option<usize>,
     /// A colour job is running, and another was asked for meanwhile.
@@ -547,6 +577,7 @@ fn restore_anchor(diff: &DiffState, anchor: ScrollAnchor) {
 fn row_file(row: &Row) -> usize {
     match row {
         Row::File(f)
+        | Row::FileRest(f)
         | Row::Note(f)
         | Row::Hidden(f)
         | Row::Hunk(f, _)
@@ -560,7 +591,10 @@ fn row_file(row: &Row) -> usize {
 enum Row {
     /// The Changes tab's Staged or Changes heading, before its first file.
     Section(scm::Section, usize),
+    /// Room for a file's header, which is two rows tall, with
+    /// [`Self::FileRest`]. [`Workspace::render_file_headers`] draws it.
     File(usize),
+    FileRest(usize),
     /// Why a file's lines aren't shown: binary, too large, or collapsed.
     Note(usize),
     Hunk(usize, usize),
@@ -606,8 +640,10 @@ enum Modal {
     Settings {
         project: PathBuf,
         input: Entity<TextInput>,
-        base_input: Entity<TextInput>,
-        base_request: u64,
+        /// The base branch, picked from the same dropdown as a new
+        /// worktree's start; empty while it's detected.
+        base: Entity<BranchSelect>,
+        focus: FocusHandle,
         /// The patterns in the project's `.worktreeinclude`, read when the
         /// dialog opened: `None` without one.
         include: Result<Option<Vec<String>>, SharedString>,
@@ -616,7 +652,29 @@ enum Modal {
         /// A file that is no longer shared but still linked in these
         /// worktrees, with the offer to remove the links.
         unlink: Option<(String, Vec<PathBuf>)>,
+        scroll: gpui::ScrollHandle,
     },
+    /// Asks before a worktree is deleted, and whether its branch goes too.
+    DeleteWorktree {
+        label: String,
+        /// Its folder, as shown.
+        folder: String,
+        /// Files Git ignores that only this worktree has.
+        ignored: Vec<String>,
+        /// What stops, closes or is lost with it, a sentence each.
+        stops: Vec<String>,
+        /// Its branch, or `None` without one to delete (a detached HEAD).
+        branch: Option<git::BranchTip>,
+        /// Off unless checked.
+        delete_branch: bool,
+        /// Told `delete_branch` when Delete is chosen. However else the
+        /// dialog closes, this goes with it, and that means Cancel.
+        answer: oneshot::Sender<bool>,
+        focus: FocusHandle,
+        scroll: gpui::ScrollHandle,
+    },
+    /// Worktrees and branches, to pick and delete.
+    CleanUp(clean_up::CleanUp),
     /// Go to File, in the selected worktree.
     GoToFile {
         worktree: PathBuf,
@@ -651,6 +709,7 @@ pub struct Workspace {
     config_save_again: bool,
     config_waiters: Vec<oneshot::Sender<bool>>,
     projects: Vec<Project>,
+    avatars: project_avatars::Avatars,
     selected: Option<PathBuf>,
     sessions: HashMap<PathBuf, Session>,
     pushing: HashSet<PathBuf>,
@@ -737,7 +796,7 @@ impl Workspace {
         let projects = config
             .projects
             .iter()
-            .map(|p| Project::new(p.path.clone(), !p.collapsed))
+            .map(|p| Project::new(p.path.clone(), !p.collapsed, p.owner.clone()))
             .collect();
 
         // One timer keeps the status dots current, as terminals go quiet, and
@@ -875,6 +934,7 @@ impl Workspace {
             focus_handle,
             quit_confirmed: false,
             queue: refresh::Queue::new(refresh::default_limit()),
+            avatars: project_avatars::Avatars::new(),
             triggers: HashMap::new(),
             ignored_dirs: HashMap::new(),
             ignored_epoch: 0,
@@ -1054,8 +1114,11 @@ impl Workspace {
             .map(|p| p.path.clone())
             .collect();
         for root in &added {
-            let expanded = self.config.project(root).is_none_or(|p| !p.collapsed);
-            self.projects.push(Project::new(root.clone(), expanded));
+            let config = self.config.project(root);
+            let expanded = config.is_none_or(|p| !p.collapsed);
+            let owner = config.and_then(|p| p.owner.clone());
+            self.projects
+                .push(Project::new(root.clone(), expanded, owner));
             self.refresh_project(root, cx);
         }
         let removed: Vec<PathBuf> = self
@@ -1157,7 +1220,7 @@ impl Workspace {
             if self.config.project(&root).is_none() {
                 self.config.projects.push(ProjectConfig::new(root.clone()));
             }
-            self.projects.push(Project::new(root.clone(), true));
+            self.projects.push(Project::new(root.clone(), true, None));
             self.save_config(cx);
         }
         self.refresh_project(&root, cx);
@@ -1167,9 +1230,11 @@ impl Workspace {
     fn remove_project(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let stops = self.what_would_stop(|path| self.project_of(path) == Some(root), cx);
         let detail = if stops.is_empty() {
-            "Its files stay on disk. You can add it again any time.".to_string()
+            "This only removes it from Heatblast. Your project files aren't deleted.".to_string()
         } else {
-            format!("Its files stay on disk.{stops}")
+            format!(
+                "This only removes it from Heatblast. Your project files aren't deleted.{stops}"
+            )
         };
         let name = self
             .project(root)
@@ -1539,6 +1604,7 @@ impl Workspace {
         let Some(ix) = found else {
             return;
         };
+        diff.picked_file = Some((file, ix < diff.staged));
         if let Some(&row) = diff.file_rows.get(ix) {
             diff.scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
         }
@@ -1607,6 +1673,10 @@ impl Workspace {
             .project(&root)
             .map(|p| p.reflogs.clone())
             .unwrap_or_default();
+        let origin = self
+            .project(&root)
+            .map(|p| p.origin.clone())
+            .unwrap_or_default();
         let base_override = self
             .config
             .project(&root)
@@ -1618,6 +1688,7 @@ impl Workspace {
                     load_project(
                         &task_root,
                         base_override,
+                        origin,
                         &mut reflogs.lock().unwrap_or_else(|e| e.into_inner()),
                     )
                 })
@@ -1707,6 +1778,8 @@ impl Workspace {
         project.base = state.base;
         project.base_commit = state.base_commit;
         project.git_dir = state.git_dir;
+        let owner = state.origin.owner.clone();
+        project.origin = state.origin;
         let listed: HashSet<PathBuf> = project
             .worktrees
             .iter()
@@ -1738,6 +1811,15 @@ impl Workspace {
         }
         for path in stale {
             self.refresh_worktree(path, None);
+        }
+        if let Some(config) = self.config.project_mut(root)
+            && config.owner != owner
+        {
+            config.owner.clone_from(&owner);
+            self.save_config(cx);
+        }
+        if let Some(owner) = owner {
+            self.want_avatar(&owner, cx);
         }
         self.prune_saved_terminals(root, cx);
         // A commit, checkout or rebase moved HEAD: the history follows.
@@ -1853,11 +1935,20 @@ impl Workspace {
     fn watch_failed(&mut self, error: &notify::Error) {
         if !self.watch_failed {
             self.watch_failed = true;
-            self.show_error(format!(
+            let text = format!(
                 "Heatblast can't watch these folders for changes ({error}), so it will \
                  check every {} seconds instead.",
                 POLL_EVERY.as_secs()
-            ));
+            );
+            // Added to what's already said, as that may matter more: saved
+            // terminals that couldn't be loaded, say.
+            match &mut self.notice {
+                Some(notice) => {
+                    log::warn!("{text}");
+                    notice.text = format!("{} {text}", notice.text).into();
+                }
+                None => self.show_error(text),
+            }
         }
     }
 
@@ -2063,8 +2154,10 @@ impl Workspace {
     }
 
     fn visible_worktrees(&self) -> Vec<PathBuf> {
-        self.projects
-            .iter()
+        self.projects_by_owner()
+            .into_iter()
+            .flat_map(|group| group.projects)
+            .map(|(_, project)| project)
             .filter(|p| p.expanded)
             .flat_map(|p| p.worktrees.iter().map(|w| w.entry.path.clone()))
             .collect()
@@ -2097,9 +2190,7 @@ impl Workspace {
             }
         })
         .detach();
-        let start = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
-        });
+        let start = branch_select(window, cx);
         cx.subscribe_in(&start, window, |this, _, _: &SelectEvent<_>, _, cx| {
             if let Some(Modal::NewWorktree { error, .. }) = &mut this.modal {
                 *error = None;
@@ -2127,44 +2218,59 @@ impl Workspace {
             error: None,
             busy: false,
         });
+        let loaded = move |this: &mut Self, list: &[git::Branch], names, cx: &mut Context<Self>| {
+            if let Some(Modal::NewWorktree {
+                branches,
+                remotes,
+                loaded,
+                ..
+            }) = this.modal_for(id)
+            {
+                *branches = list.to_vec();
+                *remotes = names;
+                *loaded = true;
+                this.new_worktree_changed(cx);
+            }
+        };
+        // Until then, or without the list, the base branch is still used.
+        self.fill_branch_select(field, root, base, loaded, window, cx);
+        cx.notify();
+    }
+
+    /// Lists the project's branches in a [`branch_select`], with `chosen`
+    /// picked, and tells `loaded` the branches and the remotes' names.
+    fn fill_branch_select(
+        &self,
+        field: Entity<BranchSelect>,
+        root: PathBuf,
+        chosen: Option<String>,
+        loaded: impl FnOnce(&mut Self, &[git::Branch], Vec<String>, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
-            let task_root = root.clone();
             let result = cx
                 .background_spawn(async move {
-                    let (list, names) = git::branches(&task_root)?;
-                    let base = base.and_then(|base| git::full_ref(&task_root, &base));
-                    anyhow::Ok((list, names, base))
+                    let (list, names) = git::branches(&root)?;
+                    let chosen = chosen.and_then(|chosen| git::full_ref(&root, &chosen));
+                    anyhow::Ok((list, names, chosen))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok((list, names, base)) => {
-                    let Some(Modal::NewWorktree {
-                        branches,
-                        remotes,
-                        loaded,
-                        ..
-                    }) = this.modal_for(id)
-                    else {
-                        return;
-                    };
-                    *branches = list.clone();
-                    *remotes = names;
-                    *loaded = true;
-                    this.new_worktree_changed(cx);
+                Ok((list, names, chosen)) => {
+                    loaded(this, &list, names, cx);
                     field.update(cx, |field, cx| {
                         field.set_items(SearchableVec::new(list), window, cx);
-                        if let Some(base) = &base {
-                            field.set_selected_value(base, window, cx);
+                        if let Some(chosen) = &chosen {
+                            field.set_selected_value(chosen, window, cx);
                         }
                     });
                     cx.notify();
                 }
-                // The base branch is still used without the list.
                 Err(error) => log::warn!("couldn't list branches: {error:#}"),
             });
         })
         .detach();
-        cx.notify();
     }
 
     /// The branch name or the branch list changed: what was wrong may not
@@ -2380,39 +2486,35 @@ impl Workspace {
         let Some(check) = Self::check_removal(this, root, path, label, cx).await else {
             return;
         };
-        let Ok(answer) = this.update_in(cx, |this, window, cx| {
-            let ignored = if check.ignored.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " That includes files Git ignores that are only here: {}.",
-                    some_names(&check.ignored, 3)
-                )
-            };
-            let detail = format!(
-                "This deletes its folder, {}, and the files in it.{ignored} The branch \
-                 {label} stays, with its commits, so you can open it again.{}",
-                crate::paths::display(path),
-                this.what_would_stop(|p| p == path, cx)
-            );
-            window.prompt(
-                PromptLevel::Warning,
-                &format!("Delete the worktree {label}?"),
-                Some(&detail),
-                &["Delete", "Cancel"],
-                cx,
-            )
+        // What its branch may have been merged into: the branch it was made
+        // from, and the project's base.
+        let Ok(bases) = this.read_with(cx, |this, _| {
+            let project = this.project(root).and_then(|p| p.base.clone());
+            this.base_of(path)
+                .into_iter()
+                .chain(project)
+                .collect::<Vec<_>>()
         }) else {
             return;
         };
-        if answer.await != Ok(0) {
+        let (task_root, task_path) = (root.to_path_buf(), path.to_path_buf());
+        let task_bases = bases.clone();
+        let branch = cx
+            .background_spawn(async move { git::branch_of(&task_root, &task_path, &task_bases) })
+            .await;
+        let Some(delete_branch) =
+            Self::confirm_delete(this, path, label, &check, branch.clone(), cx).await
+        else {
             return;
-        }
+        };
         // Asked before anything stops, so Cancel leaves everything running.
         // Its agents worked on while the prompt was up, so it's checked
         // again after each answer, until it would lose nothing that hasn't
-        // been agreed to.
-        let mut agreed = RemovalCheck::default();
+        // been agreed to. The dialog named the commits on no branch.
+        let mut agreed = RemovalCheck {
+            loose: check.loose,
+            ..RemovalCheck::default()
+        };
         // Git refused though the checks found no reason it would.
         let mut refused = false;
         let mut stopped = false;
@@ -2439,24 +2541,53 @@ impl Workspace {
                 continue;
             }
             let force = refused || check.forces();
+            let mut loose = check.loose;
             if !stopped {
                 Self::stop_terminals(this, path, cx).await;
                 stopped = true;
                 // With `--force`, Git deletes whatever is there, so what an
                 // agent wrote up to the moment it stopped is looked for.
-                // Without, Git looks itself.
+                // Without, Git looks itself, but not for commits that are
+                // on no branch.
                 if force {
                     continue;
+                }
+                let (task_root, task_path) = (root.to_path_buf(), path.to_path_buf());
+                let last = cx
+                    .background_spawn(async move {
+                        let mut last = RemovalCheck::default();
+                        last.read_entry(&task_root, &task_path).map(|()| last)
+                    })
+                    .await;
+                if let Ok(last) = last {
+                    if last.beyond(&agreed) {
+                        continue;
+                    }
+                    loose = last.loose;
                 }
             }
             let (task_root, task_path) = (root.to_path_buf(), path.to_path_buf());
             let result = cx
-                .background_spawn(
-                    async move { git::remove_worktree(&task_root, &task_path, force) },
-                )
+                .background_spawn(async move {
+                    match loose {
+                        Some(loose) => git::remove_detached(
+                            &task_root,
+                            &task_path,
+                            force,
+                            &loose.head,
+                            &loose.holds,
+                        ),
+                        None => git::remove_worktree(&task_root, &task_path, force).map(|()| None),
+                    }
+                })
                 .await;
-            let Err(error) = result else {
-                break;
+            let error = match result {
+                Ok(None) => break,
+                Ok(Some(name)) => {
+                    let _ = this.update(cx, |this, _| this.show_error(commits_kept(label, &name)));
+                    break;
+                }
+                Err(error) => error,
             };
             // Not deleted after all: it's read again, and the prompt or
             // error below shows it as it is.
@@ -2478,12 +2609,155 @@ impl Workspace {
             agreed.add(check);
             refused = true;
         }
-        let _ = this.update(cx, |this, cx| {
-            this.forget_worktree_state(path);
-            this.forget_saved_terminals(path, cx);
-            this.refresh_project(root, cx);
+        let _ = this.update(cx, |this, cx| this.worktree_deleted(root, path, cx));
+        if let Some(branch) = branch.filter(|_| delete_branch) {
+            Self::delete_branch(this, root, branch, bases, cx).await;
+        }
+    }
+
+    /// A worktree's folder is gone, and so is everything kept about it.
+    fn worktree_deleted(&mut self, root: &Path, path: &Path, cx: &mut Context<Self>) {
+        self.forget_worktree_state(path);
+        self.forget_saved_terminals(path, cx);
+        self.refresh_project(root, cx);
+        cx.notify();
+    }
+
+    /// Asks whether to delete a worktree. `None` for Cancel, else whether to
+    /// delete its branch too. It's Heatblast's own dialog, as the system's
+    /// have no checkbox.
+    async fn confirm_delete(
+        this: &WeakEntity<Self>,
+        path: &Path,
+        label: &str,
+        check: &RemovalCheck,
+        branch: Option<git::BranchTip>,
+        cx: &mut AsyncWindowContext,
+    ) -> Option<bool> {
+        loop {
+            let answer = this
+                .update_in(cx, |this, window, cx| {
+                    // Another dialog was opened during the checks: this one
+                    // waits, rather than throw away what's typed there.
+                    if this.modal.is_some() {
+                        return None;
+                    }
+                    let (answer, answered) = oneshot::channel();
+                    let mut stops: Vec<_> = check.lost_loose().into_iter().collect();
+                    stops.extend(this.what_stops(|p| p == path, cx));
+                    let focus = cx.focus_handle();
+                    window.focus(&focus, cx);
+                    this.open_modal(Modal::DeleteWorktree {
+                        label: label.to_string(),
+                        folder: crate::paths::display(path).to_string(),
+                        ignored: check.ignored.clone(),
+                        stops,
+                        branch: branch.clone(),
+                        delete_branch: false,
+                        answer,
+                        focus,
+                        scroll: gpui::ScrollHandle::new(),
+                    });
+                    cx.notify();
+                    Some(answered)
+                })
+                .ok()?;
+            if let Some(answered) = answer {
+                return answered.await.ok();
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+        }
+    }
+
+    /// Delete, in the Delete Worktree dialog.
+    fn delete_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.modal, Some(Modal::DeleteWorktree { .. })) {
+            return;
+        }
+        if let Some(Modal::DeleteWorktree {
+            delete_branch,
+            answer,
+            ..
+        }) = self.modal.take()
+        {
+            let _ = answer.send(delete_branch);
+        }
+        self.close_modal(window, cx);
+    }
+
+    /// Checks or unchecks the Delete Worktree dialog's box.
+    fn set_delete_branch(&mut self, on: bool, cx: &mut Context<Self>) {
+        if let Some(Modal::DeleteWorktree { delete_branch, .. }) = &mut self.modal {
+            *delete_branch = on;
             cx.notify();
-        });
+        }
+    }
+
+    /// Deletes a deleted worktree's branch, `shown` as the dialog showed it.
+    /// Commits made since, which the dialog didn't count, are asked about.
+    async fn delete_branch(
+        this: &WeakEntity<Self>,
+        root: &Path,
+        shown: git::BranchTip,
+        bases: Vec<String>,
+        cx: &mut AsyncWindowContext,
+    ) {
+        let mut shown = shown;
+        // Looked at again after each answer, until it would lose nothing
+        // that hasn't been agreed to.
+        let now = loop {
+            let (task_root, name) = (root.to_path_buf(), shown.name.clone());
+            let task_bases = bases.clone();
+            let now = cx
+                .background_spawn(async move { git::branch_tip(&task_root, &name, &task_bases) })
+                .await;
+            // Already gone.
+            let Some(now) = now else {
+                return;
+            };
+            // Without a commit of its own it can lose more too, as when main
+            // is reset to before the merge.
+            let same = now.commit == shown.commit && lost_commits(&now) == lost_commits(&shown);
+            let Some(lost) = lost_commits(&now).filter(|_| !same) else {
+                break now;
+            };
+            let answer = this.update_in(cx, |_, window, cx| {
+                window.prompt(
+                    PromptLevel::Warning,
+                    &format!("What deleting {} loses has changed", now.name),
+                    Some(&format!("{lost} Cancel keeps the branch.")),
+                    &["Delete Branch", "Cancel"],
+                    cx,
+                )
+            });
+            let Ok(answer) = answer else {
+                return;
+            };
+            if answer.await != Ok(0) {
+                return;
+            }
+            shown = now;
+        };
+        // Only as it was just found.
+        let (task_root, tip) = (root.to_path_buf(), now.clone());
+        let result = cx
+            .background_spawn(async move { git::delete_branch(&task_root, &tip) })
+            .await;
+        match result {
+            // Enough to bring it back: `git branch <name> <commit>`.
+            Ok(()) => log::info!("deleted the branch {}, at {}", now.name, now.commit),
+            Err(error) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.show_error(format!(
+                        "The worktree is deleted, but its branch {} isn't: {error:#}",
+                        now.name
+                    ));
+                    cx.notify();
+                });
+            }
+        }
     }
 
     /// Stops a worktree's terminals before it's deleted, and waits until
@@ -3371,23 +3645,31 @@ impl Workspace {
     }
 
     /// What closing the worktrees `include` picks would stop or lose, in
-    /// words, or nothing.
+    /// words, to follow another sentence, or nothing.
     fn what_would_stop(&self, include: impl Fn(&Path) -> bool, cx: &App) -> String {
-        let mut detail = String::new();
+        self.what_stops(include, cx)
+            .iter()
+            .map(|stop| format!(" {stop}"))
+            .collect()
+    }
+
+    /// The same, as a sentence for each.
+    fn what_stops(&self, include: impl Fn(&Path) -> bool, cx: &App) -> Vec<String> {
+        let mut stops = Vec::new();
         let (running, unsaved) = self.stop_counts(include, cx);
         if running > 0 {
-            detail.push_str(&format!(
-                " {} running a program will be stopped.",
+            stops.push(format!(
+                "{} running a program will be stopped.",
                 plural(running, "terminal")
             ));
         }
         if unsaved > 0 {
-            detail.push_str(&format!(
-                " {} with unsaved changes will be closed without saving.",
+            stops.push(format!(
+                "{} with unsaved changes will be closed without saving.",
                 plural(unsaved, "file")
             ));
         }
-        detail
+        stops
     }
 
     /// Quits, after asking if need be. Every way of quitting comes here or
@@ -3787,18 +4069,29 @@ impl Workspace {
     }
 
     fn open_settings(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| TextInput::new(".env", cx));
-        let base_input = cx.new(|cx| {
-            let mut input = TextInput::new("Detected automatically", cx);
-            if let Some(base) = self
-                .config
-                .project(&project)
-                .and_then(|p| p.base_branch.clone())
-            {
-                input.set_text(base, cx);
-            }
-            input
-        });
+        let input = cx.new(|cx| TextInput::new("File or folder, such as .cache", cx));
+        let base = branch_select(window, cx);
+        let root = project.clone();
+        cx.subscribe_in(
+            &base,
+            window,
+            move |this, _, SelectEvent::Confirm(picked): &SelectEvent<_>, _, cx| {
+                this.save_base_branch(&root, picked.as_deref(), cx)
+            },
+        )
+        .detach();
+        let chosen = self
+            .config
+            .project(&project)
+            .and_then(|p| p.base_branch.clone());
+        self.fill_branch_select(
+            base.clone(),
+            project.clone(),
+            chosen,
+            |_, _, _, _| {},
+            window,
+            cx,
+        );
         cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             TextInputEvent::Submit => this.add_shared_file(cx),
             TextInputEvent::Cancel => this.close_modal(window, cx),
@@ -3810,28 +4103,19 @@ impl Workspace {
             }
         })
         .detach();
-        cx.subscribe_in(
-            &base_input,
-            window,
-            |this, _, event, window, cx| match event {
-                TextInputEvent::Submit => this.save_base_branch(cx),
-                TextInputEvent::Cancel => this.close_modal(window, cx),
-                TextInputEvent::Changed => cx.notify(),
-            },
-        )
-        .detach();
-        let focus = input.read(cx).focus_handle(cx);
+        let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let include = worktree_include::patterns(&project).map_err(|e| format!("{e:#}").into());
         self.open_modal(Modal::Settings {
             project,
             input,
-            base_input,
-            base_request: 0,
+            base,
+            focus,
             include,
             error: None,
             note: None,
             unlink: None,
+            scroll: gpui::ScrollHandle::new(),
         });
         cx.notify();
     }
@@ -4022,61 +4306,30 @@ impl Workspace {
         self.open_file(root, Path::new(worktree_include::FILE), window, cx);
     }
 
-    /// Checks the branch typed with Git, in the background, then saves it.
-    fn save_base_branch(&mut self, cx: &mut Context<Self>) {
-        let Some(Modal::Settings {
-            project,
-            base_input,
-            base_request,
-            ..
-        }) = &mut self.modal
-        else {
-            return;
-        };
-        let value = base_input.read(cx).text().trim().to_string();
-        let project = project.clone();
-        let id = self.modal_id;
-        *base_request += 1;
-        let request = *base_request;
-        cx.spawn(async move |this, cx| {
-            let (task_project, task_value) = (project.clone(), value.clone());
-            let exists = value.is_empty()
-                || cx
-                    .background_spawn(async move { git::ref_exists(&task_project, &task_value) })
-                    .await;
-            let _ = this.update(cx, |this, cx| {
-                let Some(Modal::Settings {
-                    error,
-                    note,
-                    base_request,
-                    ..
-                }) = this.modal_for(id)
-                else {
-                    return;
-                };
-                if *base_request != request {
-                    return;
-                }
-                if !exists {
-                    *error = Some(format!("There's no branch called {value}.").into());
-                    cx.notify();
-                    return;
-                }
-                *note = Some(if value.is_empty() {
-                    "The base branch will be detected automatically.".into()
-                } else {
-                    format!("New worktrees start from {value}, and changes are compared with it.")
-                        .into()
-                });
-                if let Some(config) = this.config.project_mut(&project) {
-                    config.base_branch = (!value.is_empty()).then_some(value);
-                }
-                this.save_config(cx);
-                this.refresh_project(&project, cx);
-                cx.notify();
-            });
-        })
-        .detach();
+    /// Saves the branch picked as the project's base, or `None` to have it
+    /// detected again. By its full ref: `origin/dev` could also be a local
+    /// branch of that name, and `dev` a tag.
+    fn save_base_branch(&mut self, project: &Path, picked: Option<&str>, cx: &mut Context<Self>) {
+        if let Some(config) = self.config.project_mut(project) {
+            config.base_branch = picked.map(String::from);
+        }
+        self.save_config(cx);
+        self.refresh_project(project, cx);
+        cx.notify();
+    }
+
+    /// Use Detected, in the project settings: nothing is picked any more.
+    pub(super) fn detect_base_branch(
+        &mut self,
+        project: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_base_branch(project, None, cx);
+        if let Some(Modal::Settings { base, .. }) = &self.modal {
+            base.clone()
+                .update(cx, |base, cx| base.set_selected_index(None, window, cx));
+        }
     }
 
     /// Shows a dialog; its id is what its tasks check before changing it.
@@ -4249,7 +4502,7 @@ impl Workspace {
 }
 
 impl Project {
-    fn new(root: PathBuf, expanded: bool) -> Self {
+    fn new(root: PathBuf, expanded: bool, owner: Option<String>) -> Self {
         let name = root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -4261,6 +4514,10 @@ impl Project {
             base: None,
             base_commit: None,
             git_dir: None,
+            origin: Origin {
+                owner,
+                config_changed: None,
+            },
             reflogs: Arc::default(),
             worktrees: Vec::new(),
             made: Vec::new(),
@@ -4274,6 +4531,7 @@ struct ProjectState {
     base: Option<String>,
     base_commit: Option<String>,
     git_dir: Option<PathBuf>,
+    origin: Origin,
     worktrees: Vec<WorktreeEntry>,
     bases: HashMap<PathBuf, git::WorktreeBase>,
 }
@@ -4283,6 +4541,7 @@ struct ProjectState {
 fn load_project(
     root: &Path,
     base_override: Option<String>,
+    origin: Origin,
     reflogs: &mut git::Reflogs,
 ) -> anyhow::Result<ProjectState> {
     if !root.exists() {
@@ -4302,10 +4561,12 @@ fn load_project(
         git_dir.as_deref(),
         reflogs,
     );
+    let origin = origin.read(root, git_dir.as_deref());
     Ok(ProjectState {
         base,
         base_commit,
         git_dir,
+        origin,
         worktrees,
         bases,
     })
@@ -4483,6 +4744,7 @@ fn build_rows(files: &[FileDiff], staged: Option<usize>) -> DiffRows {
         }
         file_rows.push(rows.len());
         rows.push(Row::File(f));
+        rows.push(Row::FileRest(f));
         if file.binary
             || file.unread.is_some()
             || file.collapsed
@@ -4511,12 +4773,85 @@ fn build_rows(files: &[FileDiff], staged: Option<usize>) -> DiffRows {
     }
 }
 
-/// `1.2 MB`, for files too big to show.
+/// How many rows a file's header in the diff takes: a list's rows are all
+/// one height, and one isn't enough for a header to stand out.
+const HEADER_ROWS: f32 = 2.;
+
+/// Which files' headers to draw over the `visible` rows, and how far down
+/// the diff each goes, with it scrolled `top` down. A header is at its
+/// file's first row, until that scrolls off; then it stays at the top while
+/// the file is there, so what's being read is always named, and the next
+/// file (or the heading before it) pushes it out.
+fn header_places(
+    rows: &[Row],
+    file_rows: &[usize],
+    visible: Range<usize>,
+    top: gpui::Pixels,
+    row_height: gpui::Pixels,
+) -> Vec<(usize, gpui::Pixels)> {
+    let Some(first) = rows.get(visible.start).map(row_file) else {
+        return Vec::new();
+    };
+    file_rows
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take_while(|&(_, &start)| start < visible.end)
+        .map(|(f, &start)| {
+            let end = match file_rows.get(f + 1) {
+                Some(&next) if matches!(rows[next - 1], Row::Section(..)) => next - 1,
+                Some(&next) => next,
+                None => rows.len(),
+            };
+            let lowest = row_height * (end as f32 - HEADER_ROWS);
+            (f, (row_height * start as f32).max(top.min(lowest)))
+        })
+        .collect()
+}
+
+/// Draws the files' headers over the diff's list. They aren't its rows, as
+/// those scroll sideways with long lines, which would take a header's name
+/// and buttons out of view.
+struct FileHeaders {
+    workspace: WeakEntity<Workspace>,
+    worktree: PathBuf,
+    review: Review,
+}
+
+impl gpui::UniformListDecoration for FileHeaders {
+    fn compute(
+        &self,
+        visible: Range<usize>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        scroll: gpui::Point<gpui::Pixels>,
+        row_height: gpui::Pixels,
+        _: usize,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.workspace
+            .update(cx, |this, cx| {
+                this.render_file_headers(
+                    &self.worktree,
+                    self.review,
+                    visible,
+                    scroll,
+                    bounds.size.width,
+                    row_height,
+                    cx,
+                )
+            })
+            .unwrap_or_else(|_| gpui::Empty.into_any_element())
+    }
+}
+
+/// `1.2 MB`, for files too big to show and folders to clean up.
 fn file_size(bytes: u64) -> String {
     match bytes {
         0..1_000 => format!("{bytes} bytes"),
         1_000..1_000_000 => format!("{:.0} KB", bytes as f64 / 1e3),
-        _ => format!("{:.1} MB", bytes as f64 / 1e6),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
+        _ => format!("{:.1} GB", bytes as f64 / 1e9),
     }
 }
 
@@ -4528,18 +4863,42 @@ fn plural(n: usize, word: &str) -> String {
     }
 }
 
-/// The first `shown` of `names`, then how many more: "a, b, c and 12
-/// more", or "a, b and c" when that's all.
-fn some_names(names: &[String], shown: usize) -> String {
-    let shown = shown.max(1);
-    if names.len() > shown {
-        let (first, rest) = names.split_at(shown);
-        return format!("{} and {} more", first.join(", "), rest.len());
+/// Said when what kept a deleted worktree's commits went just then.
+fn commits_kept(worktree: &str, name: &str) -> String {
+    format!(
+        "{worktree} is deleted, but what kept its commits has just changed, so they're kept \
+         as {name}."
+    )
+}
+
+/// What deleting a worktree with commits on no branch loses.
+fn lost_loose(loose: &git::LooseCommits) -> String {
+    match loose.count {
+        Some(1) => "1 commit here is on no branch, and will be lost.".into(),
+        Some(n) => format!("{n} commits here are on no branch, and will be lost."),
+        None => "Couldn't check whether the commits here are on a branch. Any that aren't will \
+                 be lost."
+            .into(),
     }
-    match names.split_last() {
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-        None => String::new(),
+}
+
+/// What deleting a branch loses, or `None` when that's nothing: its commits
+/// are on another branch, or its changes are in its base.
+fn lost_commits(branch: &git::BranchTip) -> Option<String> {
+    if branch.in_base.is_some() {
+        return None;
+    }
+    match branch.only_here {
+        Some(0) => None,
+        Some(1) => Some("1 commit is on no other branch, and would be lost.".into()),
+        Some(n) => Some(format!(
+            "{n} commits are on no other branch, and would be lost."
+        )),
+        None => Some(
+            "Couldn't check whether its commits are on another branch. Any that aren't would \
+             be lost."
+                .into(),
+        ),
     }
 }
 
@@ -4568,6 +4927,12 @@ struct RemovalCheck {
     uncommitted: bool,
     /// Ignored files only in this worktree, to name in the prompt.
     ignored: Vec<String>,
+    /// Those couldn't be listed, so there may be some. The prompt says all
+    /// files go, but Clean Up mustn't call it safe.
+    ignored_unknown: bool,
+    /// With a detached HEAD, its commits: Git deletes those that are on no
+    /// branch without a word.
+    loose: Option<git::LooseCommits>,
     /// What couldn't be found out, in Git's words. Asked about as if it
     /// had changes, never taken to mean there are none.
     unknown: Option<String>,
@@ -4577,11 +4942,10 @@ impl RemovalCheck {
     fn read(main: &Path, worktree: &Path) -> Self {
         let mut check = Self::default();
         let mut unknown = Vec::new();
-        match git::lock_reason(main, worktree) {
-            Ok(locked) => check.locked = locked,
-            Err(error) => unknown.push(format!("{error:#}")),
+        if let Err(error) = check.read_entry(main, worktree) {
+            unknown.push(format!("{error:#}"));
         }
-        // Its folder was deleted by hand: there's nothing in it to lose or
+        // Its folder was deleted by hand: there are no files to lose or
         // to ask Git about, and Git drops its record without `--force`.
         let folder = std::fs::symlink_metadata(worktree);
         if matches!(folder, Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
@@ -4599,13 +4963,25 @@ impl RemovalCheck {
         match git::ignored_only_here(main, worktree) {
             Ok(ignored) => check.ignored = ignored,
             // Only named in the prompt; it still says the files go.
-            Err(error) => log::warn!(
-                "couldn't list the ignored files in {}: {error:#}",
-                crate::paths::display(worktree)
-            ),
+            Err(error) => {
+                check.ignored_unknown = true;
+                log::warn!(
+                    "couldn't list the ignored files in {}: {error:#}",
+                    crate::paths::display(worktree)
+                );
+            }
         }
         check.unknown = (!unknown.is_empty()).then(|| unknown.join("; "));
         check
+    }
+
+    /// The part that the repository knows, folder or not.
+    fn read_entry(&mut self, main: &Path, worktree: &Path) -> anyhow::Result<()> {
+        if let Some(entry) = git::worktree_entry(main, worktree)? {
+            self.loose = git::loose_commits(main, &entry);
+            self.locked = entry.locked;
+        }
+        Ok(())
     }
 
     /// What Git refused to delete a worktree for, if `--force` gets past
@@ -4622,6 +4998,12 @@ impl RemovalCheck {
         (check.submodules || check.uncommitted).then_some(check)
     }
 
+    /// What to say of the commits that are lost, if any are.
+    fn lost_loose(&self) -> Option<String> {
+        let loose = self.loose.as_ref();
+        loose.filter(|loose| loose.count != Some(0)).map(lost_loose)
+    }
+
     /// Whether Git would refuse without `--force`, or might.
     fn forces(&self) -> bool {
         self.uncommitted || self.submodules || self.unknown.is_some()
@@ -4632,6 +5014,15 @@ impl RemovalCheck {
         (self.uncommitted && !agreed.uncommitted)
             || (self.submodules && !agreed.submodules)
             || (self.unknown.is_some() && agreed.unknown.is_none())
+            || self.loose.as_ref().is_some_and(|loose| {
+                loose.count != Some(0) &&
+                // At another commit they aren't the ones agreed to, and there
+                // are more once a branch that had some is gone.
+                agreed.loose.as_ref().is_none_or(|known| {
+                    let count = |found: &git::LooseCommits| found.count.unwrap_or(u32::MAX);
+                    known.head != loose.head || count(loose) > count(known)
+                })
+            })
     }
 
     /// Takes what `other` found as agreed to as well.
@@ -4639,15 +5030,19 @@ impl RemovalCheck {
         self.uncommitted |= other.uncommitted;
         self.submodules |= other.submodules;
         self.unknown = self.unknown.take().or(other.unknown);
+        self.loose = other.loose.or(self.loose.take());
     }
 
     /// The question to ask before `--force`, if Git would refuse without
-    /// it, or might. It names everything found: agreeing to one loss isn't
-    /// agreeing to another.
+    /// it, or might, or before losing commits, which it wouldn't mention. It
+    /// names everything found: agreeing to one loss isn't agreeing to
+    /// another.
     fn needs_force(&self, label: &str) -> Option<(String, String)> {
         const CHANGES: &str = "loses those changes for good";
         const SUBMODULES: &str = "deletes its copies of the submodules' repositories, with any \
                                   commits in them that aren't pushed";
+        let loose = self.lost_loose();
+        let also = loose.as_ref().map_or(String::new(), |l| format!(" {l}"));
         let (title, lost) = match (self.uncommitted, self.submodules, &self.unknown) {
             (true, true, _) => (
                 format!("{label} has changes that aren't committed, and submodules"),
@@ -4661,15 +5056,17 @@ impl RemovalCheck {
             (false, false, Some(error)) => {
                 return Some((
                     format!("Couldn't check {label} for changes that aren't committed"),
-                    format!("Git said: {error}. Deleting it anyway loses any for good."),
+                    format!("Git said: {error}. Deleting it anyway loses any for good.{also}"),
                 ));
             }
-            (false, false, None) => return None,
+            (false, false, None) => {
+                return Some((format!("{label} has commits that are on no branch"), loose?));
+            }
         };
         let more = self.unknown.as_ref().map_or(String::new(), |error| {
             format!(" There may be more to lose, as not everything could be checked: {error}.")
         });
-        Some((title, format!("Deleting it anyway {lost}.{more}")))
+        Some((title, format!("Deleting it anyway {lost}.{also}{more}")))
     }
 }
 
@@ -4748,6 +5145,24 @@ fn field_label(text: &'static str) -> gpui::Div {
 }
 
 type BranchSelect = SelectState<SearchableVec<git::Branch>>;
+
+/// A dropdown of branches that can be searched, empty until
+/// [`Workspace::fill_branch_select`] lists them.
+fn branch_select(window: &mut Window, cx: &mut Context<Workspace>) -> Entity<BranchSelect> {
+    cx.new(|cx| SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true))
+}
+
+/// How a [`branch_select`] is drawn; `placeholder` shows with none picked.
+/// Not to be put in a scrolling box, which would cut its list off.
+fn branch_dropdown(
+    state: &Entity<BranchSelect>,
+    placeholder: impl Into<SharedString>,
+) -> Select<SearchableVec<git::Branch>> {
+    Select::new(state)
+        .placeholder(placeholder)
+        .search_placeholder("Find a branch")
+        .menu_max_h(px(260.))
+}
 
 /// What the branch picked under "Start from" is, since `dev` and
 /// `origin/dev` look like two names for one thing and aren't: `dev` is the
@@ -4842,6 +5257,81 @@ fn button_hovering(
         .cursor_pointer()
         .hover(move |s| s.bg(theme::hover()).text_color(hover_text))
         .child(label.into())
+}
+
+/// A button with an outline, for one that stands alone among text, where
+/// [`button`] would look like more of it.
+fn outlined_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    button(id, label).border_1().border_color(theme::border())
+}
+
+/// A dialog's middle, which scrolls when the window is short, so the title
+/// and buttons stay. Its scrollbar is always there when there's more than
+/// fits, as nothing else says so, and sits in the dialog's margin (`p_5`),
+/// beside the content rather than over it.
+fn scrolling<H: gpui_component::scroll::ScrollbarHandle + Clone>(
+    handle: &H,
+    content: impl Styled + IntoElement,
+) -> gpui::Div {
+    use gpui_component::scroll::{Scrollbar, ScrollbarMode};
+    const MARGIN: gpui::Pixels = px(20.);
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_shrink(1.)
+        .min_h_0()
+        .mr(-MARGIN)
+        .child(content.min_h_0().pr(MARGIN))
+        .child(
+            div().absolute().inset_0().child(
+                Scrollbar::vertical(handle)
+                    .mode(ScrollbarMode::Always)
+                    .styles(|styles| {
+                        styles
+                            .track(|style| style.bg(gpui::transparent_black()))
+                            .thumb(|style| style.bg(theme::faint()))
+                            .thumb_hover(|style| style.bg(theme::muted()))
+                            .thumb_active(|style| style.bg(theme::muted()))
+                    }),
+            ),
+        )
+}
+
+/// A box for paths and patterns, a line each, apart from the text around it.
+fn code_box() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .px_2()
+        .py_1p5()
+        .rounded_md()
+        .bg(theme::terminal_bg())
+        .font_family(theme::MONO_FONT)
+        .text_xs()
+        .text_color(theme::text())
+}
+
+/// The first `shown` of `names` in a [`code_box`], then how many more.
+fn names_box(names: &[String], shown: usize) -> gpui::Div {
+    let more = names.len().saturating_sub(shown);
+    code_box()
+        .children(
+            names
+                .iter()
+                .take(shown)
+                .map(|name| div().truncate().child(name.clone())),
+        )
+        .when(more > 0, |el| {
+            el.child(
+                div()
+                    .text_color(theme::faint())
+                    .child(format!("and {more} more")),
+            )
+        })
 }
 
 /// A button with a Lucide icon, and a label if it has one.
@@ -5103,7 +5593,11 @@ impl Render for Workspace {
                             .as_deref()
                             .and_then(|s| this.project_of(s))
                             .map(Path::to_path_buf)
-                            .or_else(|| this.projects.first().map(|p| p.root.clone()));
+                            .or_else(|| {
+                                let groups = this.projects_by_owner();
+                                let (_, first) = groups.first()?.projects.first()?;
+                                Some(first.root.clone())
+                            });
                         if let Some(project) = project {
                             this.open_new_worktree(project, window, cx);
                         }
@@ -5234,8 +5728,16 @@ impl Workspace {
             );
         }
 
-        for (project_ix, project) in self.projects.iter().enumerate() {
-            list = list.child(self.render_project(project_ix, project, cx));
+        let groups = self.projects_by_owner();
+        // With nothing on GitHub there's nothing to tell apart.
+        let on_github = groups.iter().any(|group| group.owner.is_some());
+        for group in groups {
+            if on_github {
+                list = list.child(self.render_owner(group.owner));
+            }
+            for (project_ix, project) in group.projects {
+                list = list.child(self.render_project(project_ix, project, cx));
+            }
         }
 
         div()
@@ -5643,6 +6145,31 @@ impl Workspace {
     ) -> impl IntoElement {
         let root = project.root.clone();
         let settings_root = project.root.clone();
+        let workspace = cx.entity().downgrade();
+        let menu_root = project.root.clone();
+        let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            type Open = fn(&mut Workspace, PathBuf, &mut Window, &mut Context<Workspace>);
+            let item = |label: &'static str, icon: Icon, open: Open| {
+                let (workspace, root) = (workspace.clone(), menu_root.clone());
+                PopupMenuItem::new(label)
+                    .icon(gpui_component::Icon::empty().path(icon.path()))
+                    .on_click(move |_, window, cx| {
+                        let _ =
+                            workspace.update(cx, |this, cx| open(this, root.clone(), window, cx));
+                    })
+            };
+            menu.item(item(
+                "New Worktree…",
+                Icon::Plus,
+                Workspace::open_new_worktree,
+            ))
+            .item(item("Clean Up…", Icon::Trash, Workspace::open_clean_up))
+            .item(item(
+                "Project Settings…",
+                Icon::Settings,
+                Workspace::open_settings,
+            ))
+        };
         let arrow = if project.expanded {
             Icon::ChevronDown
         } else {
@@ -5706,7 +6233,8 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let expanded = this.project(&root).is_some_and(|p| p.expanded);
                         this.set_expanded(&root, !expanded, cx);
-                    })),
+                    }))
+                    .context_menu(menu),
             )
             .when(project.expanded, |el| {
                 el.when_some(project.error.clone(), |el, error| {
@@ -6524,6 +7052,11 @@ impl Workspace {
         // Only the rows on screen are drawn: a big change has hundreds of
         // thousands of lines.
         let path = path.to_path_buf();
+        let headers = FileHeaders {
+            workspace: cx.entity().downgrade(),
+            worktree: path.clone(),
+            review,
+        };
         let list = uniform_list(
             match review {
                 Review::Local => "local-diff",
@@ -6535,9 +7068,10 @@ impl Workspace {
             }),
         )
         .track_scroll(&diff.scroll)
+        .with_decoration(headers)
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-        // Measured from the widest line, not the first row (a file's short
-        // header), so long lines scroll into view instead of being clipped.
+        // Measured from the widest line, not the first row (the room for a
+        // file's header), so long lines scroll into view instead of being clipped.
         .with_width_from_item(diff.widest_row)
         .flex_1()
         .min_h_0()
@@ -6583,6 +7117,211 @@ impl Workspace {
             self.load_diff(worktree, cx);
             cx.notify();
         }
+    }
+
+    /// The headers of the files on screen, placed by [`header_places`].
+    #[allow(clippy::too_many_arguments)]
+    fn render_file_headers(
+        &self,
+        worktree: &Path,
+        review: Review,
+        visible: Range<usize>,
+        scroll: gpui::Point<gpui::Pixels>,
+        width: gpui::Pixels,
+        row_height: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(session) = self.sessions.get(worktree) else {
+            return gpui::Empty.into_any_element();
+        };
+        let diff = session.review(review);
+        // Beside both sidebars in a small window, the name needs the room
+        // more than the counts, which the panel has too.
+        let narrow = width < px(480.);
+        let places = header_places(&diff.rows, &diff.file_rows, visible, -scroll.y, row_height);
+        div()
+            .size_full()
+            .children(places.into_iter().filter_map(|(f, y)| {
+                let header = self.render_file_header(worktree, session, review, f, narrow, cx)?;
+                Some(
+                    header
+                        .absolute()
+                        .top(y)
+                        // The list has moved this sideways with its lines.
+                        .left(-scroll.x)
+                        .w(width)
+                        .h(row_height * HEADER_ROWS),
+                )
+            }))
+            .into_any_element()
+    }
+
+    /// A file's header in the diff: its name, what changed, and what can be
+    /// done to it.
+    fn render_file_header(
+        &self,
+        worktree: &Path,
+        session: &Session,
+        review: Review,
+        f: usize,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let diff = session.review(review);
+        let file = diff.files.get(f)?;
+        let staged = f < diff.staged;
+        let part = if staged {
+            scm_panel::Part::Staged
+        } else {
+            scm_panel::Part::Unstaged
+        };
+        let local = review == Review::Local;
+        let busy = local && session.scm.is_pending(part, &file.path);
+        let submodule = session.scm.status.submodules.contains(&file.path);
+        let actions: &[(&'static str, scm_panel::Verb)] = if !local || busy {
+            &[]
+        } else if staged {
+            &[("Unstage", scm_panel::Verb::Unstage)]
+        } else if submodule {
+            &[("Stage", scm_panel::Verb::Stage)]
+        } else {
+            &[
+                ("Discard", scm_panel::Verb::Discard),
+                ("Stage", scm_panel::Verb::Stage),
+            ]
+        };
+        // There's no file to open once it's deleted, and a submodule is a
+        // folder.
+        let opens = file.status != FileStatus::Deleted && !submodule;
+        let picked = diff
+            .picked_file
+            .as_ref()
+            .is_some_and(|(path, in_staged)| *path == file.path && *in_staged == staged);
+        let folder = match &file.old_path {
+            Some(old) => format!("{} (was {})", file.folder(), old.to_string_lossy())
+                .trim_start()
+                .to_string(),
+            None => file.folder(),
+        };
+        let full_path: SharedString = match &file.old_path {
+            Some(old) => format!("{} → {}", old.to_string_lossy(), file.label()).into(),
+            None => file.label().into(),
+        };
+        let id = |name| scm_panel::identity_id(name, (staged, &file.path));
+        let label = file.label();
+        let open_label = label.clone();
+        let header = div()
+            .id(id("diff-header"))
+            .debug_selector(move || format!("diff-header-{label}"))
+            // The lines it covers don't get its clicks; the wheel still
+            // scrolls them.
+            .block_mouse_except_scroll()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .bg(theme::selected())
+            .border_y_1()
+            .border_color(theme::border())
+            .font_family(theme::UI_FONT)
+            .text_sm()
+            .whitespace_nowrap()
+            .when(picked, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.))
+                        .bg(theme::accent()),
+                )
+            })
+            .child(file_icons::file_icon(&file.path))
+            .child(
+                // The name gives way last, as in the panel's rows.
+                div()
+                    .id(id("diff-header-name"))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .when(file.status == FileStatus::Deleted, |el| el.line_through())
+                            .child(file.name()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .child(folder),
+                    )
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(full_path.clone()).build(window, cx)
+                    }),
+            )
+            .when(!narrow, |el| {
+                el.child(scm_panel::change_counts(file).flex_none().text_xs())
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(status_color(file.status))
+                    .child(if busy { "…" } else { file.status.letter() }),
+            )
+            .when(diff.expanded.contains(&file.path), |el| {
+                let (worktree, file) = (worktree.to_path_buf(), file.path.clone());
+                el.child(
+                    button(id("collapse-diff"), "Collapse").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.toggle_file_diff(&worktree, review, file.clone(), cx)
+                        },
+                    )),
+                )
+            })
+            .children(actions.iter().map(|&(label, verb)| {
+                let worktree = worktree.to_path_buf();
+                let target = scm_panel::Target::File(file.path.clone());
+                let make = if verb == scm_panel::Verb::Discard {
+                    danger_button
+                } else {
+                    button
+                };
+                make(id(label), label).on_click(cx.listener(move |this, _, window, cx| {
+                    this.act(&worktree, part, target.clone(), verb, window, cx)
+                }))
+            }))
+            .when(opens, |el| {
+                let (worktree, file) = (worktree.to_path_buf(), file.path.clone());
+                el.child(
+                    icon_button(
+                        id("open-file"),
+                        Icon::FileText,
+                        (!narrow).then(|| "Open File".into()),
+                    )
+                    .when(narrow, |el| {
+                        el.tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new("Open File").build(window, cx)
+                        })
+                    })
+                    .debug_selector(move || format!("open-file-{open_label}"))
+                    .border_1()
+                    .border_color(theme::faint())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_file(&worktree, &file, window, cx)
+                    })),
+                )
+            });
+        Some(header)
     }
 
     fn render_diff_rows(
@@ -6692,65 +7431,8 @@ impl Workspace {
                             }))
                             .into_any_element()
                     }
-                    Row::File(file_ix) => {
-                        let file = &diff.files[*file_ix];
-                        let name = match &file.old_path {
-                            Some(old) => format!("{} → {}", old.to_string_lossy(), file.label()),
-                            None => file.label(),
-                        };
-                        let busy = local && pending(*file_ix);
-                        let file_actions: &[(&'static str, scm_panel::Verb)] = if !local || busy {
-                            &[]
-                        } else if section(*file_ix) == scm::Section::Staged {
-                            &[("Unstage", scm_panel::Verb::Unstage)]
-                        } else if session.scm.status.submodules.contains(&file.path) {
-                            &[("Stage", scm_panel::Verb::Stage)]
-                        } else {
-                            &[
-                                ("Discard", scm_panel::Verb::Discard),
-                                ("Stage", scm_panel::Verb::Stage),
-                            ]
-                        };
-                        base.px_3()
-                            .gap_2()
-                            .bg(theme::panel_bg())
-                            .border_t_1()
-                            .border_color(theme::border())
-                            .child(div().text_color(status_color(file.status)).child(if busy {
-                                "…"
-                            } else {
-                                file.status.letter()
-                            }))
-                            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
-                            .when(diff.expanded.contains(&file.path), |el| {
-                                let worktree = path.to_path_buf();
-                                let file = file.path.clone();
-                                let id = scm_panel::identity_id("collapse-diff", &file);
-                                el.child(button(id, "Collapse").on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.toggle_file_diff(&worktree, review, file.clone(), cx)
-                                    },
-                                )))
-                            })
-                            .children(file_actions.iter().enumerate().map(|(n, &(label, verb))| {
-                                let (worktree, verb, part) =
-                                    (path.to_path_buf(), verb, part(*file_ix));
-                                let target = scm_panel::Target::File(file.path.clone());
-                                let make = if verb == scm_panel::Verb::Discard {
-                                    danger_button
-                                } else {
-                                    button
-                                };
-                                let id = (section(*file_ix), &file.path, n);
-                                make(scm_panel::identity_id("file-action", id), label)
-                                    .font_family(theme::UI_FONT)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.act(&worktree, part, target.clone(), verb, window, cx)
-                                    }))
-                                    .into_any_element()
-                            }))
-                            .into_any_element()
-                    }
+                    // `render_file_headers` draws over these.
+                    Row::File(_) | Row::FileRest(_) => base.into_any_element(),
                     Row::Note(f) => {
                         let file = &diff.files[*f];
                         let expanded = diff.expanded.contains(&file.path);
@@ -7014,7 +7696,7 @@ impl Workspace {
             }) => {
                 let project = self.project(project);
                 let name = project.map(|p| p.name.as_str()).unwrap_or_default();
-                let base = project.and_then(|p| p.base.as_deref());
+                let base = project.and_then(|p| p.base.as_deref()).map(git::short_ref);
                 let branch = input.read(cx).text().trim().to_string();
                 // Decided as creating it decides, so what it says is what
                 // happens.
@@ -7099,10 +7781,7 @@ impl Workspace {
                     })
                     .child(field_label("Start from"))
                     .child(
-                        Select::new(start)
-                            .placeholder(base.unwrap_or("The current commit").to_string())
-                            .search_placeholder("Find a branch")
-                            .menu_max_h(px(260.))
+                        branch_dropdown(start, base.unwrap_or("The current commit").to_string())
                             .disabled(existing),
                     )
                     .child(
@@ -7170,179 +7849,149 @@ impl Workspace {
                     )
                     .into_any_element()
             }
-            Some(Modal::Settings {
-                project,
-                input,
-                base_input,
-                include,
-                error,
-                note,
-                unlink,
+            Some(Modal::Settings { .. }) => self.render_settings(cx),
+            Some(Modal::DeleteWorktree {
+                label,
+                folder,
+                ignored,
+                stops,
+                branch,
+                delete_branch,
+                focus,
+                scroll,
                 ..
             }) => {
-                let name = self
-                    .project(project)
-                    .map(|p| p.name.clone())
-                    .unwrap_or_default();
-                let detected = self
-                    .project(project)
-                    .and_then(|p| p.base.clone())
-                    .unwrap_or_else(|| "none found".into());
-                let files = self
-                    .config
-                    .project(project)
-                    .map(|p| p.shared_files.clone())
-                    .unwrap_or_default();
-                let root = project.clone();
-                let include = include.clone();
+                let on = *delete_branch;
+                let this = cx.entity().downgrade();
                 div()
+                    .track_focus(focus)
+                    // As in the system's dialogs: Return is Delete, Esc is
+                    // Cancel. Space is the box, which handles its own once
+                    // it's been clicked and has the keyboard.
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.modifiers.modified() {
+                            return;
+                        }
+                        let own_focus = matches!(
+                            &this.modal,
+                            Some(Modal::DeleteWorktree { focus, .. }) if focus.is_focused(window)
+                        );
+                        match event.keystroke.key.as_str() {
+                            // Held down since before it opened isn't an answer.
+                            "enter" if !event.is_held => this.delete_confirmed(window, cx),
+                            "escape" => this.close_modal(window, cx),
+                            "space" if own_focus => this.set_delete_branch(!on, cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
                     .flex()
                     .flex_col()
+                    .min_h_0()
                     .gap_3()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .child(div().flex_1().text_base().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{name} settings")))
-                            .child(icon_button("close-settings", Icon::X, None).on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx)))),
+                            .text_base()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(format!("Delete the worktree {label}?")),
                     )
-                    .child(div().text_xs().text_color(theme::faint()).truncate().child(crate::paths::display(project)))
-                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Copied files"))
-                    .child(div().text_color(theme::muted()).child(format!(
-                        "Each new worktree gets its own copy of the files Git ignores that {} names, from the main worktree. Claude Code and other tools read the same file.",
-                        worktree_include::FILE
-                    )))
-                    .child({
-                        let (body, action) = match include {
-                            Ok(Some(patterns)) => (
-                                if patterns.is_empty() {
-                                    div().text_color(theme::faint()).child("It names nothing yet.")
-                                } else {
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(theme::terminal_bg())
-                                        .font_family(theme::MONO_FONT)
-                                        .children(patterns.into_iter().map(|p| div().truncate().child(p)))
-                                },
-                                format!("Edit {}", worktree_include::FILE),
-                            ),
-                            Ok(None) => (
-                                div().text_color(theme::faint()).child(format!("This project has no {}.", worktree_include::FILE)),
-                                format!("Create {}", worktree_include::FILE),
-                            ),
-                            Err(e) => (div().text_color(theme::red()).child(e), format!("Edit {}", worktree_include::FILE)),
-                        };
-                        let root = root.clone();
-                        div().flex().flex_col().gap_2().child(body).child(
-                            div().child(
-                                button("edit-include", action)
-                                    .on_click(cx.listener(move |this, _, window, cx| this.edit_worktree_include(&root, window, cx))),
-                            ),
-                        )
-                    })
-                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Linked files"))
-                    .child(div().text_color(theme::muted()).child(
-                        "New worktrees get a symlink to these in the main worktree, so they all share one, such as a big cache. Kept out of Git.",
-                    ))
-                    .child(
+                    // Scrolls, so long text can't push the buttons out of a
+                    // short window.
+                    .child(scrolling(
+                        scroll,
                         div()
+                            .id("delete-worktree-detail")
+                            .track_scroll(scroll)
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .when(files.is_empty(), |el| el.child(div().text_color(theme::faint()).child("Nothing linked.")))
-                            .children(files.into_iter().enumerate().map(|(ix, file)| {
-                                let remove_root = root.clone();
-                                let remove_path = file.path.clone();
-                                div()
-                                    .id(("shared", ix))
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(theme::terminal_bg())
-                                    .child(div().flex_1().min_w_0().truncate().font_family(theme::MONO_FONT).child(file.path))
-                                    // Saved before copies moved to .worktreeinclude: still copied.
-                                    .when(file.mode == ShareMode::Copy, |el| {
-                                        el.child(div().flex_none().text_xs().text_color(theme::yellow()).child(format!(
-                                            "Copied (old setting): move it to {}",
-                                            worktree_include::FILE
-                                        )))
-                                    })
-                                    .child(
-                                        icon_button(("unshare", ix), Icon::X, None)
-                                            .on_click(cx.listener(move |this, _, _, cx| this.remove_shared_file(&remove_root, &remove_path, cx))),
-                                    )
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
                             .gap_2()
-                            .child(div().flex_1().child(input.clone()))
-                            .child(button("add-shared", "Add").on_click(cx.listener(|this, _, _, cx| this.add_shared_file(cx)))),
-                    )
-                    .when_some(unlink.clone(), |el, (path, links)| {
-                        let root = root.clone();
+                            .text_color(theme::muted())
+                            .child("This folder and everything in it will be deleted:")
+                            // On its own, and whole: it's what to check.
+                            .child(code_box().child(folder.clone()))
+                            .children(stops.iter().map(|stop| {
+                                div().text_color(theme::yellow()).child(stop.clone())
+                            }))
+                            .when(!ignored.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .pt_1()
+                                        .child("These files aren't in Git, and exist only here:"),
+                                )
+                                .child(names_box(ignored, 3))
+                            }),
+                    ))
+                    .when_some(branch.as_ref(), |el, branch| {
+                        let lost = lost_commits(branch).filter(|_| on);
+                        let (note, color) = match (lost, &branch.in_base) {
+                            (Some(lost), _) => (lost, theme::yellow()),
+                            // Said before it's checked too: it's what tells
+                            // a finished branch from one still needed.
+                            (None, Some(base)) => (
+                                format!(
+                                    "Its changes are already in {base}, so nothing is lost by \
+                                     deleting it."
+                                ),
+                                theme::green(),
+                            ),
+                            (None, None) if on => (
+                                "Its commits are all kept elsewhere: on another branch, the remote or a tag.".into(),
+                                theme::faint(),
+                            ),
+                            (None, None) => (
+                                "The branch stays, with its commits, so you can open it again."
+                                    .into(),
+                                theme::faint(),
+                            ),
+                        };
                         el.child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap_2()
-                                .p_3()
-                                .rounded_md()
-                                .border_1()
+                                .flex_none()
+                                .gap_1()
+                                .pt_3()
+                                .border_t_1()
                                 .border_color(theme::border())
-                                .child(div().text_color(theme::muted()).child(format!(
-                                    "{path} is still linked in {}. Remove those links? The file in the main worktree stays.",
-                                    plural(links.len(), "worktree")
-                                )))
                                 .child(
-                                    div()
-                                        .flex()
-                                        .justify_end()
-                                        .gap_2()
-                                        .child(button("keep-links", "Keep links").on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(Modal::Settings { unlink, .. }) = &mut this.modal {
-                                                *unlink = None;
-                                            }
-                                            cx.notify();
-                                        })))
-                                        .child(
-                                            danger_button("remove-links", "Remove links")
-                                                .on_click(cx.listener(move |this, _, _, cx| this.remove_links(&root, cx))),
-                                        ),
-                                ),
+                                    Checkbox::new("delete-branch")
+                                        .label(format!("Also delete the local branch {}", branch.name))
+                                        .checked(on)
+                                        .small()
+                                        .on_change(move |checked, _, cx| {
+                                            let checked = *checked;
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.set_delete_branch(checked, cx)
+                                            });
+                                        }),
+                                )
+                                // Under the label, not the box.
+                                .child(div().pl(px(22.)).text_xs().text_color(color).child(note)),
                         )
                     })
-                    .child({
-                        let root = root.clone();
-                        div().child(
-                            button("apply-shared", "Add copies and links to existing worktrees")
-                                .on_click(cx.listener(move |this, _, _, cx| this.apply_shared_files_everywhere(&root, cx))),
-                        )
-                    })
-                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Base branch"))
-                    .child(div().text_color(theme::muted()).child(format!(
-                        "New worktrees start here, and Changes compares against it. Detected: {detected}. Press Enter to save."
-                    )))
-                    .child(base_input.clone())
-                    .when_some(error.clone(), |el, e| el.child(div().text_color(theme::red()).child(e)))
-                    .when_some(note.clone(), |el, n| el.child(div().text_color(theme::muted()).child(n)))
                     .child(
-                        div().flex().justify_between().pt_2().border_t_1().border_color(theme::border()).child(
-                            danger_button("remove-project", "Remove project from Heatblast")
-                                .on_click(cx.listener(move |this, _, window, cx| this.remove_project(&root, window, cx))),
-                        ),
+                        div()
+                            .flex()
+                            .flex_none()
+                            .justify_end()
+                            .gap_2()
+                            .child(button("cancel", "Cancel").on_click(
+                                cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                            ))
+                            .child(
+                                danger_button("delete", "Delete")
+                                    .debug_selector(|| "delete-worktree".into())
+                                    .bg(theme::selected())
+                                    .text_color(theme::text())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.delete_confirmed(window, cx)
+                                    })),
+                            ),
                     )
                     .into_any_element()
             }
+            Some(Modal::CleanUp(clean_up)) => self.render_clean_up(clean_up, viewport_height, cx),
             Some(Modal::GoToFile { .. }) | None => div().into_any_element(),
         };
 
@@ -7370,10 +8019,14 @@ impl Workspace {
                 .into_any_element();
         }
 
-        // Only Settings can grow taller than the window. A scrolling box
-        // clips what's drawn from inside it, popups too, so the others
-        // don't scroll, and the branch dropdown can open past the edge.
-        let scrolls = matches!(self.modal, Some(Modal::Settings { .. }));
+        // This box doesn't scroll: a scrolling box clips what's drawn from
+        // inside it, popups too, and the branch dropdown opens past the edge.
+        // Dialogs that can be taller than the window scroll their middle.
+        let (width, height) = match self.modal {
+            Some(Modal::Settings { .. }) => (560., 760.),
+            Some(Modal::CleanUp(_)) => (620., 760.),
+            _ => (520., 640.),
+        };
         div()
             .id("modal-backdrop")
             .absolute()
@@ -7387,12 +8040,11 @@ impl Workspace {
             .child(
                 div()
                     .id("modal")
-                    .w(px(520.))
+                    .w(px(width))
                     // Within a short window too, so the buttons stay on it.
-                    .max_h(px(640.).min(viewport_height - px(24.)).max(px(200.)))
+                    .max_h(px(height).min(viewport_height - px(24.)).max(px(200.)))
                     .flex()
                     .flex_col()
-                    .when(scrolls, |el| el.overflow_y_scroll())
                     .p_5()
                     .rounded_lg()
                     .bg(theme::sidebar_bg())
@@ -7449,6 +8101,15 @@ mod agent_watch;
 
 #[path = "workspace_scm.rs"]
 mod scm_panel;
+
+#[path = "workspace_cleanup.rs"]
+mod clean_up;
+
+#[path = "workspace_avatars.rs"]
+mod project_avatars;
+
+#[path = "workspace_settings.rs"]
+mod settings;
 
 #[cfg(test)]
 #[path = "workspace_tests.rs"]

@@ -177,6 +177,7 @@ pub(super) fn diff_row_id(diff: &DiffState, row: &Row) -> gpui::ElementId {
     match row {
         Row::Section(section, _) => identity_id("diff-section", section),
         Row::File(f) => identity_id("diff-file", file(*f)),
+        Row::FileRest(f) => identity_id("diff-file-rest", file(*f)),
         Row::Note(f) => identity_id("diff-note", file(*f)),
         Row::Hidden(f) => identity_id("diff-hidden", file(*f)),
         Row::Hunk(f, h) => identity_id("diff-hunk", (file(*f), hunk(*f, *h))),

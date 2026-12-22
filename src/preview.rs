@@ -141,7 +141,8 @@ pub fn read_image(path: &Path, format: ImageFormat) -> Result<Option<ImageFile>,
 /// decodes until told to drop it, so each image is tracked by the previews
 /// drawing it, and dropped once none is ([`release`]).
 ///
-/// Images from the web aren't fetched: Heatblast makes no web requests, so
+/// Images from the web aren't fetched: the only thing Heatblast gets from
+/// there is the picture of a project's GitHub owner (`avatars.rs`), so
 /// opening a README can't call out to a tracking pixel. They show as a
 /// placeholder, so it's clear one is there. The placeholder is one small
 /// picture, kept for good.

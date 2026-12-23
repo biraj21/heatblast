@@ -476,12 +476,13 @@ mod tests {
         drop(first);
         // A shell another test forks at that moment holds a copy of the
         // lock until it starts, for a moment, or longer on a busy machine.
+        // So it's opened until it gets the id: checking that the lock is free
+        // first would take it, and another shell could copy it then.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !matches!(claim(dir.path(), id), Ok(Some(_))) {
+        while ShellHistory::open(dir.path(), Some(id)).id != id {
             assert!(std::time::Instant::now() < until, "the lock stayed held");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(ShellHistory::open(dir.path(), Some(id)).id, id);
         // A saved id that isn't one gets a new one.
         assert!(is_id(&ShellHistory::open(dir.path(), Some("../x")).id));
     }

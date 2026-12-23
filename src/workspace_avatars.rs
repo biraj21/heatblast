@@ -170,8 +170,6 @@ impl Workspace {
             .items_center()
             .gap_2()
             .px_2()
-            // Nearer its own projects than the ones above.
-            .pt_5()
             .children(owner.map(|owner| self.render_avatar(owner)))
             .child(
                 div()

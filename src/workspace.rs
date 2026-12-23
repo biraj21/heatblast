@@ -730,6 +730,8 @@ pub struct Workspace {
     worktrees_home: PathBuf,
     /// Labels cut off when last drawn, to give them a tooltip.
     cut_labels: truncated::Cut,
+    /// Where the list of projects is scrolled to, and where each one is.
+    sidebar_scroll: gpui::ScrollHandle,
     /// The worktree whose options menu is open, so its button stays shown.
     worktree_menu: Option<PathBuf>,
     modal: Option<Modal>,
@@ -933,6 +935,7 @@ impl Workspace {
             worktrees_home,
             worktree_menu: None,
             cut_labels: Default::default(),
+            sidebar_scroll: gpui::ScrollHandle::new(),
             modal: None,
             modal_id: 0,
             notice,
@@ -5661,9 +5664,9 @@ impl Workspace {
     fn render_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div()
             .id("projects")
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll)
             .px_2()
             .pb_2();
 
@@ -5678,17 +5681,13 @@ impl Workspace {
             );
         }
 
-        let groups = self.projects_by_owner();
-        // With nothing on GitHub there's nothing to tell apart.
-        let on_github = groups.iter().any(|group| group.owner.is_some());
-        for group in groups {
-            if on_github {
-                list = list.child(self.render_owner(group.owner));
-            }
-            for (project_ix, project) in group.projects {
-                list = list.child(self.render_project(project_ix, project, cx));
-            }
-        }
+        let list = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(list.children(self.render_sidebar_entries(cx)))
+            .child(self.render_stuck_headings(cx));
 
         div()
             .w(px(width))
@@ -5700,7 +5699,6 @@ impl Workspace {
             .bg(theme::sidebar_bg())
             .border_r_1()
             .border_color(theme::border())
-            .child(edge_handle(Edge::Left))
             .child(
                 sidebar_heading()
                     .child(
@@ -5717,6 +5715,8 @@ impl Workspace {
                     ),
             )
             .child(list)
+            // After the list, whose stuck headings would cover it.
+            .child(edge_handle(Edge::Left))
     }
 
     fn render_right_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6093,99 +6093,10 @@ impl Workspace {
         project: &Project,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let root = project.root.clone();
-        let settings_root = project.root.clone();
-        let workspace = cx.entity().downgrade();
-        let menu_root = project.root.clone();
-        let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
-            type Open = fn(&mut Workspace, PathBuf, &mut Window, &mut Context<Workspace>);
-            let item = |label: &'static str, icon: Icon, open: Open| {
-                let (workspace, root) = (workspace.clone(), menu_root.clone());
-                PopupMenuItem::new(label)
-                    .icon(gpui_component::Icon::empty().path(icon.path()))
-                    .on_click(move |_, window, cx| {
-                        let _ =
-                            workspace.update(cx, |this, cx| open(this, root.clone(), window, cx));
-                    })
-            };
-            menu.item(item(
-                "New Worktree…",
-                Icon::Plus,
-                Workspace::open_new_worktree,
-            ))
-            .item(item("Clean Up…", Icon::Trash, Workspace::open_clean_up))
-            .item(item(
-                "Project Settings…",
-                Icon::Settings,
-                Workspace::open_settings,
-            ))
-        };
-        let arrow = if project.expanded {
-            Icon::ChevronDown
-        } else {
-            Icon::ChevronRight
-        };
-
         div()
             .id(("project", project_ix))
-            .pt_2()
-            .child(
-                div()
-                    .id("header")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::hover()))
-                    .child(arrow.view(theme::muted()))
-                    .group("project-header")
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(project.name.clone()),
-                    )
-                    // The project's actions, out of the way until hovered.
-                    .child({
-                        let root = project.root.clone();
-                        icon_button("new-worktree", Icon::Plus, None)
-                            .invisible()
-                            .group_hover("project-header", |s| s.visible())
-                            .tooltip(|window, cx| {
-                                gpui_component::tooltip::Tooltip::new(format!(
-                                    "New worktree  {}",
-                                    shortcut("N")
-                                ))
-                                .build(window, cx)
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.open_new_worktree(root.clone(), window, cx)
-                            }))
-                    })
-                    .child(
-                        icon_button("project-settings", Icon::Settings, None)
-                            .invisible()
-                            .group_hover("project-header", |s| s.visible())
-                            .tooltip(|window, cx| {
-                                gpui_component::tooltip::Tooltip::new("Project settings")
-                                    .build(window, cx)
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.open_settings(settings_root.clone(), window, cx)
-                            })),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let expanded = this.project(&root).is_some_and(|p| p.expanded);
-                        this.set_expanded(&root, !expanded, cx);
-                    }))
-                    .context_menu(menu),
-            )
+            .pt(sticky::PROJECT_GAP)
+            .child(self.render_project_header(project, None, cx))
             .when(project.expanded, |el| {
                 el.when_some(project.error.clone(), |el, error| {
                     el.child(
@@ -6226,6 +6137,106 @@ impl Workspace {
                         ),
                 )
             })
+    }
+
+    /// A project's name and buttons, in the list or, given where, `stuck` at
+    /// the top while its worktrees scroll by (`workspace_sticky.rs`).
+    fn render_project_header(
+        &self,
+        project: &Project,
+        stuck: Option<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let root = project.root.clone();
+        let settings_root = project.root.clone();
+        let workspace = cx.entity().downgrade();
+        let menu_root = project.root.clone();
+        let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            type Open = fn(&mut Workspace, PathBuf, &mut Window, &mut Context<Workspace>);
+            let item = |label: &'static str, icon: Icon, open: Open| {
+                let (workspace, root) = (workspace.clone(), menu_root.clone());
+                PopupMenuItem::new(label)
+                    .icon(gpui_component::Icon::empty().path(icon.path()))
+                    .on_click(move |_, window, cx| {
+                        let _ =
+                            workspace.update(cx, |this, cx| open(this, root.clone(), window, cx));
+                    })
+            };
+            menu.item(item(
+                "New Worktree…",
+                Icon::Plus,
+                Workspace::open_new_worktree,
+            ))
+            .item(item("Clean Up…", Icon::Trash, Workspace::open_clean_up))
+            .item(item(
+                "Project Settings…",
+                Icon::Settings,
+                Workspace::open_settings,
+            ))
+        };
+        let arrow = if project.expanded {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        };
+
+        div()
+            .id("header")
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::hover()))
+            .child(arrow.view(theme::muted()))
+            .group("project-header")
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(project.name.clone()),
+            )
+            // The project's actions, out of the way until hovered.
+            .child({
+                let root = project.root.clone();
+                icon_button("new-worktree", Icon::Plus, None)
+                    .invisible()
+                    .group_hover("project-header", |s| s.visible())
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new(format!(
+                            "New worktree  {}",
+                            shortcut("N")
+                        ))
+                        .build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_new_worktree(root.clone(), window, cx)
+                    }))
+            })
+            .child(
+                icon_button("project-settings", Icon::Settings, None)
+                    .invisible()
+                    .group_hover("project-header", |s| s.visible())
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new("Project settings").build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_settings(settings_root.clone(), window, cx)
+                    })),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let expanded = this.project(&root).is_some_and(|p| p.expanded);
+                this.set_expanded(&root, !expanded, cx);
+                if let Some(line) = stuck.filter(|_| expanded) {
+                    this.scroll_to_project(&root, line);
+                }
+            }))
+            .context_menu(menu)
     }
 
     fn render_worktree_row(
@@ -8104,6 +8115,9 @@ mod project_avatars;
 
 #[path = "workspace_settings.rs"]
 mod settings;
+
+#[path = "workspace_sticky.rs"]
+mod sticky;
 
 #[path = "workspace_welcome.rs"]
 mod welcome;

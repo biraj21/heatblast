@@ -4525,6 +4525,11 @@ fn sidebar_avatar_screenshots() {
         if let Some(origin) = origin {
             run_git(&named, &["remote", "add", "origin", origin]);
         }
+        if name == "heatblast" {
+            for n in 1..=10 {
+                add_worktree(&named, &format!("feature-{n}"));
+            }
+        }
         kept.push(made);
         roots.push(named);
     }
@@ -4567,6 +4572,42 @@ fn sidebar_avatar_screenshots() {
         .unwrap()
         .save(out.join("sidebar-avatars.png"))
         .unwrap();
+    // Among the first project's worktrees, its name and owner stay on top,
+    // until the next owner, after both of the first one's projects, has
+    // pushed that about halfway out.
+    let next_owner = cx.update(|app| {
+        window
+            .update(app, |w, _, _| {
+                let list = w.sidebar_scroll.bounds();
+                w.sidebar_scroll.bounds_for_item(3).unwrap().top() - list.top()
+            })
+            .unwrap()
+    });
+    for (name, y) in [
+        ("sidebar-stuck", px(-180.)),
+        ("sidebar-pushed-out", -(next_owner + px(2.))),
+    ] {
+        cx.update(|app| {
+            window
+                .update(app, |w, _, cx| {
+                    w.sidebar_scroll.set_offset(gpui::point(px(0.), y));
+                    cx.notify();
+                })
+                .unwrap()
+        });
+        cx.run_until_parked();
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(out.join(format!("{name}.png")))
+            .unwrap();
+    }
+}
+
+/// Adds a worktree called `name`, on a new branch, beside the repository.
+fn add_worktree(root: &Path, name: &str) {
+    let path = root.with_file_name(name);
+    let path = path.to_str().unwrap();
+    run_git(root, &["worktree", "add", "-q", "-b", name, path]);
 }
 
 fn screen(terminal: &Entity<TerminalView>, cx: &mut VisualTestContext) -> String {
@@ -5906,6 +5947,94 @@ async fn projects_are_grouped_by_their_github_owner(cx: &mut TestAppContext) {
     let (window, mut second) = open(&mut cx, config_path);
     let again = window.root(&mut second).unwrap();
     again.read_with(&second, |w, _| assert_eq!(groups(w), expected));
+}
+
+/// Scrolled among a project's worktrees, its name and its owner's stay at the
+/// top, until the next ones push them out. Folding a project from there
+/// leaves it where it is.
+#[gpui::test]
+async fn owners_and_projects_stay_at_the_top_while_scrolling(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut kept = Vec::new();
+    let mut roots = Vec::new();
+    for (name, owner) in [("one", "acme"), ("two", "me")] {
+        let (made, root) = repo();
+        let named = dir.path().canonicalize().unwrap().join(name);
+        fs::rename(&root, &named).unwrap();
+        let origin = format!("https://github.com/{owner}/{name}");
+        run_git(&named, &["remote", "add", "origin", &origin]);
+        for n in 1..=8 {
+            add_worktree(&named, &format!("{name}-{n}"));
+        }
+        kept.push(made);
+        roots.push(named);
+    }
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    cx.simulate_resize(gpui::size(px(900.), px(300.)));
+    workspace.update(&mut cx, |w, cx| {
+        for root in &roots {
+            w.insert_project(root.clone(), cx);
+        }
+    });
+    wait_for(&mut cx, "the worktrees", |cx| {
+        workspace.read_with(cx, |w, _| w.projects.iter().all(|p| p.worktrees.len() == 9))
+            && cx.debug_bounds("owner-me").is_some()
+    });
+    let list = workspace.read_with(&cx, |w, _| w.sidebar_scroll.bounds());
+    let scroll_to = |cx: &mut VisualTestContext, y: gpui::Pixels| {
+        workspace.update(cx, |w, cx| {
+            w.sidebar_scroll.set_offset(gpui::point(px(0.), y));
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    assert!(cx.debug_bounds("stuck-owner-acme").is_none());
+    assert!(cx.debug_bounds("stuck-project-one").is_none());
+    let next_owner = cx.debug_bounds("owner-me").unwrap().top() - list.top();
+
+    // The wheel, over where the headings then are.
+    for _ in 0..2 {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: list.origin + gpui::point(px(50.), px(20.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-60.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+    workspace.read_with(&cx, |w, _| {
+        assert_eq!(w.sidebar_scroll.offset().y, px(-120.));
+    });
+    let owner = cx.debug_bounds("stuck-owner-acme").unwrap();
+    let project = cx.debug_bounds("stuck-project-one").unwrap();
+    assert_eq!(owner.top(), list.top());
+    assert_eq!(owner.size.width, list.size.width);
+    assert_eq!(project.top(), owner.bottom());
+
+    // The next owner pushes both out, then takes their place.
+    scroll_to(&mut cx, -(next_owner - px(15.)));
+    let pushed = cx.debug_bounds("stuck-owner-acme").unwrap();
+    assert!(pushed.top() < list.top(), "{pushed:?}");
+    assert!(cx.debug_bounds("stuck-owner-me").is_none());
+    scroll_to(&mut cx, -(next_owner + px(100.)));
+    assert!(cx.debug_bounds("stuck-owner-acme").is_none());
+    assert!(cx.debug_bounds("stuck-project-one").is_none());
+    assert_eq!(cx.debug_bounds("stuck-owner-me").unwrap().top(), list.top());
+    assert!(cx.debug_bounds("stuck-project-two").is_some());
+
+    // A click on the stuck name folds the project, not the row beneath it,
+    // and another in the same place opens it again.
+    scroll_to(&mut cx, px(-200.));
+    let at = cx.debug_bounds("stuck-project-one").unwrap().center();
+    for open in [false, true] {
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        workspace.read_with(&cx, |w, _| {
+            let expanded: Vec<_> = w.projects.iter().map(|p| p.expanded).collect();
+            assert_eq!(expanded, [open, true]);
+            assert_eq!(w.selected, None);
+        });
+    }
 }
 
 /// An owner's picture is downloaded once for all of their projects and kept

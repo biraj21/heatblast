@@ -30,7 +30,10 @@ use gpui::{
     WeakEntity, Window, actions, div, img, prelude::*, px,
 };
 use gpui_component::highlighter::{GrammarConfig, LanguageRegistry};
-use gpui_component::input::{Editor, EditorState, InputEditsEvent, InputEvent, Point};
+use gpui_component::input::{
+    Editor, EditorState, InputEditsEvent, InputEvent, Point, RangeDecoration,
+    RangeDecorationCollection, RangeDecorationStyle, TextDecoration, TextDecorationCollection,
+};
 use gpui_component::{Rope, RopeExt as _, Theme, ThemeConfig};
 
 use crate::highlight::{self, Language};
@@ -266,6 +269,13 @@ pub struct FileEditor {
     /// in that line.
     go_to: Option<(usize, std::ops::Range<usize>)>,
     focus_handle: FocusHandle,
+    /// Find's matches, once there's text.
+    marks: Option<FindMarks>,
+    /// How many more frames may scroll sideways to the match Find moved to.
+    reveal_tries: u8,
+    /// What Find was set to when its bar was clicked, while the click is
+    /// handled.
+    find_clicked: Option<FindSettings>,
     _subscriptions: Vec<Subscription>,
     /// Lets go of the preview's images when the tab closes.
     _release: Option<Subscription>,
@@ -323,6 +333,9 @@ impl FileEditor {
             svg: None,
             go_to: None,
             focus_handle: cx.focus_handle(),
+            marks: None,
+            reveal_tries: 0,
+            find_clicked: None,
             _subscriptions: Vec::new(),
             _release: None,
         };
@@ -625,12 +638,28 @@ impl FileEditor {
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(language)
+                // Lines kept in view past the cursor or Find's match. The
+                // library's own choice, but it keeps none in a short window,
+                // where the sideways scrollbar then covers the line.
+                .cursor_surrounding_lines(Some(3))
                 .default_value(text);
             // Code isn't wrapped, as in other editors.
             state.set_soft_wrap(false, window, cx);
             state
         });
+        self.marks = Some(FindMarks::new(&state, cx));
         self._subscriptions = vec![
+            cx.observe(&state, |this, state, cx| {
+                // Next always changes the editor, even with nowhere to go.
+                let clicked = this.find_clicked.take();
+                if clicked.is_some_and(|was| was == find_settings(state.read(cx))) {
+                    this.find_moved();
+                    cx.notify();
+                }
+                if let Some(marks) = &mut this.marks {
+                    marks.update(&state, cx);
+                }
+            }),
             cx.subscribe(&state, |this, state, event, cx| {
                 if let InputEvent::Change = event {
                     let dirty = this.saved.as_ref() != Some(state.read(cx).text());
@@ -647,7 +676,10 @@ impl FileEditor {
             cx.subscribe_in(
                 &state,
                 window,
-                |_, state, event: &InputEditsEvent, window, cx| {
+                |this, state, event: &InputEditsEvent, window, cx| {
+                    if let Some(marks) = &mut this.marks {
+                        marks.edited(state, cx);
+                    }
                     let brought_crlf = event.edits().iter().any(|(edit, text)| {
                         let start = text.floor_char_boundary(edit.start_byte.saturating_sub(1));
                         let end = text.ceil_char_boundary((edit.new_end_byte + 1).min(text.len()));
@@ -1081,11 +1113,29 @@ impl Render for FileEditor {
                     let state = state.clone();
                     self.render_preview(kind, &state, cx)
                 }
-                _ => Editor::new(state)
-                    .bordered(false)
+                _ => div()
+                    .relative()
                     .size_full()
-                    .font_family(theme::MONO_FONT)
-                    .text_size(px(13.))
+                    .capture_action(cx.listener({
+                        let state = state.clone();
+                        move |this, _: &gpui_component::input::Enter, window, cx| {
+                            // In the text, it's a new line.
+                            if !state.read(cx).focus_handle(cx).is_focused(window) {
+                                this.find_moved();
+                            }
+                        }
+                    }))
+                    .child(
+                        Editor::new(state)
+                            .bordered(false)
+                            .size_full()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(13.)),
+                    )
+                    // After the editor, which sets its colours when drawn.
+                    .when(state.read(cx).search_session().is_active(), |el| {
+                        el.child(Self::find_layer(state.clone(), cx))
+                    })
                     .into_any_element(),
             },
             View::Image(file) => div()
@@ -1468,9 +1518,292 @@ fn select_in(
     });
 }
 
+/// Find's matches in a file, drawn in our colours. The library draws them in
+/// the selection's, the current one as it is and the rest a little greyer, so
+/// they were hard to see and which one was current couldn't be told. It has
+/// no colours for them, so its own are hidden ([`FileEditor::find_layer`])
+/// while these are shown.
+///
+/// Each layer is set only when it changes, as a file can have hundreds of
+/// thousands of matches and Next moves only the current one.
+struct FindMarks {
+    /// Every match. The layers below go over it, in this order.
+    matches: RangeDecorationCollection,
+    current: RangeDecorationCollection,
+    selected: RangeDecorationCollection,
+    /// The current match's text, to be read on its bright fill.
+    current_text: TextDecorationCollection,
+    /// What's marked now, or `None` after an edit, which may have moved or
+    /// dropped some.
+    shown: Option<Found>,
+    /// How many times every match was marked, for tests.
+    #[cfg(test)]
+    matches_set: usize,
+}
+
+/// What Find has to show in a file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Found {
+    pub(crate) matches: Rc<Vec<std::ops::Range<usize>>>,
+    pub(crate) current: Option<std::ops::Range<usize>>,
+    /// What's selected, but for the current match itself: Find opened on a
+    /// selected word starts there, and it should look current.
+    pub(crate) selected: Vec<std::ops::Range<usize>>,
+}
+
+impl Found {
+    pub(crate) fn of(state: &EditorState) -> Self {
+        let search = state.search_session();
+        if !search.is_active() {
+            return Self::default();
+        }
+        let matches = search.matcher.matched_ranges();
+        let current = search.matcher.current();
+        let current = current.and_then(|ix| matches.get(ix)).cloned();
+        let selected = state
+            .selections()
+            .into_iter()
+            .map(|(range, _)| range)
+            .filter(|range| !range.is_empty() && Some(range) != current.as_ref())
+            .collect();
+        Self {
+            matches,
+            current,
+            selected,
+        }
+    }
+}
+
+impl FindMarks {
+    fn new(state: &Entity<EditorState>, cx: &mut App) -> Self {
+        state.update(cx, |state, cx| Self {
+            matches: state.create_range_decorations_collection(Vec::new(), cx),
+            current: state.create_range_decorations_collection(Vec::new(), cx),
+            selected: state.create_range_decorations_collection(Vec::new(), cx),
+            current_text: state.create_decorations_collection(Vec::new(), cx),
+            shown: Some(Found::default()),
+            #[cfg(test)]
+            matches_set: 0,
+        })
+    }
+
+    /// Marks what's found now. Only what's changed: marking is a change of
+    /// `state` too, which this follows, so it would go on forever.
+    fn update(&mut self, state: &Entity<EditorState>, cx: &mut App) {
+        let now = Found::of(state.read(cx));
+        let was = self.shown.replace(now.clone());
+        let fill = |ranges: &[std::ops::Range<usize>], color| {
+            let fill = |range: &std::ops::Range<usize>| {
+                RangeDecoration::new(range.clone())
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(color)
+            };
+            ranges.iter().map(fill).collect::<Vec<_>>()
+        };
+        // The same list, not only an equal one, unless it was searched again.
+        let same_matches =
+            |was: &Found| Rc::ptr_eq(&was.matches, &now.matches) || was.matches == now.matches;
+        if !was.as_ref().is_some_and(same_matches) {
+            #[cfg(test)]
+            {
+                self.matches_set += 1;
+            }
+            self.matches
+                .set(fill(&now.matches, theme::find_match()), cx);
+        }
+        if was.as_ref().is_none_or(|was| was.current != now.current) {
+            let current = now.current.as_slice();
+            self.current
+                .set(fill(current, theme::editor_find_current()), cx);
+            let style = gpui::HighlightStyle {
+                color: Some(theme::editor_find_current_text()),
+                ..Default::default()
+            };
+            let text = |range: &std::ops::Range<usize>| TextDecoration::new(range.clone(), style);
+            self.current_text
+                .set(current.iter().map(text).collect(), cx);
+        }
+        if was.is_none_or(|was| was.selected != now.selected) {
+            self.selected
+                .set(fill(&now.selected, theme::editor_find_selection()), cx);
+        }
+    }
+
+    /// The text changed: marks again, even if the matches are where they were.
+    fn edited(&mut self, state: &Entity<EditorState>, cx: &mut App) {
+        if self.shown != Some(Found::default()) {
+            self.shown = None;
+        }
+        self.update(state, cx);
+    }
+}
+
+/// How far right to scroll a line, in a view `width` wide scrolled `scrolled`
+/// right, to show all of `found` in it, or `None` if it shows already. As far
+/// left as can be, for the text before it, with some room after it if it
+/// fits with it.
+fn reveal_sideways(
+    found: std::ops::Range<gpui::Pixels>,
+    scrolled: gpui::Pixels,
+    width: gpui::Pixels,
+) -> Option<gpui::Pixels> {
+    if found.start >= scrolled && found.end <= scrolled + width {
+        return None;
+    }
+    let spare = (width - (found.end - found.start)).max(px(0.));
+    let room = px(40.).min(spare / 2.);
+    let to = found.end + room - width;
+    // One wider than the view shows its start.
+    Some(to.min(found.start - room).max(px(0.)))
+}
+
+/// What Find is set to: the text, Match Case, Whole Word, and whether it's to
+/// replace. A click in its bar that changes the editor but none of these was
+/// on Next, Previous or Replace; the library doesn't say which button it was.
+type FindSettings = (String, bool, bool, bool);
+
+fn find_settings(state: &EditorState) -> FindSettings {
+    let search = state.search_session();
+    (
+        search.query.clone(),
+        search.case_insensitive,
+        search.is_whole_word(),
+        search.replace_mode,
+    )
+}
+
+impl FileEditor {
+    #[cfg(test)]
+    pub(crate) fn matches_set(&self) -> usize {
+        self.marks.as_ref().map_or(0, |marks| marks.matches_set)
+    }
+
+    /// Find moved to a match, or was asked to by Enter.
+    fn find_moved(&mut self) {
+        // Once usually. In a very long line, where the match is may only be
+        // known near enough until it's in view.
+        self.reveal_tries = 3;
+    }
+
+    /// How far right to scroll to show the match Find has just moved to. The
+    /// library does this only for a line that was on screen before, and then
+    /// only for one end of the match.
+    fn reveal_match(&mut self, state: &EditorState) -> Option<gpui::Pixels> {
+        if self.reveal_tries == 0 {
+            return None;
+        }
+        self.reveal_tries -= 1;
+        let to = Found::of(state).current.and_then(|range| {
+            let (found, text) = (state.range_to_bounds(&range)?, state.text_bounds()?);
+            let numbers = state.line_number_width();
+            // `text` has moved with the scrolling, and starts with the numbers.
+            let left = text.left() + numbers;
+            reveal_sideways(
+                found.left() - left..found.right() - left,
+                -state.scroll_offset().x,
+                text.size.width - numbers,
+            )
+        });
+        if to.is_none() {
+            self.reveal_tries = 0;
+        }
+        to
+    }
+
+    /// What goes with the editor while Find is open. It draws nothing, and
+    /// goes after the editor: it needs the text just laid out, and the
+    /// editor sets its colours from the theme each time it's drawn.
+    ///
+    /// - Stops the editor painting its selection colour, which it also paints
+    ///   over Find's matches: [`FindMarks`] has drawn both.
+    /// - Shows all of a match Find moved to, by Enter ([`Self::find_moved`])
+    ///   or a click in its bar ([`FindSettings`]).
+    fn find_layer(state: Entity<EditorState>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let editor = cx.entity().downgrade();
+        let (this, bar) = (editor.clone(), state.clone());
+        gpui::canvas(
+            move |_, window, cx| {
+                let theme = Theme::global(cx);
+                let highlight = &theme.highlight_theme;
+                let style = gpui_base::input::InputEditorStyle {
+                    foreground: theme.foreground,
+                    muted_foreground: theme.muted_foreground,
+                    background: theme::app_bg(),
+                    border: theme.border,
+                    selection: gpui::transparent_black(),
+                    caret: theme.caret,
+                    highlight_styles: highlight.clone(),
+                    editor_invisible: highlight.style.editor_invisible,
+                    editor_active_line: highlight.style.editor_active_line,
+                    editor_gutter_background: highlight.style.editor_gutter_background,
+                    ..Default::default()
+                };
+                state.update(cx, |state, _| state.set_editor_style(style));
+                let to = editor.update(cx, |this, cx| this.reveal_match(state.read(cx)));
+                if let Ok(Some(x)) = to {
+                    // After this frame: a change during it isn't drawn.
+                    window.defer(cx, move |_, cx| {
+                        state.update(cx, |state, cx| {
+                            let y = state.scroll_y_f64();
+                            state.set_scroll_offset(gpui::point(-x, px(y as f32)), cx);
+                            state.set_scroll_y_f64(y, cx);
+                        })
+                    });
+                }
+            },
+            // The bar keeps the mouse from what's behind it, so listen to the
+            // window. Before the bar's buttons, which then move the match.
+            move |bounds, _, window, _| {
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                    let in_bar = event.button == gpui::MouseButton::Left
+                        && bounds.contains(&event.position)
+                        && event.position.y < bar.read(cx).input_bounds().top();
+                    if phase == gpui::DispatchPhase::Capture && in_bar {
+                        let settings = find_settings(bar.read(cx));
+                        this.update(cx, |this, _| this.find_clicked = Some(settings))
+                            .ok();
+                        // Only for what the click itself does, not a later
+                        // blink of the cursor. The first runs before the
+                        // editor's change is seen, the second after.
+                        let this = this.clone();
+                        cx.defer(move |cx| {
+                            cx.defer(move |cx| {
+                                this.update(cx, |this, _| this.find_clicked = None).ok();
+                            })
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_match_is_scrolled_to_whole() {
+        let reveal = |found: std::ops::Range<f32>, scrolled: f32| {
+            reveal_sideways(px(found.start)..px(found.end), px(scrolled), px(400.))
+                .map(|x| x / px(1.))
+        };
+        assert_eq!(reveal(10.0..50., 0.), None);
+        assert_eq!(reveal(500.0..550., 300.), None);
+        // Off to the right, and cut off there.
+        assert_eq!(reveal(900.0..950., 0.), Some(590.));
+        assert_eq!(reveal(380.0..420., 0.), Some(60.));
+        // Off to the left: back to the line's start if it shows from there.
+        assert_eq!(reveal(100.0..150., 500.), Some(0.));
+        assert_eq!(reveal(480.0..520., 500.), Some(160.));
+        // It only just fits: the room beside it gives way, not its ends.
+        assert_eq!(reveal(1000.0..1390., 0.), Some(995.));
+        assert_eq!(reveal(1000.0..1400., 0.), Some(1000.));
+        // Too wide to show whole: from its start.
+        assert_eq!(reveal(1000.0..1900., 0.), Some(1000.));
+    }
 
     #[test]
     fn captures_get_the_editors_names() {

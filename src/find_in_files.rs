@@ -804,7 +804,7 @@ impl FindPanel {
                             (
                                 r.clone(),
                                 HighlightStyle {
-                                    background_color: Some(theme::terminal_find_match()),
+                                    background_color: Some(theme::find_match()),
                                     color: Some(theme::text()),
                                     ..Default::default()
                                 },

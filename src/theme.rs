@@ -112,10 +112,24 @@ pub fn terminal_cursor() -> Hsla {
 pub fn terminal_selection() -> Hsla {
     hex(0x3a4250)
 }
-/// A match of the terminal's find, and the one it's on.
-pub fn terminal_find_match() -> Hsla {
+/// A match of a find, in a terminal, a file or many, and the one the
+/// terminal's is on.
+pub fn find_match() -> Hsla {
     hex(0x5c4a1e)
 }
 pub fn terminal_find_current() -> Hsla {
     hex(0xa86b12)
+}
+/// The match a file's find is on, and its text. Brighter than the
+/// terminal's, with dark text, as syntax colours can't be read on it.
+pub fn editor_find_current() -> Hsla {
+    yellow()
+}
+pub fn editor_find_current_text() -> Hsla {
+    app_bg()
+}
+/// The selection while a file's find is open: over the matches, so it lets
+/// them through. On plain text it looks as [`terminal_selection`] does.
+pub fn editor_find_selection() -> Hsla {
+    rgba(0x90a9ce4d).into()
 }

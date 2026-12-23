@@ -2436,7 +2436,7 @@ fn prepare_frame(
             bg = Some(if current {
                 theme::terminal_find_current()
             } else {
-                theme::terminal_find_match()
+                theme::find_match()
             });
         }
         if selection.is_some_and(|range| range.contains(indexed.point)) {

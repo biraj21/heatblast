@@ -925,7 +925,6 @@ async fn big_files_wait_behind_show_diff(cx: &mut TestAppContext) {
                     .iter()
                     .map(|row| match row {
                         Row::File(_) => 'F',
-                        Row::FileRest(_) => 'f',
                         Row::Note(_) => 'N',
                         Row::Hunk(..) => 'H',
                         Row::Line(..) => 'L',
@@ -938,7 +937,7 @@ async fn big_files_wait_behind_show_diff(cx: &mut TestAppContext) {
     };
     wait_for(&mut cx, "the diff", |cx| rows(cx).is_some());
     // The big file is counted but not drawn; the small one is.
-    assert_eq!(rows(&mut cx).as_deref(), Some("FfNFfHL"));
+    assert_eq!(rows(&mut cx).as_deref(), Some("FNFHL"));
     workspace.read_with(&cx, |w, _| {
         let file = &w.sessions[&worktree].diff.files[0];
         assert!(file.collapsed);
@@ -952,7 +951,7 @@ async fn big_files_wait_behind_show_diff(cx: &mut TestAppContext) {
         rows(cx).is_some_and(|rows| rows.len() > 3000)
     });
     let rows = rows(&mut cx).unwrap();
-    assert!(rows.starts_with("FfHLLL") && rows.ends_with("FfHL"));
+    assert!(rows.starts_with("FHLLL") && rows.ends_with("FHL"));
 }
 
 #[gpui::test]
@@ -3765,6 +3764,7 @@ fn bench_huge_diff() {
         gpui_platform::current_headless_renderer,
     );
     cx.allow_parking();
+    cx.update(crate::init);
     let window = cx
         .open_window(size(px(1600.), px(1000.)), move |window, cx| {
             cx.new(|cx| Workspace::new(config_path, window, cx))
@@ -3890,7 +3890,10 @@ fn bench_huge_diff() {
             w.sessions[&worktree]
                 .diff
                 .scroll
-                .scroll_to_item_strict(row, ScrollStrategy::Top)
+                .scroll_to(gpui::ListOffset {
+                    item_ix: row,
+                    offset_in_item: px(0.),
+                })
         });
         frames.push(draw(&mut cx));
     }
@@ -4136,8 +4139,10 @@ fn diff_header_and_delete_screenshots() {
         update(&mut cx, &mut |w, _, cx| {
             let local = &w.sessions[&wt].local;
             let row = local.file_rows[local.staged + 1];
-            let handle = local.scroll.0.borrow().base_handle.clone();
-            handle.set_offset(gpui::point(px(0.), px(-20. * (row as f32 + 9.5))));
+            local.scroll.scroll_to(gpui::ListOffset {
+                item_ix: row + 8,
+                offset_in_item: px(10.),
+            });
             cx.notify();
         });
         shoot(&mut cx, "diff-header-scrolled");
@@ -4787,8 +4792,7 @@ fn a_partial_file_keeps_its_section_when_scrolling_and_review_errors_stay_local(
         file: path,
         staged: false,
         row: 0,
-        within: px(0.),
-        row_height: px(20.),
+        top: gpui::ListOffset::default(),
     };
     assert_eq!(anchored_file(&session.local, &anchor), Some(1));
     anchor.staged = true;
@@ -6271,27 +6275,135 @@ async fn the_delete_dialog_waits_for_the_one_open(cx: &mut TestAppContext) {
 fn file_headers_stay_while_their_file_is_read() {
     let mut files: Vec<_> = ["a", "b", "c"].map(FileDiff::named).into();
     for file in &mut files {
-        // One more row each: File, FileRest, Note.
+        // One more row each: File, Note.
         file.binary = true;
     }
-    // Rows: heading, a (1-3), heading, b (5-7), c (8-10).
+    // Rows: heading, a (1-2), heading, b (4-5), c (6-7).
     let built = build_rows(&files, Some(1));
-    assert_eq!(built.file_rows, [1, 5, 8]);
-    let places = |top: f32| {
-        let visible = (top / 20.) as usize..built.rows.len().min((top / 20.) as usize + 6);
-        header_places(&built.rows, &built.file_rows, visible, px(top), px(20.))
-            .into_iter()
-            .map(|(f, y)| (f, y / px(1.)))
-            .collect::<Vec<_>>()
+    assert_eq!(built.file_rows, [1, 4, 6]);
+    // The notes wrap to different heights, as long lines do.
+    let heights = [20., 40., 60., 20., 40., 20., 40., 20.];
+    let top_of = |row: usize| heights[..row].iter().sum::<f32>();
+    let places = |scrolled: f32| {
+        let first = (0..heights.len()).rfind(|&row| top_of(row) <= scrolled);
+        header_places(
+            &built.rows,
+            &built.file_rows,
+            first.unwrap(),
+            px(120.),
+            |row| Some(px(top_of(row) - scrolled)),
+        )
+        .into_iter()
+        .map(|(f, y)| (f, y / px(1.)))
+        .collect::<Vec<_>>()
     };
-    assert_eq!(places(0.), [(0, 20.), (1, 100.)]);
+    assert_eq!(places(0.), [(0, 20.)]);
     // Scrolled past its first row, a's header stays at the top.
-    assert_eq!(places(30.), [(0, 30.), (1, 100.)]);
-    // The heading at 80 pushes it out: it ends there, not below.
-    assert_eq!(places(60.), [(0, 40.), (1, 100.), (2, 160.)]);
-    // The last file has nothing after it to be pushed by but the end.
-    assert_eq!(places(180.), [(2, 180.)]);
-    assert!(header_places(&[], &[], 0..0, px(0.), px(20.)).is_empty());
+    assert_eq!(places(30.), [(0, 0.), (1, 110.)]);
+    assert_eq!(places(70.), [(0, 0.), (1, 70.)]);
+    // The heading at 120 pushes it out: it ends there, not below.
+    assert_eq!(places(100.), [(0, -20.), (1, 40.), (2, 100.)]);
+    // The last file has nothing after it to be pushed by.
+    assert_eq!(places(245.), [(2, 0.)]);
+    // Rows further down aren't measured yet: the header just stays.
+    let unmeasured = header_places(&built.rows, &built.file_rows, 2, px(120.), |_| None);
+    assert_eq!(unmeasured, [(0, px(0.))]);
+    assert!(header_places(&[], &[], 0, px(120.), |_| None).is_empty());
+}
+
+/// Long lines in the diff wrap, so all of them can be read: scrolling
+/// sideways stopped short of their end, or didn't move at all. A reload that
+/// adds lines above keeps the line being read where it is.
+#[gpui::test]
+async fn long_diff_lines_wrap_and_a_reload_keeps_the_place(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "wraps");
+    let lines = |from: usize| -> String {
+        (from..200)
+            .map(|i| match i % 2 {
+                0 => format!("short {i}\n"),
+                _ => format!("long {i} {}\n", "word ".repeat(70)),
+            })
+            .collect()
+    };
+    fs::write(wt.join("new.txt"), lines(100)).unwrap();
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(wt.clone(), window, cx);
+        w.open_review(&wt, Review::Local, None, window, cx);
+    });
+    let has_lines = |cx: &mut VisualTestContext, n: usize| {
+        workspace.read_with(cx, |w, _| {
+            let rows = &w.sessions[&wt].local.rows;
+            rows.iter().filter(|r| matches!(r, Row::Line(..))).count() == n
+        })
+    };
+    wait_for(&mut cx, "the diff", |cx| has_lines(cx, 100));
+    let row_of = |local: &DiffState, text: &str| {
+        local.rows.iter().position(|row| match row {
+            Row::Line(f, h, l) => local.files[*f].hunks[*h].lines[*l].text.starts_with(text),
+            _ => false,
+        })
+    };
+    workspace.read_with(&cx, |w, _| {
+        let local = &w.sessions[&wt].local;
+        let bounds = |text| {
+            let row = row_of(local, text).unwrap();
+            local.scroll.bounds_for_item(row).unwrap()
+        };
+        assert_eq!(bounds("short 100").size.height, DIFF_LINE_HEIGHT);
+        let long = bounds("long 101");
+        assert!(long.size.height >= DIFF_LINE_HEIGHT * 2., "{long:?}");
+        assert_eq!(long.size.width, local.scroll.viewport_bounds().size.width);
+    });
+
+    // Reading line 151, a little into it.
+    workspace.update(&mut cx, |w, cx| {
+        let local = &w.sessions[&wt].local;
+        local.scroll.scroll_to(gpui::ListOffset {
+            item_ix: row_of(local, "long 151").unwrap(),
+            offset_in_item: px(7.),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let header = cx.debug_bounds("diff-header-new.txt").unwrap();
+    fs::write(wt.join("new.txt"), lines(50)).unwrap();
+    workspace.update(&mut cx, |w, cx| w.load_diff(&wt, cx));
+    wait_for(&mut cx, "the reload", |cx| has_lines(cx, 150));
+    workspace.read_with(&cx, |w, _| {
+        let local = &w.sessions[&wt].local;
+        // The same row of the file, as before: lines added in it move it on.
+        let top = local.scroll.logical_scroll_top();
+        assert_eq!(top.item_ix, row_of(local, "long 101").unwrap());
+        assert_eq!(top.offset_in_item, px(7.));
+        let list_top = local.scroll.viewport_bounds().top();
+        assert_eq!(header.top(), list_top, "the header stays at the top");
+    });
+
+    // The row at the top gets shorter than it was scrolled into.
+    workspace.update(&mut cx, |w, cx| {
+        let local = &w.sessions[&wt].local;
+        let mut top = local.scroll.logical_scroll_top();
+        top.offset_in_item = px(35.);
+        local.scroll.scroll_to(top);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let shorter = lines(50).replace(&"word ".repeat(70), "");
+    fs::write(wt.join("new.txt"), shorter).unwrap();
+    workspace.update(&mut cx, |w, cx| w.load_diff(&wt, cx));
+    wait_for(&mut cx, "the shorter lines", |cx| {
+        workspace.read_with(cx, |w, _| {
+            let local = &w.sessions[&wt].local;
+            local.loaded && !local.files[0].hunks[0].lines[1].text.contains("word")
+        })
+    });
+    workspace.read_with(&cx, |w, _| {
+        let local = &w.sessions[&wt].local;
+        let row = row_of(local, "long 101").unwrap();
+        let shown = local.scroll.bounds_for_item(row).unwrap();
+        assert_eq!(shown.top(), local.scroll.viewport_bounds().top());
+    });
 }
 
 /// Open File, on a file's header in the diff, opens it in a tab; a deleted
@@ -6300,7 +6412,6 @@ fn file_headers_stay_while_their_file_is_read() {
 async fn a_file_opens_from_its_header_in_the_diff(cx: &mut TestAppContext) {
     let (dir, root) = repo();
     let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "headers");
-    // Wide enough to scroll sideways, which the headers don't.
     fs::write(wt.join("new.txt"), "wide ".repeat(75) + "\n").unwrap();
     fs::remove_file(wt.join("README.md")).unwrap();
     workspace.update_in(&mut cx, |w, window, cx| {
@@ -6324,19 +6435,10 @@ async fn a_file_opens_from_its_header_in_the_diff(cx: &mut TestAppContext) {
             Some(("new.txt".into(), false))
         );
     });
-    let before = cx.debug_bounds("open-file-new.txt").unwrap();
+    let button = cx.debug_bounds("open-file-new.txt").unwrap();
     let header = cx.debug_bounds("diff-header-new.txt").unwrap();
     assert_eq!(header.size.height, px(40.));
-    assert!(header.right() >= before.right());
-    workspace.update(&mut cx, |w, cx| {
-        let handle = w.sessions[&wt].local.scroll.0.borrow().base_handle.clone();
-        assert!(handle.max_offset().x > px(100.));
-        handle.set_offset(gpui::point(px(-100.), handle.offset().y));
-        cx.notify();
-    });
-    cx.run_until_parked();
-    let button = cx.debug_bounds("open-file-new.txt").unwrap();
-    assert_eq!(button, before, "moved with the lines");
+    assert!(header.right() >= button.right());
 
     cx.simulate_click(button.center(), gpui::Modifiers::none());
     cx.run_until_parked();
@@ -6959,4 +7061,190 @@ async fn a_diff_let_go_of_then_unreadable_doesnt_crash(cx: &mut TestAppContext) 
         local.reveal = Some(("README.md".into(), false));
         w.reveal_in_diff(&wt, Review::Local);
     });
+}
+
+/// Find in a file marked every match alike, so which one it was on couldn't
+/// be told.
+#[gpui::test]
+async fn find_in_a_file_marks_the_current_match(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "find");
+    fs::write(wt.join("find.txt"), "one two\none\ntwo one\n").unwrap();
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(wt.clone(), window, cx);
+        w.open_file(&wt, Path::new("find.txt"), window, cx);
+    });
+    let state = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, cx| match w.sessions[&wt].active_item() {
+            Some(Item::Editor(editor)) => editor.read(cx).state(),
+            _ => None,
+        })
+    };
+    wait_for(&mut cx, "the file", |cx| state(cx).is_some());
+    let state = state(&mut cx).unwrap();
+    let found = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| crate::editor::Found::of(state))
+    };
+    let matches_set = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, cx| match w.sessions[&wt].active_item() {
+            Some(Item::Editor(editor)) => editor.read(cx).matches_set(),
+            _ => panic!("no editor"),
+        })
+    };
+    assert_eq!(found(&mut cx), Default::default());
+    state.update(&mut cx, |s, cx| s.set_search_query("one", true, cx));
+    let first = found(&mut cx);
+    assert_eq!(*first.matches, [0..3, 8..11, 16..19]);
+    assert_eq!(first.current, Some(0..3));
+    assert_eq!(matches_set(&mut cx), 1);
+
+    // Next marks only the current one again, not all there are.
+    state.update(&mut cx, |s, cx| {
+        s.next_search_match(cx);
+        s.set_selections(vec![(17..18, false)], cx);
+    });
+    let second = found(&mut cx);
+    assert_eq!(second.current, Some(8..11));
+    assert_eq!(second.selected, vec![17..18; 1], "part of another match");
+    assert_eq!(matches_set(&mut cx), 1);
+    // The current match selected, as when Find opens on a word, is current.
+    state.update(&mut cx, |s, cx| s.set_selections(vec![(8..11, false)], cx));
+    assert!(found(&mut cx).selected.is_empty());
+    state.update(&mut cx, |s, cx| s.close_search(cx));
+    assert_eq!(found(&mut cx), Default::default());
+    assert_eq!(matches_set(&mut cx), 2);
+}
+
+/// Next to a match on a line that wasn't on screen left the file scrolled
+/// sideways as it was, with the match out of view.
+#[gpui::test]
+async fn find_scrolls_sideways_to_the_whole_match(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "sideways");
+    let gap = "filler\n".repeat(200);
+    let far = "x ".repeat(300);
+    // Near the start of a line; far along one; two far apart in one line.
+    let text = format!(
+        "needle\n{gap}{far}needle\n{gap}  needle\n{gap}needle {far}needle\n{gap}{far}only_one_of_these {far}\n"
+    );
+    fs::write(wt.join("find.txt"), text).unwrap();
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(wt.clone(), window, cx);
+        w.open_file(&wt, Path::new("find.txt"), window, cx);
+    });
+    let state = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, cx| match w.sessions[&wt].active_item() {
+            Some(Item::Editor(editor)) => editor.read(cx).state(),
+            _ => None,
+        })
+    };
+    wait_for(&mut cx, "the file", |cx| state(cx).is_some());
+    let state = state(&mut cx).unwrap();
+    state.update_in(&mut cx, |s, window, cx| s.focus(window, cx));
+    cx.run_until_parked();
+    cx.dispatch_action(gpui_component::input::Search);
+    cx.run_until_parked();
+    cx.simulate_input("needle");
+    cx.run_until_parked();
+    let check = |cx: &mut VisualTestContext, ix: usize, what: &str| {
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            let matcher = &s.search_session().matcher;
+            assert_eq!((matcher.current(), matcher.len()), (Some(ix), 5), "{what}");
+            let found = s.range_to_bounds(&matcher.matched_ranges()[ix]).unwrap();
+            let view = s.input_bounds();
+            assert!(
+                found.left() >= view.left() + s.line_number_width()
+                    && found.right() <= view.right(),
+                "{what}: {found:?} isn't in {view:?}"
+            );
+            -s.scroll_offset().x
+        })
+    };
+    assert_eq!(check(&mut cx, 0, "first"), px(0.));
+    for (ix, what) in [
+        (1, "far right"),
+        (2, "back left"),
+        (3, "left"),
+        (4, "same line"),
+    ] {
+        cx.simulate_keystrokes("enter");
+        let scrolled = check(&mut cx, ix, what);
+        assert_eq!(
+            scrolled > px(0.),
+            ix == 1 || ix == 4,
+            "{what}: {scrolled:?}"
+        );
+    }
+    for (ix, what) in [
+        (3, "same line, back"),
+        (2, "up"),
+        (1, "far, up"),
+        (0, "top"),
+    ] {
+        cx.simulate_keystrokes("shift-enter");
+        check(&mut cx, ix, what);
+    }
+    // Scrolled away by hand, it stays there until Find moves again.
+    state.update(&mut cx, |s, cx| {
+        s.set_scroll_offset(gpui::point(px(-300.), px(0.)), cx)
+    });
+    cx.run_until_parked();
+    let scrolled = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| -s.scroll_offset().x)
+    };
+    assert_eq!(scrolled(&mut cx), px(300.));
+    // Nor does a click in its field move it, though Next's button does.
+    let bar = state.read_with(&cx, |s, _| s.input_bounds());
+    let in_bar = |x| gpui::point(x, bar.top() - px(20.));
+    let field = in_bar(bar.left() + px(60.));
+    let next = in_bar(bar.right() - px(148.));
+    let none = gpui::Modifiers::none();
+    cx.simulate_click(field, none);
+    assert_eq!(scrolled(&mut cx), px(300.), "clicked the field");
+    cx.simulate_click(next, none);
+    assert!(check(&mut cx, 1, "clicked Next") > px(300.));
+
+    // With one match, Next has nowhere else to go, but still shows it.
+    state.update(&mut cx, |s, cx| {
+        s.set_search_query("only_one_of_these", true, cx);
+        s.set_scroll_offset(gpui::point(px(0.), px(0.)), cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_click(field, none);
+    assert_eq!(scrolled(&mut cx), px(0.));
+    cx.simulate_click(next, none);
+    assert!(scrolled(&mut cx) > px(0.), "the only match");
+    // Even with only its start cut off, where the library sees its end and
+    // leaves it. Nothing else in the bar does.
+    let cut_off = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            let found = s.search_session().matcher.matched_ranges()[0].clone();
+            let found = s.range_to_bounds(&found).unwrap();
+            s.input_bounds().left() + s.line_number_width() - found.left()
+        })
+    };
+    let away = scrolled(&mut cx) + cut_off(&mut cx).abs() + px(25.);
+    state.update(&mut cx, |s, cx| {
+        let y = s.scroll_y_f64();
+        s.set_scroll_offset(gpui::point(-away, px(y as f32)), cx);
+        s.set_scroll_y_f64(y, cx);
+    });
+    let was = cut_off(&mut cx);
+    assert!((was - px(25.)).abs() < px(1.), "{was:?}");
+    let replace = in_bar(bar.right() - px(204.));
+    let replacing =
+        |cx: &mut VisualTestContext| state.read_with(cx, |s, _| s.search_session().replace_mode);
+    cx.simulate_click(field, none);
+    assert_eq!(cut_off(&mut cx), was, "clicked the field");
+    for on in [true, false] {
+        cx.simulate_click(replace, none);
+        assert_eq!(cut_off(&mut cx), was, "clicked Replace's toggle");
+        assert_eq!(replacing(&mut cx), on);
+    }
+    cx.simulate_click(next, none);
+    assert!(cut_off(&mut cx) <= px(0.), "clicked Next");
 }

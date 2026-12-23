@@ -24,9 +24,9 @@ use futures::channel::oneshot;
 
 use gpui::{
     AnyElement, App, AppContext as _, AsyncWindowContext, ClickEvent, Context, CursorStyle,
-    DragMoveEvent, Entity, FocusHandle, Focusable, Hsla, ListHorizontalSizingBehavior, MouseButton,
-    PathPromptOptions, PromptLevel, ScrollStrategy, SharedString, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, actions, div, prelude::*, px, uniform_list,
+    DragMoveEvent, Entity, FocusHandle, Focusable, Hsla, MouseButton, PathPromptOptions,
+    PromptLevel, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle,
+    WeakEntity, Window, actions, div, prelude::*, px, uniform_list,
 };
 use gpui_component::Disableable as _;
 use gpui_component::Sizable as _;
@@ -448,7 +448,7 @@ impl DiffState {
         self.colors = Arc::default();
         self.rows = Rc::default();
         self.file_rows = Vec::new();
-        self.widest_row = None;
+        self.scroll.reset(0);
         self.loaded = false;
         // Colours on their way are for what was let go.
         self.generation += 1;
@@ -479,7 +479,7 @@ struct DiffState {
     loaded: bool,
     loading: bool,
     error: Option<SharedString>,
-    scroll: UniformListScrollHandle,
+    scroll: DiffScroll,
     base: Option<String>,
     /// Why the changes aren't since the base, when they can't be.
     problem: Option<String>,
@@ -495,8 +495,6 @@ struct DiffState {
     /// The file last picked in the panel, as in `reveal`: its header is
     /// marked, since one near the end can't be scrolled to the top.
     picked_file: Option<(PathBuf, bool)>,
-    /// The widest row, which sets how far the diff scrolls sideways.
-    widest_row: Option<usize>,
     /// A colour job is running, and another was asked for meanwhile.
     coloring: bool,
     color_again: bool,
@@ -505,39 +503,52 @@ struct DiffState {
     parked: Option<ScrollAnchor>,
 }
 
-/// Where the diff is scrolled to: a file, a row of it, and how far into
-/// that row, with the rows' height.
+/// Where the diff's list is scrolled to, and the heights of the rows drawn so
+/// far: a line too long for the window takes several rows' height.
+struct DiffScroll(gpui::ListState);
+
+impl Default for DiffScroll {
+    fn default() -> Self {
+        // Rows are measured this far past those on screen. The list can't
+        // scroll past what it has measured, so it's more than one swipe of
+        // the trackpad moves between two frames.
+        const AHEAD: gpui::Pixels = px(500.);
+        Self(gpui::ListState::new(0, gpui::ListAlignment::Top, AHEAD))
+    }
+}
+
+impl std::ops::Deref for DiffScroll {
+    type Target = gpui::ListState;
+    fn deref(&self) -> &gpui::ListState {
+        &self.0
+    }
+}
+
+/// Where the diff is scrolled to: a file and a row of it.
 struct ScrollAnchor {
     staged: bool,
     file: PathBuf,
     row: usize,
-    within: gpui::Pixels,
-    row_height: gpui::Pixels,
+    /// The row in the whole diff, and how far into it.
+    top: gpui::ListOffset,
 }
 
 /// Where the diff on screen is scrolled to, so a reload that adds or drops
 /// rows above keeps the same lines in view. None at the top.
 fn scroll_anchor(diff: &DiffState) -> Option<ScrollAnchor> {
-    let state = diff.scroll.0.borrow();
-    let size = state.last_item_size?;
+    let top = diff.scroll.logical_scroll_top();
     let rows = diff.rows.len();
-    if rows == 0 {
+    if rows == 0 || (top.item_ix == 0 && top.offset_in_item <= px(0.)) {
         return None;
     }
-    let row_height = size.contents.height / rows as f32;
-    let top = -state.base_handle.offset().y;
-    if row_height <= px(0.) || top <= px(0.) {
-        return None;
-    }
-    let ix = ((top / row_height).floor() as usize).min(rows - 1);
+    let ix = top.item_ix.min(rows - 1);
     let file = row_file(&diff.rows[ix]);
     let start = *diff.file_rows.get(file)?;
     Some(ScrollAnchor {
         staged: file < diff.staged,
         file: diff.files.get(file)?.path.clone(),
         row: ix.saturating_sub(start),
-        within: top - row_height * ix as f32,
-        row_height,
+        top,
     })
 }
 
@@ -555,29 +566,25 @@ fn anchored_file(diff: &DiffState, anchor: &ScrollAnchor) -> Option<usize> {
 }
 
 /// Scrolls the reloaded diff back to `anchor`'s file and row in it, as
-/// near as it still has. A file that's gone leaves the scroll as it was.
+/// near as it still has. With the file gone, to as many rows down.
 fn restore_anchor(diff: &DiffState, anchor: ScrollAnchor) {
-    let Some(file) = anchored_file(diff, &anchor) else {
-        return;
-    };
-    let start = diff.file_rows[file];
-    let end = diff
-        .file_rows
-        .get(file + 1)
-        .copied()
-        .unwrap_or(diff.rows.len());
-    let ix = (start + anchor.row).min(end.saturating_sub(1));
-    let state = diff.scroll.0.borrow();
-    let offset = state.base_handle.offset();
-    let y = anchor.row_height * ix as f32 + anchor.within;
-    state.base_handle.set_offset(gpui::point(offset.x, -y));
+    let mut top = anchor.top;
+    if let Some(file) = anchored_file(diff, &anchor) {
+        let start = diff.file_rows[file];
+        let end = diff
+            .file_rows
+            .get(file + 1)
+            .copied()
+            .unwrap_or(diff.rows.len());
+        top.item_ix = (start + anchor.row).min(end.saturating_sub(1));
+    }
+    diff.scroll.scroll_to(top);
 }
 
 /// The file a diff row belongs to.
 fn row_file(row: &Row) -> usize {
     match row {
         Row::File(f)
-        | Row::FileRest(f)
         | Row::Note(f)
         | Row::Hidden(f)
         | Row::Hunk(f, _)
@@ -591,10 +598,9 @@ fn row_file(row: &Row) -> usize {
 enum Row {
     /// The Changes tab's Staged or Changes heading, before its first file.
     Section(scm::Section, usize),
-    /// Room for a file's header, which is two rows tall, with
-    /// [`Self::FileRest`]. [`Workspace::render_file_headers`] draws it.
+    /// Room for a file's header, which [`Workspace::render_file_headers`]
+    /// draws.
     File(usize),
-    FileRest(usize),
     /// Why a file's lines aren't shown: binary, too large, or collapsed.
     Note(usize),
     Hunk(usize, usize),
@@ -1606,7 +1612,10 @@ impl Workspace {
         };
         diff.picked_file = Some((file, ix < diff.staged));
         if let Some(&row) = diff.file_rows.get(ix) {
-            diff.scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
+            diff.scroll.scroll_to(gpui::ListOffset {
+                item_ix: row,
+                offset_in_item: px(0.),
+            });
         }
         self.reveal_in_panel(worktree, review, ix);
     }
@@ -4695,9 +4704,6 @@ struct DiffRows {
     rows: Vec<Row>,
     /// The row where each file starts.
     file_rows: Vec<usize>,
-    /// The row drawn widest, which the list measures to know how far it
-    /// scrolls sideways.
-    widest: Option<usize>,
 }
 
 /// Puts newly read files in a review, keeping the reader's place. Returns
@@ -4717,7 +4723,7 @@ fn take_files(
     diff.staged = staged;
     diff.rows = Rc::new(rows.rows);
     diff.file_rows = rows.file_rows;
-    diff.widest_row = rows.widest;
+    diff.scroll.reset(diff.rows.len());
     diff.error = None;
     diff.generation += 1;
     let colour_later = colors.is_none();
@@ -4733,7 +4739,6 @@ fn take_files(
 fn build_rows(files: &[FileDiff], staged: Option<usize>) -> DiffRows {
     let mut rows = Vec::new();
     let mut file_rows = Vec::new();
-    let mut widest = (0, None);
     for (f, file) in files.iter().enumerate() {
         match staged {
             Some(staged) if f == 0 && staged > 0 => {
@@ -4744,7 +4749,6 @@ fn build_rows(files: &[FileDiff], staged: Option<usize>) -> DiffRows {
         }
         file_rows.push(rows.len());
         rows.push(Row::File(f));
-        rows.push(Row::FileRest(f));
         if file.binary
             || file.unread.is_some()
             || file.collapsed
@@ -4754,95 +4758,58 @@ fn build_rows(files: &[FileDiff], staged: Option<usize>) -> DiffRows {
         }
         for (h, hunk) in file.hunks.iter().enumerate() {
             rows.push(Row::Hunk(f, h));
-            for (l, line) in hunk.lines.iter().enumerate() {
-                let columns = display_columns(&line.text, line.cut);
-                if columns > widest.0 {
-                    widest = (columns, Some(rows.len()));
-                }
-                rows.push(Row::Line(f, h, l));
-            }
+            rows.extend((0..hunk.lines.len()).map(|l| Row::Line(f, h, l)));
         }
         if file.hidden_lines > 0 {
             rows.push(Row::Hidden(f));
         }
     }
-    DiffRows {
-        rows,
-        file_rows,
-        widest: widest.1,
-    }
+    DiffRows { rows, file_rows }
 }
 
-/// How many rows a file's header in the diff takes: a list's rows are all
-/// one height, and one isn't enough for a header to stand out.
-const HEADER_ROWS: f32 = 2.;
+/// How tall a line of the diff is. A long one wraps onto more of them.
+const DIFF_LINE_HEIGHT: gpui::Pixels = px(20.);
 
-/// Which files' headers to draw over the `visible` rows, and how far down
-/// the diff each goes, with it scrolled `top` down. A header is at its
-/// file's first row, until that scrolls off; then it stays at the top while
-/// the file is there, so what's being read is always named, and the next
-/// file (or the heading before it) pushes it out.
+/// How tall a file's header in the diff is: two lines, to stand out.
+const HEADER_HEIGHT: gpui::Pixels = px(40.);
+
+/// Which files' headers to draw over the diff, and how far down it each
+/// goes, with `first` the row at the top, `height` in view, and `row_top`
+/// how far down a row from there on is, if it's been measured. A header is
+/// at its file's first row, until that scrolls off; then it stays at the top
+/// while the file is there, so what's being read is always named, and the
+/// next file (or the heading before it) pushes it out.
 fn header_places(
     rows: &[Row],
     file_rows: &[usize],
-    visible: Range<usize>,
-    top: gpui::Pixels,
-    row_height: gpui::Pixels,
+    first: usize,
+    height: gpui::Pixels,
+    row_top: impl Fn(usize) -> Option<gpui::Pixels>,
 ) -> Vec<(usize, gpui::Pixels)> {
-    let Some(first) = rows.get(visible.start).map(row_file) else {
+    let Some(first_file) = rows.get(first).map(row_file) else {
         return Vec::new();
     };
     file_rows
         .iter()
         .enumerate()
-        .skip(first)
-        .take_while(|&(_, &start)| start < visible.end)
-        .map(|(f, &start)| {
+        .skip(first_file)
+        .map_while(|(f, &start)| {
+            let top = if start < first {
+                px(0.)
+            } else {
+                row_top(start).filter(|&top| top < height)?.max(px(0.))
+            };
             let end = match file_rows.get(f + 1) {
                 Some(&next) if matches!(rows[next - 1], Row::Section(..)) => next - 1,
                 Some(&next) => next,
-                None => rows.len(),
+                // Nothing after the last file pushes its header out.
+                None => return Some((f, top)),
             };
-            let lowest = row_height * (end as f32 - HEADER_ROWS);
-            (f, (row_height * start as f32).max(top.min(lowest)))
+            // An end not measured yet is well below what's in view.
+            let lowest = row_top(end).map(|end| end - HEADER_HEIGHT);
+            Some((f, lowest.map_or(top, |lowest| top.min(lowest))))
         })
         .collect()
-}
-
-/// Draws the files' headers over the diff's list. They aren't its rows, as
-/// those scroll sideways with long lines, which would take a header's name
-/// and buttons out of view.
-struct FileHeaders {
-    workspace: WeakEntity<Workspace>,
-    worktree: PathBuf,
-    review: Review,
-}
-
-impl gpui::UniformListDecoration for FileHeaders {
-    fn compute(
-        &self,
-        visible: Range<usize>,
-        bounds: gpui::Bounds<gpui::Pixels>,
-        scroll: gpui::Point<gpui::Pixels>,
-        row_height: gpui::Pixels,
-        _: usize,
-        _: &mut Window,
-        cx: &mut App,
-    ) -> AnyElement {
-        self.workspace
-            .update(cx, |this, cx| {
-                this.render_file_headers(
-                    &self.worktree,
-                    self.review,
-                    visible,
-                    scroll,
-                    bounds.size.width,
-                    row_height,
-                    cx,
-                )
-            })
-            .unwrap_or_else(|_| gpui::Empty.into_any_element())
-    }
 }
 
 /// `1.2 MB`, for files too big to show and folders to clean up.
@@ -5075,18 +5042,6 @@ const MAX_DRAWN_CHARS: usize = 400;
 
 /// How a tab is drawn in the diff.
 const TAB: &str = "    ";
-
-/// How many columns [`display_line`] draws `text` in.
-fn display_columns(text: &str, cut: bool) -> usize {
-    let mut columns = 0;
-    for (n, c) in text.chars().enumerate() {
-        if n == MAX_DRAWN_CHARS {
-            return columns + 1;
-        }
-        columns += if c == '\t' { TAB.len() } else { 1 };
-    }
-    columns + usize::from(cut)
-}
 
 /// A diff line as drawn: tabs as four spaces, cut short if very long (or
 /// already cut when it was read, `cut`), with `highlights` moved to match.
@@ -7050,34 +7005,29 @@ impl Workspace {
         }
 
         // Only the rows on screen are drawn: a big change has hundreds of
-        // thousands of lines.
+        // thousands of lines. Long ones wrap, so rows differ in height.
         let path = path.to_path_buf();
-        let headers = FileHeaders {
-            workspace: cx.entity().downgrade(),
-            worktree: path.clone(),
-            review,
-        };
-        let list = uniform_list(
-            match review {
-                Review::Local => "local-diff",
-                Review::Since => "diff",
-            },
-            diff.rows.len(),
-            cx.processor(move |this, range: Range<usize>, _window, cx| {
-                this.render_diff_rows(&path, review, range, cx)
+        let headers = self.file_headers(path.clone(), review, cx);
+        let keep_top_row = self.keep_top_row(path.clone(), review, cx);
+        let list = gpui::list(
+            diff.scroll.0.clone(),
+            cx.processor(move |this, ix: usize, _window, cx| {
+                this.render_diff_row(&path, review, ix, cx)
             }),
         )
-        .track_scroll(&diff.scroll)
-        .with_decoration(headers)
-        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-        // Measured from the widest line, not the first row (the room for a
-        // file's header), so long lines scroll into view instead of being clipped.
-        .with_width_from_item(diff.widest_row)
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .font_family(theme::MONO_FONT)
-        .text_xs();
+        .size_full();
+        // The font is set out here: a list doesn't pass its own on to its rows.
+        let list = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .font_family(theme::MONO_FONT)
+            .text_xs()
+            .child(keep_top_row)
+            .child(list)
+            .child(headers);
         div()
             .size_full()
             .flex()
@@ -7119,16 +7069,79 @@ impl Workspace {
         }
     }
 
+    /// Keeps some of the row at the top in view when it's got shorter: a
+    /// reload can shorten it, and a wider window unwraps it, and as far into
+    /// it as before is then past its end. Goes before the list, so it's laid
+    /// out in the right place to begin with.
+    fn keep_top_row(
+        &self,
+        worktree: PathBuf,
+        review: Review,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let workspace = cx.entity().downgrade();
+        gpui::canvas(
+            move |bounds, window, cx| {
+                let top = workspace.update(cx, |this, cx| {
+                    let scroll = &this.sessions.get(&worktree)?.review(review).scroll;
+                    let (scroll, top) = (scroll.0.clone(), scroll.logical_scroll_top());
+                    let within = top.offset_in_item > px(0.) && top.item_ix < scroll.item_count();
+                    within.then(|| {
+                        let row = this.render_diff_row(&worktree, review, top.item_ix, cx);
+                        (scroll, top, row)
+                    })
+                });
+                let Ok(Some((scroll, mut top, mut row))) = top else {
+                    return;
+                };
+                let room = gpui::size(
+                    gpui::AvailableSpace::Definite(bounds.size.width),
+                    gpui::AvailableSpace::MinContent,
+                );
+                let height = row.layout_as_root(room, window, cx).height;
+                if top.offset_in_item >= height {
+                    top.offset_in_item = (height - DIFF_LINE_HEIGHT).max(px(0.));
+                    scroll.scroll_to(top);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// Draws the headers of the files on screen over the diff's list, which
+    /// goes before this: where they go depends on how it was just laid out.
+    fn file_headers(
+        &self,
+        worktree: PathBuf,
+        review: Review,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let workspace = cx.entity().downgrade();
+        gpui::canvas(
+            move |bounds, window, cx| {
+                let mut headers = workspace
+                    .update(cx, |this, cx| {
+                        this.render_file_headers(&worktree, review, bounds.size, cx)
+                    })
+                    .unwrap_or_else(|_| gpui::Empty.into_any_element());
+                headers.layout_as_root(bounds.size.into(), window, cx);
+                headers.prepaint_at(bounds.origin, window, cx);
+                headers
+            },
+            |_, mut headers, window, cx| headers.paint(window, cx),
+        )
+        .absolute()
+        .inset_0()
+    }
+
     /// The headers of the files on screen, placed by [`header_places`].
-    #[allow(clippy::too_many_arguments)]
     fn render_file_headers(
         &self,
         worktree: &Path,
         review: Review,
-        visible: Range<usize>,
-        scroll: gpui::Point<gpui::Pixels>,
-        width: gpui::Pixels,
-        row_height: gpui::Pixels,
+        size: gpui::Size<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(session) = self.sessions.get(worktree) else {
@@ -7137,21 +7150,20 @@ impl Workspace {
         let diff = session.review(review);
         // Beside both sidebars in a small window, the name needs the room
         // more than the counts, which the panel has too.
-        let narrow = width < px(480.);
-        let places = header_places(&diff.rows, &diff.file_rows, visible, -scroll.y, row_height);
+        let narrow = size.width < px(480.);
+        let list_top = diff.scroll.viewport_bounds().top();
+        let places = header_places(
+            &diff.rows,
+            &diff.file_rows,
+            diff.scroll.logical_scroll_top().item_ix,
+            size.height,
+            |row| Some(diff.scroll.bounds_for_item(row)?.top() - list_top),
+        );
         div()
             .size_full()
             .children(places.into_iter().filter_map(|(f, y)| {
                 let header = self.render_file_header(worktree, session, review, f, narrow, cx)?;
-                Some(
-                    header
-                        .absolute()
-                        .top(y)
-                        // The list has moved this sideways with its lines.
-                        .left(-scroll.x)
-                        .w(width)
-                        .h(row_height * HEADER_ROWS),
-                )
+                Some(header.absolute().top(y).left_0().w_full().h(HEADER_HEIGHT))
             }))
             .into_any_element()
     }
@@ -7324,17 +7336,20 @@ impl Workspace {
         Some(header)
     }
 
-    fn render_diff_rows(
+    fn render_diff_row(
         &self,
         path: &Path,
         review: Review,
-        range: Range<usize>,
+        ix: usize,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> AnyElement {
         let Some(session) = self.sessions.get(path) else {
-            return Vec::new();
+            return gpui::Empty.into_any_element();
         };
         let diff = session.review(review);
+        let Some(row) = diff.rows.get(ix) else {
+            return gpui::Empty.into_any_element();
+        };
         // In the Changes tab, what can be done to a file or a hunk, by
         // where it is: staged or not.
         let local = review == Review::Local;
@@ -7364,319 +7379,316 @@ impl Workspace {
                 .text_color(theme::faint())
                 .child(n.map(|n| n.to_string()).unwrap_or_default())
         };
-        range
-            .filter_map(|ix| diff.rows.get(ix))
-            .map(|row| {
-                let base = div()
-                    .id(scm_panel::diff_row_id(diff, row))
-                    .h(px(20.))
-                    .flex()
-                    .items_center()
-                    .min_w_full()
-                    .whitespace_nowrap();
-                match row {
-                    Row::Section(section, _) => {
-                        let (title, count) = match section {
-                            scm::Section::Staged => ("Staged Changes", diff.staged),
-                            scm::Section::Unstaged => {
-                                ("Changes", diff.files.len().saturating_sub(diff.staged))
-                            }
+        let base = div()
+            .id(scm_panel::diff_row_id(diff, row))
+            .w_full()
+            .min_h(DIFF_LINE_HEIGHT)
+            .flex()
+            .items_center();
+        match row {
+            Row::Section(section, _) => {
+                let (title, count) = match section {
+                    scm::Section::Staged => ("Staged Changes", diff.staged),
+                    scm::Section::Unstaged => {
+                        ("Changes", diff.files.len().saturating_sub(diff.staged))
+                    }
+                };
+                let worktree = path.to_path_buf();
+                let actions: &[(&'static str, scm_panel::Verb)] = match section {
+                    scm::Section::Staged => &[("Unstage All", scm_panel::Verb::Unstage)],
+                    scm::Section::Unstaged => &[
+                        ("Discard All", scm_panel::Verb::Discard),
+                        ("Stage All", scm_panel::Verb::Stage),
+                    ],
+                };
+                let part = match section {
+                    scm::Section::Staged => scm_panel::Part::Staged,
+                    scm::Section::Unstaged => scm_panel::Part::Unstaged,
+                };
+                base.h(DIFF_LINE_HEIGHT)
+                    .px_3()
+                    .gap_2()
+                    .whitespace_nowrap()
+                    .bg(theme::sidebar_bg())
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .font_family(theme::UI_FONT)
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::muted())
+                            .child(format!("{title} · {}", plural(count, "file"))),
+                    )
+                    .children(actions.iter().enumerate().map(|(n, &(label, verb))| {
+                        let worktree = worktree.clone();
+                        let make = if verb == scm_panel::Verb::Discard {
+                            danger_button
+                        } else {
+                            button
                         };
+                        make(
+                            scm_panel::identity_id("section-action", (section, n)),
+                            label,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.act(&worktree, part, scm_panel::Target::All, verb, window, cx)
+                        }))
+                        .into_any_element()
+                    }))
+                    .into_any_element()
+            }
+            // `render_file_headers` draws over these.
+            Row::File(_) => base.h(HEADER_HEIGHT).into_any_element(),
+            Row::Note(f) => {
+                let file = &diff.files[*f];
+                let expanded = diff.expanded.contains(&file.path);
+                let opening = diff.loading && expanded;
+                let text = if file.binary {
+                    "Binary file, not shown".to_string()
+                } else if file.status == FileStatus::Staged {
+                    "Changed in what's staged or committed, but the file on disk is as \
+                             it was at the base"
+                        .to_string()
+                } else if let Some(diff::Unread::TooLarge(bytes)) = file.unread {
+                    format!("New file of {}, too big to show", file_size(bytes))
+                } else if expanded && !diff.loading && file.collapsed {
+                    "Expanded diff budget exhausted".to_string()
+                } else if let Some(diff::Unread::Later(bytes)) = file.unread {
+                    format!("New file of {}, not read yet", file_size(bytes))
+                } else if file.status == FileStatus::StagedRemoval && !file.collapsed {
+                    String::new()
+                } else {
+                    format!(
+                        "{} changed lines, not shown",
+                        file.additions + file.deletions
+                    )
+                };
+                let text = if file.status == FileStatus::StagedRemoval {
+                    let status = "Staged deletion · untracked file on disk";
+                    if text.is_empty() {
+                        status.to_string()
+                    } else {
+                        format!("{status} · {text}")
+                    }
+                } else {
+                    text
+                };
+                base.px_3()
+                    .gap_3()
+                    .text_color(theme::muted())
+                    .child(text)
+                    .when(file.collapsed && (!expanded || opening), |el| {
                         let worktree = path.to_path_buf();
-                        let actions: &[(&'static str, scm_panel::Verb)] = match section {
-                            scm::Section::Staged => &[("Unstage All", scm_panel::Verb::Unstage)],
-                            scm::Section::Unstaged => &[
-                                ("Discard All", scm_panel::Verb::Discard),
-                                ("Stage All", scm_panel::Verb::Stage),
-                            ],
-                        };
-                        let part = match section {
-                            scm::Section::Staged => scm_panel::Part::Staged,
-                            scm::Section::Unstaged => scm_panel::Part::Unstaged,
-                        };
-                        base.px_3()
-                            .gap_2()
-                            .bg(theme::sidebar_bg())
-                            .border_t_1()
-                            .border_color(theme::border())
-                            .font_family(theme::UI_FONT)
-                            .child(
-                                div()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::muted())
-                                    .child(format!("{title} · {}", plural(count, "file"))),
-                            )
-                            .children(actions.iter().enumerate().map(|(n, &(label, verb))| {
-                                let worktree = worktree.clone();
-                                let make = if verb == scm_panel::Verb::Discard {
-                                    danger_button
-                                } else {
-                                    button
-                                };
-                                make(
-                                    scm_panel::identity_id("section-action", (section, n)),
-                                    label,
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.act(
-                                        &worktree,
-                                        part,
-                                        scm_panel::Target::All,
-                                        verb,
-                                        window,
-                                        cx,
-                                    )
+                        let name = file.path.clone();
+                        el.child(if opening {
+                            div()
+                                .text_color(theme::faint())
+                                .child("Loading…")
+                                .into_any_element()
+                        } else {
+                            button(scm_panel::identity_id("show-diff", &name), "Show diff")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_file_diff(&worktree, review, name.clone(), cx)
                                 }))
                                 .into_any_element()
-                            }))
-                            .into_any_element()
-                    }
-                    // `render_file_headers` draws over these.
-                    Row::File(_) | Row::FileRest(_) => base.into_any_element(),
-                    Row::Note(f) => {
-                        let file = &diff.files[*f];
-                        let expanded = diff.expanded.contains(&file.path);
-                        let opening = diff.loading && expanded;
-                        let text = if file.binary {
-                            "Binary file, not shown".to_string()
-                        } else if file.status == FileStatus::Staged {
-                            "Changed in what's staged or committed, but the file on disk is as \
-                             it was at the base"
-                                .to_string()
-                        } else if let Some(diff::Unread::TooLarge(bytes)) = file.unread {
-                            format!("New file of {}, too big to show", file_size(bytes))
-                        } else if expanded && !diff.loading && file.collapsed {
-                            "Expanded diff budget exhausted".to_string()
-                        } else if let Some(diff::Unread::Later(bytes)) = file.unread {
-                            format!("New file of {}, not read yet", file_size(bytes))
-                        } else if file.status == FileStatus::StagedRemoval && !file.collapsed {
-                            String::new()
+                        })
+                    })
+                    .into_any_element()
+            }
+            Row::Hidden(f) => base
+                .px_3()
+                .text_color(theme::muted())
+                .child(format!(
+                    "{} more lines not shown",
+                    diff.files[*f].hidden_lines
+                ))
+                .into_any_element(),
+            Row::Hunk(f, h) => {
+                let file = &diff.files[*f];
+                // What it is, not where: a reload moves it about.
+                let id = scm_panel::HunkId::at(diff, *f, *h);
+                let verbs: &[(&'static str, scm::HunkAction)] =
+                    if !local || pending(*f) || !scm::hunks_allowed(file) || id.is_none() {
+                        &[]
+                    } else if section(*f) == scm::Section::Staged {
+                        &[("Unstage", scm::HunkAction::Unstage)]
+                    } else {
+                        &[
+                            ("Discard", scm::HunkAction::Discard),
+                            ("Stage", scm::HunkAction::Stage),
+                        ]
+                    };
+                // With lines picked, the buttons take only those.
+                let picked = session
+                    .scm
+                    .picked_in(diff, *f, *h)
+                    .map_or(0, |p| p.lines.len());
+                let what = match picked {
+                    0 => "Hunk".to_string(),
+                    n => plural(n, "Line"),
+                };
+                base.h(DIFF_LINE_HEIGHT)
+                    .px_3()
+                    .gap_2()
+                    .whitespace_nowrap()
+                    .bg(theme::hunk_bg())
+                    .text_color(theme::accent().opacity(0.8))
+                    // Cut short if long, so the buttons stay in view.
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(display_text(&file.hunks[*h].header)),
+                    )
+                    .children(verbs.iter().enumerate().map(|(n, &(verb, action))| {
+                        let (worktree, id) = (path.to_path_buf(), id.clone());
+                        let make = if action == scm::HunkAction::Discard {
+                            danger_button
                         } else {
-                            format!(
-                                "{} changed lines, not shown",
-                                file.additions + file.deletions
-                            )
+                            button
                         };
-                        let text = if file.status == FileStatus::StagedRemoval {
-                            let status = "Staged deletion · untracked file on disk";
-                            if text.is_empty() {
-                                status.to_string()
-                            } else {
-                                format!("{status} · {text}")
-                            }
-                        } else {
-                            text
-                        };
-                        base.px_3()
-                            .gap_3()
-                            .text_color(theme::muted())
-                            .child(text)
-                            .when(file.collapsed && (!expanded || opening), |el| {
-                                let worktree = path.to_path_buf();
-                                let name = file.path.clone();
-                                el.child(if opening {
-                                    div()
-                                        .text_color(theme::faint())
-                                        .child("Loading…")
-                                        .into_any_element()
-                                } else {
-                                    button(scm_panel::identity_id("show-diff", &name), "Show diff")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_file_diff(
-                                                &worktree,
-                                                review,
-                                                name.clone(),
-                                                cx,
-                                            )
-                                        }))
-                                        .into_any_element()
-                                })
-                            })
-                            .into_any_element()
-                    }
-                    Row::Hidden(f) => base
-                        .px_3()
-                        .text_color(theme::muted())
-                        .child(format!(
-                            "{} more lines not shown",
-                            diff.files[*f].hidden_lines
-                        ))
-                        .into_any_element(),
-                    Row::Hunk(f, h) => {
-                        let file = &diff.files[*f];
-                        // What it is, not where: a reload moves it about.
-                        let id = scm_panel::HunkId::at(diff, *f, *h);
-                        let verbs: &[(&'static str, scm::HunkAction)] =
-                            if !local || pending(*f) || !scm::hunks_allowed(file) || id.is_none() {
-                                &[]
-                            } else if section(*f) == scm::Section::Staged {
-                                &[("Unstage", scm::HunkAction::Unstage)]
-                            } else {
-                                &[
-                                    ("Discard", scm::HunkAction::Discard),
-                                    ("Stage", scm::HunkAction::Stage),
-                                ]
-                            };
-                        // With lines picked, the buttons take only those.
-                        let picked = session
-                            .scm
-                            .picked_in(diff, *f, *h)
-                            .map_or(0, |p| p.lines.len());
-                        let what = match picked {
-                            0 => "Hunk".to_string(),
-                            n => plural(n, "Line"),
-                        };
-                        base.px_3()
-                            .gap_2()
-                            .bg(theme::hunk_bg())
-                            .text_color(theme::accent().opacity(0.8))
-                            .child(display_text(&file.hunks[*h].header))
-                            .children(verbs.iter().enumerate().map(|(n, &(verb, action))| {
-                                let (worktree, id) = (path.to_path_buf(), id.clone());
-                                let make = if action == scm::HunkAction::Discard {
-                                    danger_button
-                                } else {
-                                    button
-                                };
-                                let element = scm_panel::identity_id("hunk-action", (&id, n));
-                                make(element, format!("{verb} {what}"))
-                                    .py_0()
-                                    .text_xs()
-                                    .font_family(theme::UI_FONT)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(id) = &id {
-                                            this.act_on_hunk(&worktree, id, action, window, cx)
-                                        }
-                                    }))
-                                    .into_any_element()
-                            }))
-                            .when(picked > 0, |el| {
-                                let worktree = path.to_path_buf();
-                                el.child(
-                                    button(scm_panel::identity_id("hunk-clear", &id), "Clear")
-                                        .py_0()
-                                        .text_xs()
-                                        .font_family(theme::UI_FONT)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.clear_picked(&worktree, cx)
-                                        })),
-                                )
-                            })
-                            .into_any_element()
-                    }
-                    Row::Line(f, h, l) => {
-                        let line = &diff.files[*f].hunks[*h].lines[*l];
-                        let (sign, bg, color, word_bg) = match line.kind {
-                            LineKind::Added => (
-                                "+",
-                                Some(theme::added_bg()),
-                                theme::text(),
-                                theme::added_word_bg(),
-                            ),
-                            LineKind::Removed => (
-                                "-",
-                                Some(theme::removed_bg()),
-                                theme::text(),
-                                theme::removed_word_bg(),
-                            ),
-                            LineKind::Context => (" ", None, theme::muted(), theme::hover()),
-                            LineKind::Note => (" ", None, theme::faint(), theme::hover()),
-                        };
-                        let syntax = diff
-                            .colors
-                            .get(*f)
-                            .and_then(Option::as_ref)
-                            .and_then(|hunks| hunks.get(*h)?.get(*l))
-                            .into_iter()
-                            .flatten()
-                            .map(|(range, ix)| {
-                                let mut style = highlight::style(*ix);
-                                // Unchanged lines stay quieter than changes.
-                                if line.kind == LineKind::Context {
-                                    style.fade_out = Some(0.3);
+                        let element = scm_panel::identity_id("hunk-action", (&id, n));
+                        make(element, format!("{verb} {what}"))
+                            .py_0()
+                            .text_xs()
+                            .font_family(theme::UI_FONT)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(id) = &id {
+                                    this.act_on_hunk(&worktree, id, action, window, cx)
                                 }
-                                (range.start as usize..range.end as usize, style)
-                            });
-                        let words = line.emphasis.iter().map(|range| {
-                            (
-                                range.clone(),
-                                gpui::HighlightStyle {
-                                    background_color: Some(word_bg),
-                                    ..Default::default()
-                                },
-                            )
-                        });
-                        let highlights: Vec<_> = gpui::combine_highlights(syntax, words).collect();
-                        let (text, highlights) = display_line(&line.text, line.cut, &highlights);
-                        // In the Changes tab a changed line can be picked,
-                        // to take it on its own: click, or Shift-click for
-                        // a range.
-                        let pickable = local
-                            && matches!(line.kind, LineKind::Added | LineKind::Removed)
-                            && !pending(*f)
-                            && scm::hunks_allowed(&diff.files[*f]);
-                        let picked = pickable
-                            && session
-                                .scm
-                                .picked_in(diff, *f, *h)
-                                .is_some_and(|p| p.lines.contains(l));
-                        let hunk = pickable
-                            .then(|| scm_panel::HunkId::at(diff, *f, *h))
-                            .flatten();
-                        let base = if let Some(hunk) = hunk {
-                            let (worktree, l) = (path.to_path_buf(), *l);
-                            base.cursor_pointer().on_click(cx.listener(
-                                move |this, event: &gpui::ClickEvent, _, cx| {
-                                    let range = event.modifiers().shift;
-                                    this.pick_line(&worktree, &hunk, l, range, cx)
-                                },
-                            ))
-                        } else {
-                            base
-                        };
-                        let sign_color = if picked {
+                            }))
+                            .into_any_element()
+                    }))
+                    .when(picked > 0, |el| {
+                        let worktree = path.to_path_buf();
+                        el.child(
+                            button(scm_panel::identity_id("hunk-clear", &id), "Clear")
+                                .py_0()
+                                .text_xs()
+                                .font_family(theme::UI_FONT)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.clear_picked(&worktree, cx)
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            }
+            Row::Line(f, h, l) => {
+                let line = &diff.files[*f].hunks[*h].lines[*l];
+                let (sign, bg, color, word_bg) = match line.kind {
+                    LineKind::Added => (
+                        "+",
+                        Some(theme::added_bg()),
+                        theme::text(),
+                        theme::added_word_bg(),
+                    ),
+                    LineKind::Removed => (
+                        "-",
+                        Some(theme::removed_bg()),
+                        theme::text(),
+                        theme::removed_word_bg(),
+                    ),
+                    LineKind::Context => (" ", None, theme::muted(), theme::hover()),
+                    LineKind::Note => (" ", None, theme::faint(), theme::hover()),
+                };
+                let syntax = diff
+                    .colors
+                    .get(*f)
+                    .and_then(Option::as_ref)
+                    .and_then(|hunks| hunks.get(*h)?.get(*l))
+                    .into_iter()
+                    .flatten()
+                    .map(|(range, ix)| {
+                        let mut style = highlight::style(*ix);
+                        // Unchanged lines stay quieter than changes.
+                        if line.kind == LineKind::Context {
+                            style.fade_out = Some(0.3);
+                        }
+                        (range.start as usize..range.end as usize, style)
+                    });
+                let words = line.emphasis.iter().map(|range| {
+                    (
+                        range.clone(),
+                        gpui::HighlightStyle {
+                            background_color: Some(word_bg),
+                            ..Default::default()
+                        },
+                    )
+                });
+                let highlights: Vec<_> = gpui::combine_highlights(syntax, words).collect();
+                let (text, highlights) = display_line(&line.text, line.cut, &highlights);
+                // In the Changes tab a changed line can be picked,
+                // to take it on its own: click, or Shift-click for
+                // a range.
+                let pickable = local
+                    && matches!(line.kind, LineKind::Added | LineKind::Removed)
+                    && !pending(*f)
+                    && scm::hunks_allowed(&diff.files[*f]);
+                let picked = pickable
+                    && session
+                        .scm
+                        .picked_in(diff, *f, *h)
+                        .is_some_and(|p| p.lines.contains(l));
+                let hunk = pickable
+                    .then(|| scm_panel::HunkId::at(diff, *f, *h))
+                    .flatten();
+                let base = if let Some(hunk) = hunk {
+                    let (worktree, l) = (path.to_path_buf(), *l);
+                    base.cursor_pointer().on_click(cx.listener(
+                        move |this, event: &gpui::ClickEvent, _, cx| {
+                            let range = event.modifiers().shift;
+                            this.pick_line(&worktree, &hunk, l, range, cx)
+                        },
+                    ))
+                } else {
+                    base
+                };
+                let sign_color = if picked {
+                    theme::accent()
+                } else {
+                    theme::faint()
+                };
+                let bg = if picked {
+                    Some(match line.kind {
+                        LineKind::Added => theme::added_word_bg(),
+                        _ => theme::removed_word_bg(),
+                    })
+                } else {
+                    bg
+                };
+                base.items_start()
+                    .line_height(DIFF_LINE_HEIGHT)
+                    .when_some(bg, |el, bg| el.bg(bg))
+                    // Every line has the bar's room, so a pick
+                    // doesn't move its text.
+                    .when(local, |el| {
+                        el.border_l_2().border_color(if picked {
                             theme::accent()
                         } else {
-                            theme::faint()
-                        };
-                        let bg = if picked {
-                            Some(match line.kind {
-                                LineKind::Added => theme::added_word_bg(),
-                                _ => theme::removed_word_bg(),
-                            })
-                        } else {
-                            bg
-                        };
-                        base.when_some(bg, |el, bg| el.bg(bg))
-                            // Every line has the bar's room, so a pick
-                            // doesn't move its text.
-                            .when(local, |el| {
-                                el.border_l_2().border_color(if picked {
-                                    theme::accent()
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                            })
-                            .child(number(line.old))
-                            .child(number(line.new))
-                            .child(
-                                div()
-                                    .w(px(16.))
-                                    .flex_none()
-                                    .text_color(sign_color)
-                                    .child(sign),
-                            )
-                            .child(
-                                div()
-                                    .pr_4()
-                                    .text_color(color)
-                                    .child(gpui::StyledText::new(text).with_highlights(highlights)),
-                            )
-                            .into_any_element()
-                    }
-                }
-            })
-            .collect()
+                            gpui::transparent_black()
+                        })
+                    })
+                    .child(number(line.old))
+                    .child(number(line.new))
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .flex_none()
+                            .text_color(sign_color)
+                            .child(sign),
+                    )
+                    .child(
+                        // Wrapped under itself, beside the numbers.
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .pr_4()
+                            .text_color(color)
+                            .child(gpui::StyledText::new(text).with_highlights(highlights)),
+                    )
+                    .into_any_element()
+            }
+        }
     }
 
     fn render_modal(&self, viewport_height: gpui::Pixels, cx: &mut Context<Self>) -> AnyElement {

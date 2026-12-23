@@ -19,6 +19,9 @@ futures = "0.3.34"
 gpui = "0.3.0"
 # The code editor. Zed's own editor is GPL, so this, built on the same GPUI.
 gpui-component = { version = "1.0.0", default-features = false, features = ["gpui-pre", "tree-sitter"] }
+# gpui-component's own base, for the one type it doesn't pass on: the editor's
+# colours, to draw Find's matches in ours.
+gpui-base = { version = "1.0.0", default-features = false }
 # An image's size in pixels, for the image viewer. GPUI already uses it,
 # with its decoders.
 image = { version = "0.25.10", default-features = false }

@@ -7,6 +7,7 @@
 #
 # It builds the code as it is on disk, committed or not; it doesn't pull.
 # HEATBLAST_INSTALL_DIR installs somewhere else, such as ~/Applications.
+# HEATBLAST_PROFILE=release builds it as a release is, slower to build.
 #
 # If Heatblast is running, it keeps running: the new copy goes in beside it,
 # and opening Heatblast again starts the new one. It's never quit for you,
@@ -63,8 +64,9 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# The release build, bundled and signed ad hoc for this Mac.
-HEATBLAST_BUNDLE_PATH="$new" scripts/bundle-macos.sh > /dev/null
+# Bundled and signed ad hoc for this Mac. The `local` profile is much
+# quicker to build than `release`, which HEATBLAST_PROFILE=release gives.
+HEATBLAST_PROFILE=${HEATBLAST_PROFILE:-local} HEATBLAST_BUNDLE_PATH="$new" scripts/bundle-macos.sh > /dev/null
 
 # Copy beside the old one, then swap, so there's never a half-copied app.
 if [[ -e $dest ]]; then mv "$dest" "$old"; fi

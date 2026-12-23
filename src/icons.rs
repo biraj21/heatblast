@@ -59,6 +59,7 @@ icons! {
     RefreshCw => "refresh-cw",
     Search => "search",
     Settings => "settings",
+    Star => "star",
     Trash => "trash",
     Undo2 => "undo-2",
     WholeWord => "whole-word",

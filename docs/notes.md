@@ -37,7 +37,7 @@ scripts/install-macos.sh                        # build it into /Applications an
 
 [release.md](release.md) covers signing and notarizing the app for other Macs.
 
-1. Click **+** next to PROJECTS and pick a repo, or any worktree of one. Projects are grouped by GitHub owner, from their remote `origin`, under a line with the owner's picture and name, so work and personal ones tell apart at a glance. Those that aren't on GitHub come last; when none are, there are no groups.
+1. Click **Add project** in the welcome, which shows how Heatblast works whenever no worktree is selected, or **+** next to PROJECTS, and pick a repo, or any worktree of one. Projects are grouped by GitHub owner, from their remote `origin`, under a line with the owner's picture and name, so work and personal ones tell apart at a glance. Those that aren't on GitHub come last; when none are, there are no groups.
 2. Hover a project's name: its **+** makes a new worktree and its gear opens its settings. There you see the patterns in the project's `.worktreeinclude`, with a button to create or edit it, and list files to symlink. You can also pick the base branch there, from the same dropdown as a new worktree's start; **Use Detected** goes back to the detected one.
 3. Click the project's **+** (or Cmd-N) and type a branch name. A new branch starts from the branch chosen under **Start from**, a dropdown of the project's branches, most recently committed first, that you can type to search (Tab reaches it). The base branch is chosen to begin with. An existing branch is checked out as it is. The folder goes in your home folder, at `~/heatblast/workspaces/<repo>/<branch>` (a taken name gets a number, such as `feat-2`); worktrees made before this stay where they are. Linked files and the copies `.worktreeinclude` names are added, and a terminal opens.
 4. Run an agent in the terminal. The middle of the window is a row of tabs, as in VS Code or Zed: every terminal, open file and diff is a tab. **+** at the end of the row opens another terminal. Click a tab to show it, drag it to reorder, and close it with **×** or a middle-click.
@@ -197,6 +197,7 @@ Project (repo path, linked files, base branch)   saved to config.json
 | `safe_write.rs` | Writing a file whole: temporary file, sync, kept attributes, rename |
 | `preview.rs` | Images for the viewer, and what Markdown and SVG files render as |
 | `text.rs` | What counts as text: the binary sniff, the size limit, line endings, UTF-16 offsets, FNV-1a |
+| `workspace_welcome.rs` | The welcome shown while no worktree is selected |
 | `quit.rs` | Asking before every quit on macOS, through the app delegate |
 | `icons.rs` | Lucide icons for the UI, one list of names, and the asset source that serves them to GPUI and the editor. `assets/lucide/embedded.rs` is generated. |
 | `file_icons/` | Material file and folder icons and the rules that pick them. `assets/material-icons/embedded.rs` is generated. |
@@ -247,7 +248,7 @@ Ideas from other tools:
 
 Bundled data:
 - [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) 5.41.0 (MIT): file and folder icons and their rules. To update, download the extension from Open VSX and run `scripts/update-material-icons.py`, as its header says.
-- [Lucide](https://github.com/lucide-icons/lucide) 1.94.0 (ISC): the 34 icons in use, Heatblast's and the ones gpui-component draws, from its official release rather than gpui-component's copy, so the version and licence are upstream's and the UI doesn't depend on gpui-component. To update, or to add an icon, see `scripts/update-lucide-icons.py`.
+- [Lucide](https://github.com/lucide-icons/lucide) 1.94.0 (ISC): the 37 icons in use, Heatblast's and the ones gpui-component draws, from its official release rather than gpui-component's copy, so the version and licence are upstream's and the UI doesn't depend on gpui-component. To update, or to add an icon, see `scripts/update-lucide-icons.py`.
 
 To install the Metal Toolchain, run `xcodebuild -downloadComponent MetalToolchain`. macOS updates can remove it, as the 27.3 update did; reinstall it the same way. People who only run the finished app don't need it. [Shaders and `runtime_shaders`](#shaders-and-runtime_shaders) explains the difference.
 

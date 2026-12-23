@@ -6,18 +6,34 @@
 # domain you own, such as com.example.heatblast. HEATBLAST_BINARY bundles a
 # binary built some other way, such as a universal one, instead of building.
 # HEATBLAST_BUNDLE_PATH sets a separate output location for the installer.
+# HEATBLAST_PROFILE builds with another Cargo profile than `release`, and puts
+# the app in target/<profile>, so it never replaces a release.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 binary=${HEATBLAST_BINARY:-}
+profile=release
 if [[ -z $binary ]]; then
-    cargo build --release
-    binary=target/release/heatblast
+    profile=${HEATBLAST_PROFILE:-release}
+    # Where Cargo puts the binary: a folder named after the profile, but
+    # that `test` shares `dev`'s and `bench` shares `release`'s.
+    case $profile in
+        dev | test) built=debug ;;
+        bench) built=release ;;
+        *) built=$profile ;;
+    esac
+    cargo build --profile "$profile"
+    binary=target/$built/heatblast
+fi
+# Before the old app is deleted.
+if [[ ! -f $binary ]]; then
+    echo "There's no binary at $binary to bundle." >&2
+    exit 1
 fi
 
 version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 bundle_id=${HEATBLAST_BUNDLE_ID:-dev.heatblast.Heatblast}
-app=${HEATBLAST_BUNDLE_PATH:-target/release/Heatblast.app}
+app=${HEATBLAST_BUNDLE_PATH:-target/$profile/Heatblast.app}
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

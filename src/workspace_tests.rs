@@ -90,6 +90,109 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a.canonicalize().ok() == b.canonicalize().ok()
 }
 
+/// The first thing anyone sees: its button adds a project, and then one
+/// beside it leads on to a worktree.
+#[gpui::test]
+async fn the_welcome_leads_to_a_first_worktree(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    cx.run_until_parked();
+
+    let star = cx.debug_bounds("welcome-star").unwrap().center();
+    cx.simulate_click(star, gpui::Modifiers::none());
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/biraj21/heatblast")
+    );
+
+    // And from the keyboard: Tab to Add project, then to the star. A button
+    // is pressed when Enter comes up again.
+    let enter = |cx: &mut VisualTestContext| {
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        cx.run_until_parked();
+    };
+    cx.update(|_, cx| cx.open_url("about:blank"));
+    cx.simulate_keystrokes("tab tab");
+    enter(&mut cx);
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/biraj21/heatblast")
+    );
+    assert!(!cx.did_prompt_for_paths());
+    cx.simulate_keystrokes("shift-tab");
+    enter(&mut cx);
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+
+    let add = cx.debug_bounds("welcome-add-project").unwrap().center();
+    cx.simulate_click(add, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let picked = root.clone();
+    cx.simulate_path_prompt_response(move |_| Some(vec![picked]));
+    wait_for(&mut cx, "the project to load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects.first().is_some_and(|p| p.loaded))
+    });
+
+    let new = cx.debug_bounds("welcome-new-worktree").unwrap().center();
+    cx.simulate_click(new, gpui::Modifiers::none());
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |w, window, cx| {
+        assert!(matches!(w.modal, Some(Modal::NewWorktree { .. })));
+        w.close_modal(window, cx);
+    });
+    cx.run_until_parked();
+    // By keyboard too, ahead of the sidebar's rows.
+    cx.simulate_keystrokes("tab");
+    enter(&mut cx);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        assert!(matches!(w.modal, Some(Modal::NewWorktree { .. })));
+        w.close_modal(window, cx);
+        w.select(root, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("welcome").is_none());
+}
+
+/// Tab never goes to a button that can't be seen, and there's always one to
+/// see, even in the smallest window.
+#[gpui::test]
+async fn the_welcomes_buttons_fit_the_smallest_window(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    cx.simulate_resize(gpui::size(px(720.), px(420.)));
+    let fit = |cx: &mut VisualTestContext, buttons: &[&'static str]| {
+        cx.run_until_parked();
+        let welcome = cx.debug_bounds("welcome").unwrap();
+        assert!(welcome.bottom() <= px(420.), "{welcome:?}");
+        for button in buttons {
+            let bounds = cx.debug_bounds(button).unwrap();
+            assert!(
+                welcome.contains(&bounds.origin) && welcome.contains(&bounds.bottom_right()),
+                "{button}: {bounds:?} in {welcome:?}"
+            );
+        }
+    };
+    fit(&mut cx, &["welcome-add-project", "welcome-star"]);
+    workspace.update(&mut cx, |w, cx| {
+        w.insert_project(root, cx);
+        // With a long notice above it as well.
+        w.show_error("Git said something long.\n".repeat(20));
+    });
+    fit(
+        &mut cx,
+        &[
+            "welcome-new-worktree",
+            "welcome-add-project",
+            "welcome-star",
+        ],
+    );
+}
+
 #[gpui::test]
 async fn new_worktree_starts_where_chosen(cx: &mut TestAppContext) {
     let (dir, root) = repo();
@@ -1168,6 +1271,66 @@ async fn the_file_tree_shows_the_worktree_as_it_changes(cx: &mut TestAppContext)
     });
     assert_eq!(tab_kinds(&workspace, &worktree, &mut cx), "ESE");
     assert_eq!(saved(&mut cx), Panel::Changes);
+}
+
+/// A picture is centred in its tab, whatever its shape: a tall one was once
+/// given a box as tall as its shape asked for, past the bottom of the tab.
+#[gpui::test]
+async fn pictures_of_any_shape_stay_in_their_tab(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let svg = |width: u32, height: u32| {
+        format!("<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}'/>")
+    };
+    for (name, width, height) in [("tall", 108, 144), ("wide", 144, 18), ("huge", 900, 2400)] {
+        let png = crate::preview::test_png(width, height);
+        fs::write(root.join(format!("{name}.png")), png).unwrap();
+        fs::write(root.join(format!("{name}.svg")), svg(width, height)).unwrap();
+    }
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    for name in ["tall", "wide", "huge"] {
+        for kind in ["png", "svg"] {
+            let file = format!("{name}.{kind}");
+            let editor = workspace.update_in(&mut cx, |w, window, cx| {
+                w.select(main.clone(), window, cx);
+                w.open_file(&main, Path::new(&file), window, cx);
+                match w.sessions[&main].active_item() {
+                    Some(Item::Editor(editor)) => editor.clone(),
+                    _ => panic!("{file} should open in a tab"),
+                }
+            });
+            let id = if kind == "png" {
+                wait_for(&mut cx, &file, |cx| {
+                    editor.read_with(cx, |e, _| e.image_id()).is_some()
+                });
+                editor.read_with(&cx, |e, _| e.image_id().unwrap())
+            } else {
+                wait_for(&mut cx, &file, |cx| {
+                    editor.read_with(cx, |e, cx| e.text(cx)).is_some()
+                });
+                editor.update_in(&mut cx, |e, window, cx| {
+                    e.toggle_preview(&crate::editor::TogglePreview, window, cx)
+                });
+                let bytes = fs::read(root.join(&file)).unwrap();
+                gpui::Image::from_bytes(gpui::ImageFormat::Svg, bytes).id
+            };
+            wait_for(&mut cx, &file, |_| crate::preview::holds_image(id));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let frame = cx.debug_bounds("picture-frame").unwrap();
+            let picture = cx.debug_bounds("picture").unwrap();
+            assert!(
+                picture.top() >= frame.top() && picture.bottom() <= frame.bottom(),
+                "{file}: {picture:?} in {frame:?}"
+            );
+            assert_eq!(picture.center(), frame.center(), "{file}");
+        }
+    }
 }
 
 #[gpui::test]
@@ -3473,6 +3636,16 @@ fn screenshots() {
     });
     wait(&mut cx, 600);
     shoot(&mut cx, "2-editor-image");
+    // Small and tall, it's still in the middle.
+    let mark = sync.join("mark.png");
+    fs::copy("assets/logo/heatblast-mark.png", &mark).unwrap();
+    update(&mut cx, &mut |w, window, cx| {
+        w.open_file(&sync, Path::new("mark.png"), window, cx)
+    });
+    wait(&mut cx, 600);
+    shoot(&mut cx, "2-editor-image-small");
+    update(&mut cx, &mut |w, window, cx| w.close_active_tab(window, cx));
+    fs::remove_file(mark).unwrap();
 
     // The editor's search bar draws gpui-component's own icons, which only
     // appear if Heatblast's asset source serves them.
@@ -4265,6 +4438,60 @@ fn diff_header_and_delete_screenshots() {
         shoot(&mut cx, "settings-end");
         fs::remove_file(root.join(".worktreeinclude")).unwrap();
         update(&mut cx, &mut |w, window, cx| w.close_modal(window, cx));
+    }
+}
+
+/// What's shown with no worktree selected, in a usual and a small window.
+/// `cargo test welcome_screenshots -- --ignored`.
+#[test]
+#[ignore = "writes screenshots"]
+#[cfg(target_os = "macos")]
+fn welcome_screenshots() {
+    use gpui::{AppContext as _, HeadlessAppContext, size};
+
+    let out = std::env::var_os("HEATBLAST_SCREENSHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/screenshots"));
+    fs::create_dir_all(&out).unwrap();
+    let (dir, one) = repo();
+    let (_other, two) = repo();
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+        Arc::new(crate::icons::Assets),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx.update(crate::init);
+    for (name, width, height) in [("usual", 1280., 800.), ("small", 720., 420.)] {
+        let config_path = dir.path().join(format!("config-{name}.json"));
+        let window = cx
+            .open_window(size(px(width), px(height)), move |window, cx| {
+                cx.new(|cx| Workspace::new(config_path, window, cx))
+            })
+            .unwrap();
+        for (step, add) in [("empty", None), ("one", Some(&one)), ("two", Some(&two))] {
+            cx.update(|app| {
+                window
+                    .update(app, |w, _, cx| {
+                        if let Some(root) = add {
+                            w.insert_project(root.clone(), cx);
+                        }
+                    })
+                    .unwrap()
+            });
+            let until = Instant::now() + Duration::from_millis(600);
+            while Instant::now() < until {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            cx.update_window(window.into(), |_, window, _| window.refresh())
+                .unwrap();
+            cx.run_until_parked();
+            cx.capture_screenshot(window.into())
+                .unwrap()
+                .save(out.join(format!("welcome-{step}-{name}.png")))
+                .unwrap();
+        }
     }
 }
 

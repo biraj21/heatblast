@@ -13,6 +13,10 @@ its terminals: quit it yourself (⌘Q) and open it again to use the new build.
 `--no-open` skips opening it, and `HEATBLAST_INSTALL_DIR` installs somewhere
 else, such as `~/Applications`.
 
+It uses the `local` profile in `Cargo.toml`, which is much quicker to build
+than `release` and makes a somewhat bigger app. `HEATBLAST_PROFILE=release`
+installs exactly what a release would be.
+
 ## Build the app
 
 ```sh

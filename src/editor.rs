@@ -1212,24 +1212,33 @@ impl Render for FileEditor {
 /// on a dark ground, which most icons and screenshots read well on.
 fn picture(focus: &FocusHandle, image: ImageSource) -> gpui::AnyElement {
     div()
+        .debug_selector(|| "picture-frame".into())
+        .relative()
         .size_full()
         .track_focus(focus)
-        .p_6()
         .child(
-            img(image)
-                .size_full()
-                .object_fit(ObjectFit::ScaleDown)
-                // A file named like an image that isn't one, or is cut short.
-                .with_fallback(|| {
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(theme::muted())
-                        .child("Couldn't show this image: it may be damaged.")
-                        .into_any_element()
-                }),
+            // Both are placed, not laid out: otherwise GPUI gives the
+            // image's box the image's shape, as wide as the tab, and a tall
+            // one's reaches past the bottom, taking the image with it.
+            div().absolute().inset_6().child(
+                img(image)
+                    .debug_selector(|| "picture".into())
+                    .absolute()
+                    .size_full()
+                    .object_fit(ObjectFit::ScaleDown)
+                    // A file named like an image that isn't one, or is cut
+                    // short.
+                    .with_fallback(|| {
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(theme::muted())
+                            .child("Couldn't show this image: it may be damaged.")
+                            .into_any_element()
+                    }),
+            ),
         )
         .into_any_element()
 }

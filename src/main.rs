@@ -86,6 +86,8 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new(keys("o"), AddProject, None),
         KeyBinding::new(keys("n"), NewWorktree, None),
+        KeyBinding::new("tab", text_input::FocusNext, Some("Welcome")),
+        KeyBinding::new("shift-tab", text_input::FocusPrev, Some("Welcome")),
         // Ctrl-Shift-` (Ctrl-~), as in VS Code and Zed. Before Cmd-T, so the
         // menu shows Cmd-T: the last binding added is the one it names.
         KeyBinding::new("ctrl-~", NewTerminal, None),

@@ -97,3 +97,29 @@ gpui_platform = { version = "0.3.0", features = ["test-support", "font-kit"] }
 lto = true
 codegen-units = 1
 panic = "abort"
+
+# What `scripts/install-macos.sh` builds, for using Heatblast on this Mac
+# while working on it. After a small change it takes about 45 seconds, where
+# `release` takes nearly 4 minutes, for an app about a quarter bigger. What's
+# given to others is still built with `release`.
+[profile.local]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+
+# Only what a backtrace needs, files and lines, and nothing for the
+# dependencies: a clean build is faster and takes about half the disk.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# For a debugger, which needs the variables too: `cargo build --profile
+# debugging`.
+[profile.debugging]
+inherits = "dev"
+debug = true
+
+[profile.debugging.package."*"]
+debug = true

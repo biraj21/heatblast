@@ -6,6 +6,8 @@
 # - assets/logo/heatblast-logo.png: the logo on a transparent background,
 #   with the near-invisible specks a background remover leaves cleared.
 #   This is the one to use on the web and in the README.
+# - assets/logo/heatblast-mark.png: the same, trimmed and small, for the
+#   window's welcome.
 # - assets/logo/heatblast-icon.png: the 1024-point icon, the logo on a dark
 #   rounded square. macOS 26 puts an icon that isn't a rounded square into
 #   a grey one of its own, so the Dock icon is drawn on one.
@@ -27,6 +29,9 @@ magick "$source" -alpha on -channel A -fx 'a < 0.04 ? 0 : a' +channel \
 if [[ $source != assets/logo/heatblast-logo.png ]]; then
     cp "$work/clean.png" assets/logo/heatblast-logo.png
 fi
+
+magick "$work/clean.png" -trim +repage -filter Lanczos -resize x144 \
+    PNG32:assets/logo/heatblast-mark.png
 
 # The tile: Apple's 1024 grid puts an 824-point rounded square in the
 # middle, corners of about 185, with a soft shadow under it.
@@ -66,5 +71,6 @@ done
 iconutil -c icns "$set_dir" -o assets/macos/AppIcon.icns
 
 echo "assets/logo/heatblast-logo.png"
+echo "assets/logo/heatblast-mark.png"
 echo "assets/logo/heatblast-icon.png"
 echo "assets/macos/AppIcon.icns"

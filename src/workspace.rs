@@ -54,7 +54,7 @@ use crate::refresh::{self, Job};
 use crate::scm;
 use crate::shared_files::{self, ShareMode, SharedFile};
 use crate::terminal::{self, TerminalEvent, TerminalView};
-use crate::text_input::{TextInput, TextInputEvent};
+use crate::text_input::{FocusNext, FocusPrev, TextInput, TextInputEvent};
 use crate::theme;
 use crate::truncated;
 use crate::watch::{self, Change, FileWatcher, Places, WatchEvent};
@@ -5527,7 +5527,15 @@ impl Render for Workspace {
 
         div()
             .id("workspace")
-            .key_context("Workspace")
+            // Tab moves between the welcome's buttons. Anywhere else, it's for
+            // what has the keyboard: a terminal, an editor, a dialog.
+            .key_context(if self.selected.is_none() && self.modal.is_none() {
+                "Workspace Welcome"
+            } else {
+                "Workspace"
+            })
+            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &FocusPrev, window, cx| window.focus_prev(cx))
             .track_focus(&self.focus_handle)
             .size_full()
             .relative()
@@ -5660,26 +5668,13 @@ impl Workspace {
             .pb_2();
 
         if self.projects.is_empty() {
+            // The middle of the window says how to add one.
             list = list.child(
                 div()
                     .px_2()
                     .py_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .text_color(theme::muted())
-                    .child("Add a Git repository to get started.")
-                    .child(
-                        icon_button_tinted(
-                            "add-first",
-                            Icon::Plus,
-                            Some("Add project".into()),
-                            theme::accent(),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.add_project(&AddProject, window, cx)
-                        })),
-                    ),
+                    .text_color(theme::faint())
+                    .child("No projects yet."),
             );
         }
 
@@ -6512,11 +6507,6 @@ impl Workspace {
         });
 
         let Some(path) = self.selected.clone() else {
-            let hint = if self.projects.is_empty() {
-                "Add a project to see its worktrees."
-            } else {
-                "Pick a worktree on the left."
-            };
             return div()
                 .flex_1()
                 .min_w_0()
@@ -6532,15 +6522,7 @@ impl Workspace {
                         .child(self.sidebar_toggle(Edge::Right, cx)),
                 )
                 .children(notice)
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(theme::muted())
-                        .child(hint),
-                )
+                .child(self.render_welcome(cx))
                 .into_any_element();
         };
 
@@ -8122,6 +8104,9 @@ mod project_avatars;
 
 #[path = "workspace_settings.rs"]
 mod settings;
+
+#[path = "workspace_welcome.rs"]
+mod welcome;
 
 #[cfg(test)]
 #[path = "workspace_tests.rs"]

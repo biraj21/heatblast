@@ -3019,6 +3019,8 @@ fn remote_refs(
 
 /// Updates just the named tracking ref and checks it reached the advertised
 /// object. Git can exit successfully after rejecting a shallow ref update.
+/// Already there, as when several worktrees are made in a row, there's
+/// nothing to fetch, and a second trip to the remote is saved.
 fn fetch_ref(
     repo: &Path,
     remote: &str,
@@ -3026,6 +3028,12 @@ fn fetch_ref(
     expected: &str,
     deadline: Instant,
 ) -> std::result::Result<(), String> {
+    // The ref's own object, not the commit it leads to: a tag left there by
+    // another refspec isn't the branch, though it may name the same commit.
+    let current = run(repo, &["show-ref", "--verify", "--hash", &fetch.tracking]);
+    if current.is_ok_and(|oid| oid.trim() == expected) {
+        return Ok(());
+    }
     let refspec = fetch.refspec();
     // --refmap= because Git otherwise also applies every configured
     // refspec for the same source, even with a destination given here.
@@ -3134,12 +3142,12 @@ const UNCHECK: &str = "Or uncheck \"Fetch first\" to use what's already on this 
 ///   checked out tracking it, not shadowed by a new local branch.
 ///
 /// Only remote-tracking refs are written, each named in the fetch. The name
-/// is checked before anything goes over the network, the remote is asked
-/// once what it has, then fetched once, within one shared timeout. When
-/// asked to fetch and it can't, it's an error, not a quiet fallback to
-/// what's on this Mac: the person asked for the latest. The exception is a
-/// local branch whose remote branch is gone; it's still there to start
-/// from, and the note says so.
+/// is checked before anything goes over the network. The remote is asked
+/// once what it has, then fetched from only if that's news, all within one
+/// shared timeout. When asked to fetch and it can't, it's an error, not a
+/// quiet fallback to what's on this Mac: the person asked for the latest.
+/// The exception is a local branch whose remote branch is gone; it's still
+/// there to start from, and the note says so.
 pub fn fresh_start(repo: &Path, branch: &str, start: Option<&str>) -> Result<FreshStart> {
     check_branch_name(repo, branch)?;
     let deadline = Instant::now() + FETCH_TIMEOUT;
@@ -4580,6 +4588,44 @@ pub mod tests {
             .unwrap()
             .path;
         assert_eq!(head_of(&path, "HEAD"), head_of(&repo, "main"));
+    }
+
+    #[test]
+    fn fetch_first_fetches_only_what_the_remote_has_new() {
+        let (_dir, repo) = repo();
+        let clone = clone_of(&repo, "clone");
+        // Every fetch writes this file, and cloning doesn't.
+        let fetched = common_dir(&clone).unwrap().join("FETCH_HEAD");
+        assert!(!fetched.exists());
+
+        for start in ["origin/main", "main"] {
+            let fresh = fresh_start(&clone, "feat", Some(start)).unwrap();
+            assert_eq!(fresh.start, Some(head_of(&repo, "main")));
+            assert!(!fetched.exists(), "fetched {start} with nothing new");
+        }
+
+        empty_commit(&repo, "pushed by someone else");
+        let fresh = fresh_start(&clone, "feat", Some("origin/main")).unwrap();
+        assert_eq!(fresh.start, Some(head_of(&repo, "main")));
+        assert!(fetched.exists());
+    }
+
+    #[test]
+    fn fetch_first_replaces_a_tag_left_as_the_remote_branch() {
+        let (_dir, repo) = repo();
+        let clone = clone_of(&repo, "clone");
+        let tip = head_of(&repo, "main");
+        // A tag of the very commit the branch is at.
+        git(&clone, &["tag", "-a", "old", "-m", "old", "origin/main"]);
+        let tag = run(&clone, &["rev-parse", "refs/tags/old"]).unwrap();
+        assert_ne!(tag.trim(), tip);
+        let tracking = "refs/remotes/origin/main";
+        git(&clone, &["update-ref", tracking, tag.trim()]);
+
+        let fresh = fresh_start(&clone, "feat", Some("origin/main")).unwrap();
+        assert_eq!(fresh.start.as_deref(), Some(tip.as_str()));
+        let now = run(&clone, &["rev-parse", tracking]).unwrap();
+        assert_eq!(now.trim(), tip);
     }
 
     #[test]

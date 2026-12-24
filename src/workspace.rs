@@ -23,10 +23,10 @@ use futures::StreamExt as _;
 use futures::channel::oneshot;
 
 use gpui::{
-    AnyElement, App, AppContext as _, AsyncWindowContext, ClickEvent, Context, CursorStyle,
-    DragMoveEvent, Entity, FocusHandle, Focusable, Hsla, MouseButton, PathPromptOptions,
-    PromptLevel, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle,
-    WeakEntity, Window, actions, div, prelude::*, px, uniform_list,
+    AnyElement, App, AppContext as _, AsyncWindowContext, Context, CursorStyle, DragMoveEvent,
+    Entity, FocusHandle, Focusable, Hsla, PathPromptOptions, PromptLevel, ScrollStrategy,
+    SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, div,
+    prelude::*, px, uniform_list,
 };
 use gpui_component::Disableable as _;
 use gpui_component::Sizable as _;
@@ -40,7 +40,7 @@ use gpui_component::select::{Select, SelectEvent, SelectState};
 use crate::change_tree::{self, ChangeRow};
 use crate::config::{Config, Panel, ProjectConfig, Sidebar};
 use crate::diff::{self, FileDiff, FileStatus, LineKind};
-use crate::editor::{Disk, EditorEvent, FileEditor};
+use crate::editor::{EditorEvent, FileEditor};
 use crate::file_icons;
 use crate::file_ops;
 use crate::file_search::{FileList, FileSearch, FileSearchEvent};
@@ -1192,6 +1192,9 @@ impl Workspace {
         if self.config.layout.starred != current.layout.starred {
             self.starred_switched();
         }
+        if self.config.layout.tabs_in_sidebar() != current.layout.tabs_in_sidebar() {
+            self.tabs_moved();
+        }
         if self.config.font != current.font {
             self.font_changed();
         }
@@ -1379,6 +1382,9 @@ impl Workspace {
         let shown = match edge {
             Edge::Left => {
                 layout.left.open = !layout.left.open;
+                if layout.side_tabs {
+                    self.tabs_moved();
+                }
                 false
             }
             Edge::Right => {
@@ -5836,6 +5842,9 @@ impl Workspace {
                     ),
             )
             .child(list)
+            .when(self.config.layout.tabs_in_sidebar(), |el| {
+                el.child(self.render_side_tabs(cx))
+            })
             .child(self.render_settings_button(cx))
             // After the list, whose stuck headings would cover it.
             .child(edge_handle(Edge::Left))
@@ -6749,7 +6758,16 @@ impl Workspace {
             })
             .child(self.sidebar_toggle(Edge::Right, cx));
 
-        let tab_bar = self.render_tab_bar(&path, cx);
+        let tab_bar = if self.config.layout.tabs_in_sidebar() {
+            // Only the line under the heading.
+            div()
+                .h(px(1.))
+                .flex_none()
+                .bg(theme::border())
+                .into_any_element()
+        } else {
+            self.render_tab_bar(&path, cx)
+        };
         let body = self.render_active_item(&path, cx);
 
         div()
@@ -6782,253 +6800,6 @@ impl Workspace {
             })
             .children(notice)
             .child(div().flex_1().min_h_0().child(body))
-            .into_any_element()
-    }
-
-    /// One tab per terminal, open file and the diff, as in other editors:
-    /// click to show, middle-click or × to close, drag to reorder.
-    fn render_tab_bar(&self, path: &Path, cx: &mut Context<Self>) -> AnyElement {
-        let session = self.sessions.get(path);
-        let items = session.map(|s| s.items.clone()).unwrap_or_default();
-        let active = session.map_or(0, |s| s.active);
-        let changes = self.worktree(path).and_then(|w| w.changes());
-        // Files with the same name are told apart by their folder.
-        let names: Vec<String> = items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Editor(editor) => Some(editor.read(cx).name()),
-                _ => None,
-            })
-            .collect();
-
-        let mut tabs = Vec::with_capacity(items.len());
-        for (ix, item) in items.iter().enumerate() {
-            let is_active = ix == active;
-            let (marker, title, detail, faded, dirty): (
-                Option<AnyElement>,
-                SharedString,
-                Option<String>,
-                bool,
-                bool,
-            ) = match item {
-                Item::Terminal { view, number } => {
-                    let view = view.read(cx);
-                    let dot = if view.is_active() {
-                        Dot::Working
-                    } else {
-                        Dot::Idle
-                    };
-                    (
-                        Some(dot_element(dot).into_any_element()),
-                        view.title()
-                            .unwrap_or_else(|| format!("Terminal {number}").into()),
-                        None,
-                        false,
-                        false,
-                    )
-                }
-                Item::Editor(editor) => {
-                    let editor = editor.read(cx);
-                    let name = editor.name();
-                    let detail = (names.iter().filter(|n| **n == name).count() > 1)
-                        .then(|| tab_folder_hint(editor.path().parent().unwrap_or(path)));
-                    let marker = file_icons::file_icon(editor.path()).into_any_element();
-                    (
-                        Some(marker),
-                        name.into(),
-                        detail,
-                        editor.disk() == Disk::Deleted,
-                        editor.is_dirty(),
-                    )
-                }
-                Item::Local => {
-                    let n = self.sessions.get(path).map_or(0, |s| s.scm.changed_files);
-                    (
-                        Some(CHANGES_ICON.view(theme::yellow()).into_any_element()),
-                        match n {
-                            0 => "Changes".into(),
-                            n => format!("Changes ({n})").into(),
-                        },
-                        None,
-                        false,
-                        false,
-                    )
-                }
-                Item::Since => {
-                    let since = self
-                        .sessions
-                        .get(path)
-                        .map_or("the base", |s| s.diff.since())
-                        .to_string();
-                    (
-                        Some(CHANGES_ICON.view(theme::muted()).into_any_element()),
-                        match changes {
-                            Some(n) if n > 0 => format!("Since {since} ({n})").into(),
-                            _ => format!("Since {since}").into(),
-                        },
-                        None,
-                        false,
-                        false,
-                    )
-                }
-            };
-            let group: SharedString = format!("tab-{ix}").into();
-            let worktree = path.to_path_buf();
-            let dragged = DraggedTab {
-                worktree: worktree.clone(),
-                item: item.clone(),
-                title: title.clone(),
-            };
-            let (close_path, middle_path, click_path) =
-                (worktree.clone(), worktree.clone(), worktree.clone());
-            let (close_item, middle_item, click_item, drop_item) =
-                (item.clone(), item.clone(), item.clone(), item.clone());
-            tabs.push(
-                div()
-                    .id(("tab", ix))
-                    .debug_selector(|| format!("tab-{ix}"))
-                    .group(group.clone())
-                    .flex_none()
-                    .max_w(px(240.))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .pl_3()
-                    .pr_1()
-                    .border_r_1()
-                    .border_color(theme::border())
-                    .cursor_pointer()
-                    .when(is_active, |el| {
-                        el.bg(theme::app_bg()).text_color(theme::text())
-                    })
-                    .when(!is_active, |el| {
-                        el.text_color(theme::muted())
-                            .hover(|s| s.bg(theme::hover()))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_tab(&click_path, &click_item, window, cx)
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Middle,
-                        cx.listener(move |this, _, window, cx| {
-                            this.close_tab(&middle_path, &middle_item, window, cx)
-                        }),
-                    )
-                    .on_drag(dragged, |tab, _, _, cx| cx.new(|_| tab.clone()))
-                    .drag_over::<DraggedTab>(|style, _, _, _| style.bg(theme::selected()))
-                    .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
-                        this.drop_tab(dragged, &drop_item, cx)
-                    }))
-                    .children(marker)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .when(faded, |el| el.line_through().text_color(theme::faint()))
-                            .child(title),
-                    )
-                    .children(detail.map(|detail| {
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(theme::faint())
-                            .child(detail)
-                    }))
-                    .child(
-                        div()
-                            .id(("close-tab", ix))
-                            .group("tab-close")
-                            .flex_none()
-                            .size(px(18.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .hover(|s| s.bg(theme::selected()))
-                            // Unsaved: a dot that turns into × on hover. Both
-                            // are always laid out, one over the other, and
-                            // hover only changes which is visible. GPUI works
-                            // hover out separately to prepare and to paint, so
-                            // an × that hover showed could be painted
-                            // unprepared when the tab slides under the mouse,
-                            // which aborts the app.
-                            .when(dirty, |el| {
-                                let layer = || {
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                };
-                                el.relative()
-                                    .child(
-                                        layer()
-                                            .group_hover(group.clone(), |s| s.invisible())
-                                            .child(unsaved_dot()),
-                                    )
-                                    .child(
-                                        layer()
-                                            .invisible()
-                                            .group_hover(group.clone(), |s| s.visible())
-                                            .child(close_icon()),
-                                    )
-                            })
-                            .when(!dirty && !is_active, |el| {
-                                el.invisible().group_hover(group.clone(), |s| s.visible())
-                            })
-                            .when(!dirty, |el| el.child(close_icon()))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.close_tab(&close_path, &close_item, window, cx)
-                            })),
-                    ),
-            );
-        }
-
-        let new_terminal_path = path.to_path_buf();
-        let tab_scroll = session.map(|s| s.tab_scroll.clone()).unwrap_or_default();
-        div()
-            .h(px(34.))
-            .flex_none()
-            .flex()
-            .bg(theme::sidebar_bg())
-            .border_t_1()
-            .border_b_1()
-            .border_color(theme::border())
-            .text_sm()
-            .child(
-                div()
-                    .id("tabs")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .overflow_x_scroll()
-                    .track_scroll(&tab_scroll)
-                    .children(tabs),
-            )
-            .child(
-                div()
-                    .id("new-terminal")
-                    .group("new-terminal")
-                    .flex_none()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::hover()))
-                    .child(
-                        Icon::Plus
-                            .view(theme::muted())
-                            .group_hover("new-terminal", |s| s.text_color(theme::text())),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_terminal(&new_terminal_path, window, cx)
-                    })),
-            )
             .into_any_element()
     }
 
@@ -8342,6 +8113,9 @@ mod clean_up;
 
 #[path = "workspace_appearance.rs"]
 mod appearance;
+
+#[path = "workspace_tabs.rs"]
+mod tabs;
 
 #[path = "workspace_avatars.rs"]
 mod project_avatars;

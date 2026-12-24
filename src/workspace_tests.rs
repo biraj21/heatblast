@@ -5,10 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+use gpui::{MouseButton, TestAppContext, VisualTestContext, WindowHandle};
 
 use super::*;
 use crate::cleanup::{Group, Key};
+use crate::editor::Disk;
 use crate::git::tests::{git as run_git, repo};
 
 fn open(
@@ -4771,6 +4772,91 @@ fn theme_screenshots() {
             shoot(&mut cx, format!("{}-{name}", theme.name()));
         }
     }
+    // The tabs in the sidebar, then more of them than fit.
+    cx.update(|app| {
+        window
+            .update(app, |w, window, cx| {
+                w.modal = None;
+                w.pick_font(theme::MonoFont::JetbrainsMono, cx);
+                w.open_review(&path, Review::Local, None, window, cx);
+                w.open_file(&path, Path::new("session.rs"), window, cx);
+                w.open_terminal(&path, window, cx);
+                w.show_side_tabs(true, cx);
+            })
+            .unwrap()
+    });
+    settle(&mut cx);
+    for theme in [theme::Theme::HeatblastDark, theme::Theme::CatppuccinLatte] {
+        cx.update(|app| {
+            window
+                .update(app, |w, _, cx| w.pick_theme(theme, cx))
+                .unwrap()
+        });
+        shoot(&mut cx, format!("{}-side-tabs", theme.name()));
+    }
+    cx.update(|app| {
+        window
+            .update(app, |w, window, cx| {
+                for name in ["README.md", ".gitignore"] {
+                    w.open_file(&path, Path::new(name), window, cx);
+                }
+                for _ in 0..4 {
+                    w.open_terminal(&path, window, cx);
+                }
+            })
+            .unwrap()
+    });
+    settle(&mut cx);
+    shoot(&mut cx, "many-side-tabs".into());
+    // Files with the same name, in long folders.
+    cx.update(|app| {
+        window
+            .update(app, |w, window, cx| {
+                for folder in ["session-refresh-handlers", "password-reset-handlers"] {
+                    let folder = Path::new("authentication-components").join(folder);
+                    fs::create_dir_all(path.join(&folder)).unwrap();
+                    for name in ["index.ts", "a-long-component-name.test.tsx"] {
+                        fs::write(path.join(&folder).join(name), "text\n").unwrap();
+                        w.open_file(&path, &folder.join(name), window, cx);
+                    }
+                }
+            })
+            .unwrap()
+    });
+    settle(&mut cx);
+    shoot(&mut cx, "same-name-side-tabs".into());
+    // In the narrowest sidebar, with the pointer on the last one's folder.
+    cx.update(|app| {
+        window
+            .update(app, |w, _, cx| {
+                w.config.layout.left.width = Sidebar::MIN_WIDTH;
+                cx.notify();
+            })
+            .unwrap()
+    });
+    settle(&mut cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: gpui::point(px(130.), px(505.)),
+                pressed_button: None,
+                modifiers: gpui::Modifiers::none(),
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    for _ in 0..4 {
+        settle(&mut cx);
+        cx.advance_clock(Duration::from_millis(300));
+    }
+    shoot(&mut cx, "same-name-narrow".into());
+    cx.update(|app| {
+        window
+            .update(app, |w, _, cx| w.show_side_tabs(false, cx))
+            .unwrap()
+    });
+    shoot(&mut cx, "many-top-tabs".into());
     // A program that sets only the background, to each theme's text colour.
     for (theme, color) in [
         (theme::Theme::HeatblastLight, "#24272e"),
@@ -6623,6 +6709,254 @@ async fn quitting_never_hangs_on_a_repositorys_rules(cx: &mut TestAppContext) {
     let saved = Config::load(&config_path).unwrap();
     assert_eq!(saved.project(&root).unwrap().shared_files.len(), 2);
     drop(lock);
+}
+
+/// The tabs move to the left sidebar and back with a button. There they're
+/// a list, in room that's the same however many there are, and go across
+/// the top while that sidebar is hidden.
+#[gpui::test]
+async fn tabs_move_to_the_sidebar_and_back(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let names: Vec<String> = (0..20).map(|n| format!("file-{n}.txt")).collect();
+    for name in &names {
+        fs::write(root.join(name), "text\n").unwrap();
+    }
+    let config_path = dir.path().join("config.json");
+    let (window, mut cx) = open(cx, config_path.clone());
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+    let shown = |cx: &VisualTestContext| workspace.read_with(cx, |w, _| w.sessions[&main].active);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(main.clone(), window, cx);
+        for name in &names[..3] {
+            w.open_file(&main, Path::new(name), window, cx);
+        }
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("side-tabs").is_none(),
+        "on top to begin with"
+    );
+    assert_eq!(
+        cx.debug_bounds("tab-0").unwrap().top(),
+        cx.debug_bounds("tab-1").unwrap().top()
+    );
+
+    click(&mut cx, "tabs-to-side");
+    let room = cx.debug_bounds("side-tabs").unwrap();
+    let rows = [
+        cx.debug_bounds("tab-0").unwrap(),
+        cx.debug_bounds("tab-1").unwrap(),
+    ];
+    assert!(rows[0].bottom() <= rows[1].top(), "one under the other");
+    assert!(room.contains(&rows[0].center()) && room.contains(&rows[1].center()));
+    assert!(room.bottom() <= cx.debug_bounds("app-settings").unwrap().top());
+    assert!(cx.debug_bounds("tabs-to-side").is_none(), "none on top");
+    click(&mut cx, "tab-0");
+    assert_eq!(shown(&cx), 0);
+
+    // Many more: the same room, scrolled to the one just opened. Each goes
+    // after the one shown, so before the two there were already.
+    workspace.update_in(&mut cx, |w, window, cx| {
+        for name in &names[3..] {
+            w.open_file(&main, Path::new(name), window, cx);
+        }
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("side-tabs").unwrap(), room);
+    assert_eq!(shown(&cx), 17);
+    let last = cx.debug_bounds("tab-17").unwrap();
+    assert!(last.bottom() <= room.bottom(), "{last:?} in {room:?}");
+
+    // With the sidebar hidden they're on top, with the same one in view.
+    let toggle = |cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |w, window, cx| w.toggle_sidebar(Edge::Left, window, cx));
+        cx.run_until_parked();
+    };
+    toggle(&mut cx);
+    assert!(cx.debug_bounds("side-tabs").is_none());
+    let button = cx.debug_bounds("tabs-to-side").unwrap();
+    let last = cx.debug_bounds("tab-17").unwrap();
+    assert!(last.right() <= button.left(), "{last:?} before {button:?}");
+    assert_eq!(last.center().y, button.center().y);
+    // The button there brings the sidebar back.
+    click(&mut cx, "tabs-to-side");
+    assert_eq!(cx.debug_bounds("side-tabs").unwrap(), room);
+    let last = cx.debug_bounds("tab-17").unwrap();
+    assert!(last.bottom() <= room.bottom() && last.top() >= room.top());
+
+    // It's remembered.
+    wait_for(&mut cx, "the config to save", |cx| {
+        workspace.read_with(cx, |w, _| !w.config_saving)
+    });
+    assert!(Config::load(&config_path).unwrap().layout.side_tabs);
+    click(&mut cx, "tabs-to-top");
+    assert!(cx.debug_bounds("side-tabs").is_none());
+    assert!(cx.debug_bounds("tabs-to-side").is_some());
+}
+
+/// From a review: the folder that tells two files with the same name apart
+/// could squeeze out the name, and push the × out of the tab.
+#[gpui::test]
+async fn a_long_folder_hint_leaves_room_for_the_title_and_close_button(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let long = "a-component-with-quite-a-long-name.test.tsx";
+    let folders = [
+        "packages/authentication-components/session-refresh-handlers",
+        "packages/authentication-components/password-reset-handlers",
+    ];
+    for folder in folders {
+        fs::create_dir_all(root.join(folder)).unwrap();
+        for name in ["index.ts", long] {
+            fs::write(root.join(folder).join(name), "text\n").unwrap();
+        }
+    }
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    let open_file = |cx: &mut VisualTestContext, file: String| {
+        workspace.update_in(cx, |w, window, cx| {
+            w.select(main.clone(), window, cx);
+            w.open_file(&main, Path::new(&file), window, cx);
+        });
+        cx.run_until_parked();
+    };
+    // Alone, it needs no hint: this is all the room its title wants.
+    open_file(&mut cx, format!("{}/index.ts", folders[0]));
+    assert!(cx.debug_bounds("tab-hint-0").is_none());
+    let whole = cx.debug_bounds("tab-title-0").unwrap().size.width;
+    open_file(&mut cx, format!("{}/index.ts", folders[1]));
+    for folder in folders {
+        open_file(&mut cx, format!("{folder}/{long}"));
+    }
+    let check = |cx: &mut VisualTestContext, place: &str, least: f32| {
+        cx.run_until_parked();
+        for (tab, title, hint, close) in [
+            ("tab-0", "tab-title-0", "tab-hint-0", "close-tab-0"),
+            ("tab-1", "tab-title-1", "tab-hint-1", "close-tab-1"),
+            ("tab-2", "tab-title-2", "tab-hint-2", "close-tab-2"),
+            ("tab-3", "tab-title-3", "tab-hint-3", "close-tab-3"),
+        ] {
+            let [tab_at, title_at, hint_at, close_at] =
+                [tab, title, hint, close].map(|s| cx.debug_bounds(s).expect(s));
+            let at = format!("{tab} {place}: {title_at:?} {hint_at:?} {close_at:?}");
+            assert!(title_at.right() <= hint_at.left(), "{at}");
+            assert!(hint_at.right() <= close_at.left(), "{at}");
+            assert!(close_at.right() <= tab_at.right(), "{at}");
+            assert_eq!(close_at.size.width, px(18.), "{at}");
+            assert!(hint_at.size.width >= px(least), "{at}");
+            assert!(title_at.size.width >= whole - px(1.), "{at}");
+        }
+    };
+    check(&mut cx, "on top", 36.);
+    workspace.update(&mut cx, |w, cx| w.show_side_tabs(true, cx));
+    check(&mut cx, "at the side", 35.);
+    // And in the narrowest sidebar.
+    workspace.update(&mut cx, |w, cx| {
+        w.config.layout.left.width = Sidebar::MIN_WIDTH;
+        cx.notify();
+    });
+    check(&mut cx, "at the side, narrow", 22.);
+    assert_eq!(
+        cx.debug_bounds("side-tabs").unwrap().size.width,
+        px(Sidebar::MIN_WIDTH - 1.),
+        "all but the sidebar's edge"
+    );
+
+    // The whole path shows on hover, over the title or the folder, and in
+    // both places. One of a kind, whole, has nothing more to say.
+    let tells = |cx: &mut VisualTestContext, over: &'static str| {
+        let none = gpui::Modifiers::none();
+        cx.simulate_mouse_move(gpui::point(px(700.), px(500.)), None, none);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("whole-text").is_none(), "away from {over}");
+        let at = cx.debug_bounds(over).expect(over).center();
+        cx.simulate_mouse_move(at, None, none);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        cx.debug_bounds("whole-text").is_some()
+    };
+    assert!(tells(&mut cx, "tab-title-0"));
+    assert!(tells(&mut cx, "tab-hint-0"));
+    open_file(&mut cx, "README.md".into());
+    let alone = "tab-title-4";
+    assert!(!tells(&mut cx, alone));
+    workspace.update(&mut cx, |w, cx| w.show_side_tabs(false, cx));
+    cx.run_until_parked();
+    assert!(tells(&mut cx, "tab-hint-3"));
+    assert!(!tells(&mut cx, alone));
+}
+
+/// In the sidebar as across the top, a tab is dragged to a new place and
+/// closed with its × or a middle-click.
+#[gpui::test]
+async fn side_tabs_are_dragged_and_closed(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(root.join(name), "text\n").unwrap();
+    }
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(main.clone(), window, cx);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            w.open_file(&main, Path::new(name), window, cx);
+        }
+        w.show_side_tabs(true, cx);
+    });
+    cx.run_until_parked();
+    let names = |cx: &VisualTestContext| {
+        workspace.read_with(cx, |w, cx| {
+            let editors = w.sessions[&main].editors();
+            editors
+                .map(|e| e.read(cx).name().to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    let none = gpui::Modifiers::none();
+    let (from, to) = (
+        cx.debug_bounds("tab-0").unwrap().center(),
+        cx.debug_bounds("tab-2").unwrap().center(),
+    );
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(from + gpui::point(px(0.), px(8.)), MouseButton::Left, none);
+    cx.simulate_mouse_move(to, MouseButton::Left, none);
+    cx.simulate_mouse_up(to, MouseButton::Left, none);
+    cx.run_until_parked();
+    assert_eq!(names(&cx), ["b.txt", "c.txt", "a.txt"]);
+
+    let middle = cx.debug_bounds("tab-1").unwrap().center();
+    cx.simulate_mouse_down(middle, MouseButton::Middle, none);
+    cx.simulate_mouse_up(middle, MouseButton::Middle, none);
+    cx.run_until_parked();
+    assert_eq!(names(&cx), ["b.txt", "a.txt"]);
+    // Its × is at the end of the row.
+    let row = cx.debug_bounds("tab-0").unwrap();
+    let close = gpui::point(row.right() - px(13.), row.center().y);
+    cx.simulate_mouse_move(close, None, none);
+    cx.simulate_click(close, none);
+    cx.run_until_parked();
+    assert_eq!(names(&cx), ["a.txt"]);
 }
 
 /// A theme picked in another copy of Heatblast is put on here when its

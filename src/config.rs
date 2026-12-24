@@ -120,6 +120,10 @@ pub struct Layout {
     /// Whether the left sidebar lists only the starred worktrees.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starred: bool,
+    /// Whether a worktree's tabs are listed in the left sidebar, instead of
+    /// across the top.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub side_tabs: bool,
 }
 
 /// A panel, theme or font this copy doesn't know, saved by a newer one, is
@@ -131,6 +135,14 @@ where
 {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+impl Layout {
+    /// Whether the tabs are in the left sidebar now. While that's hidden
+    /// they're across the top.
+    pub fn tabs_in_sidebar(&self) -> bool {
+        self.side_tabs && self.left.open
+    }
 }
 
 impl Default for Layout {
@@ -146,6 +158,7 @@ impl Default for Layout {
             },
             panel: Panel::default(),
             starred: false,
+            side_tabs: false,
         }
     }
 }
@@ -363,6 +376,7 @@ fn merge_layout(base: &Layout, ours: &Layout, theirs: &Layout) -> Layout {
         right: pick(base.right, ours.right, theirs.right),
         panel: pick(base.panel, ours.panel, theirs.panel),
         starred: pick(base.starred, ours.starred, theirs.starred),
+        side_tabs: pick(base.side_tabs, ours.side_tabs, theirs.side_tabs),
     }
 }
 
@@ -691,9 +705,11 @@ mod tests {
         ours.layout.starred = true;
         ours.layout.left.width = 300.;
         theirs.layout.panel = Panel::History;
+        theirs.layout.side_tabs = true;
         theirs.layout.left.width = 400.;
         let expected = Layout {
             starred: true,
+            side_tabs: true,
             panel: Panel::History,
             // Both changed it: ours.
             left: ours.layout.left,

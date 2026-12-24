@@ -20,8 +20,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ElementId, Pixels, SharedString, Stateful, TextOverflow, TruncateFrom, canvas, div,
-    prelude::*,
+    AnyElement, AnyView, App, ElementId, Pixels, SharedString, Stateful, TextOverflow,
+    TruncateFrom, Window, canvas, div, prelude::*,
 };
 
 /// Which labels were cut off when last drawn, by their key.
@@ -64,9 +64,46 @@ pub fn label(
     after: Option<(AnyElement, Pixels)>,
     cut: &Cut,
 ) -> Stateful<gpui::Div> {
+    label_without_tooltip(key.clone(), text.clone(), after, cut)
+        .id(id)
+        .tooltip(tooltip(key, text, false, cut))
+}
+
+/// The tooltip of the label `key`: `whole`, while the label is cut off, or
+/// `always`. For an element around a [`label_without_tooltip`], it has to
+/// be there from the start, as above.
+pub fn tooltip(
+    key: SharedString,
+    whole: SharedString,
+    always: bool,
+    cut: &Cut,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let cut = cut.clone();
+    move |window, cx| {
+        if always || cut.borrow().contains(&key) {
+            let whole = whole.clone();
+            gpui_component::tooltip::Tooltip::element(move |_, _| {
+                div()
+                    .debug_selector(|| "whole-text".into())
+                    .child(whole.clone())
+            })
+            .build(window, cx)
+        } else {
+            cx.new(|_| Nothing).into()
+        }
+    }
+}
+
+/// As [`label`], for something larger to have the [`tooltip`].
+pub fn label_without_tooltip(
+    key: SharedString,
+    text: SharedString,
+    after: Option<(AnyElement, Pixels)>,
+    cut: &Cut,
+) -> gpui::Div {
     let after_width = after.as_ref().map(|(_, width)| *width).unwrap_or_default();
     let measure = {
-        let (cut, text, key) = (cut.clone(), text.clone(), key.clone());
+        let (cut, text) = (cut.clone(), text.clone());
         canvas(
             move |bounds, window, cx| {
                 let style = window.text_style();
@@ -91,25 +128,14 @@ pub fn label(
         .size_full()
     };
     div()
-        .id(id.into())
         .relative()
         .flex_1()
         .min_w_0()
         .flex()
         .items_center()
         .child(measure)
-        .child(div().min_w_0().truncate().child(text.clone()))
+        .child(div().min_w_0().truncate().child(text))
         .children(after.map(|(element, _)| element))
-        .tooltip({
-            let cut = cut.clone();
-            move |window, cx| {
-                if cut.borrow().contains(&key) {
-                    gpui_component::tooltip::Tooltip::new(text.clone()).build(window, cx)
-                } else {
-                    cx.new(|_| Nothing).into()
-                }
-            }
-        })
 }
 
 #[cfg(test)]

@@ -196,7 +196,7 @@ impl Workspace {
                     .child(heading("Theme"))
                     .children(themes)
                     .child(div().h(px(1.)).mt_2().mb_1().bg(theme::border()))
-                    .child(heading("Terminal font"))
+                    .child(heading("Code font"))
                     .children(fonts),
             )
             .into_any_element()

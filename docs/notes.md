@@ -54,7 +54,7 @@ scripts/install-macos.sh                        # build it into /Applications an
 
 Both sidebars close (Cmd-B, Cmd-Alt-B, or the buttons in the header) and resize by dragging their edge. In a window too narrow for both they give way, so the middle keeps 320 px, and get their widths back when it's wide again. Which right panel was open is remembered.
 
-The gear at the bottom left (or Cmd-,) opens the app's settings, a small menu with two lists. **Theme:** Heatblast Dark, Heatblast Light, Catppuccin Mocha or Catppuccin Latte. **Terminal font:** JetBrains Mono, which comes with the app, or the system's (Menlo on a Mac); it's also the editor's and the diffs'. A click puts one on at once, and it's remembered. The arrow keys move, Return or Space picks, and Esc closes.
+The gear at the bottom left (or Cmd-,) opens the app's settings, a small menu with two lists. **Theme:** Heatblast Dark, Heatblast Light, Catppuccin Mocha or Catppuccin Latte. **Code font:** JetBrains Mono, which comes with the app, or the system's (Menlo on a Mac), for terminals, the editor and diffs. A click puts one on at once, and it's remembered. The arrow keys move, Return or Space picks, and Esc closes.
 
 Projects, sidebar layout, theme and font are saved to `~/Library/Application Support/heatblast/config.json` on macOS, `~/.config/heatblast/config.json` on Linux, and `%APPDATA%\heatblast\config.json` on Windows. Set `HEATBLAST_CONFIG` to use another file.
 
@@ -81,7 +81,7 @@ On macOS they use Cmd. On Linux and Windows they use Ctrl+Shift instead, so that
 | Cmd-Shift-F | Find in Files in the selected worktree (on Linux and Windows, from outside a terminal) |
 | Cmd-R | Refresh from Git |
 | Cmd-B / Cmd-Alt-B | Close or open the left / right sidebar |
-| Cmd-, | The app's settings: theme and terminal font |
+| Cmd-, | The app's settings: theme and code font |
 | ↑ ↓ ← → Cmd-↓ | Move, collapse, expand and open, in the file tree (Enter opens on Linux and Windows) |
 | Enter or F2 / Cmd-Backspace | Rename / move to the Trash, in the file tree, as in Finder (F2 and Delete on Linux and Windows) |
 | Cmd-S / Cmd-F / Cmd-Z | Save / find / undo, in an editor |

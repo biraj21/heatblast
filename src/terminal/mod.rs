@@ -1428,7 +1428,11 @@ impl TerminalView {
     }
 
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = self.term.lock().selection_to_string() {
+        // Blank screen selects as nothing but line breaks. Copying those
+        // would lose what was copied before.
+        if let Some(text) = self.term.lock().selection_to_string()
+            && text.chars().any(|c| c != '\n')
+        {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
@@ -2150,6 +2154,23 @@ fn terminal_font() -> Font {
     font
 }
 
+/// The face of `font` that bold or italic text is drawn in.
+fn styled(font: &Font, bold: bool, italic: bool) -> Font {
+    Font {
+        weight: if bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        },
+        style: if italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        },
+        ..font.clone()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct TextStyle {
     color: Hsla,
@@ -2184,25 +2205,34 @@ fn background(term: &Term<EventProxy>) -> Hsla {
 }
 
 /// Which characters the terminal font draws exactly one cell wide, so they
-/// can share a run with their neighbours. Asked once per character a frame.
+/// can share a run with their neighbours. Asked once per character and face
+/// a frame: Menlo's italics lack many symbols its upright face has.
 struct FitsGrid<'a> {
     text_system: &'a gpui::WindowTextSystem,
-    font_id: gpui::FontId,
+    font: &'a Font,
     font_size: Pixels,
     cell_width: Pixels,
-    known: HashMap<char, bool>,
+    known: HashMap<(char, bool, bool), bool>,
 }
 
 impl FitsGrid<'_> {
-    fn check(&mut self, c: char) -> bool {
+    fn check(&mut self, c: char, bold: bool, italic: bool) -> bool {
         if c.is_ascii() {
             return true;
         }
-        *self.known.entry(c).or_insert_with(|| {
+        // Line and paragraph separators take a cell, but shaped in a run
+        // they get no width, whatever the font says.
+        if matches!(c, '\u{2028}' | '\u{2029}') {
+            return false;
+        }
+        *self.known.entry((c, bold, italic)).or_insert_with(|| {
             // The font's own glyph, not a fallback's: `advance` fails for a
             // character the font lacks.
+            let face = self
+                .text_system
+                .resolve_font(&styled(self.font, bold, italic));
             self.text_system
-                .advance(self.font_id, self.font_size, c)
+                .advance(face, self.font_size, c)
                 .is_ok_and(|size| (size.width - self.cell_width).abs() < px(0.01))
         })
     }
@@ -2444,7 +2474,7 @@ fn prepare_frame(
 
     let mut fits = FitsGrid {
         text_system: &text_system,
-        font_id,
+        font: &font,
         font_size,
         cell_width,
         known: HashMap::new(),
@@ -2496,7 +2526,12 @@ fn prepare_frame(
             });
             (themes, plain) = (true, false);
         }
-        if selection.is_some_and(|range| range.contains(indexed.point)) {
+        // Either half of a wide character selects it, as it does in the text
+        // that's copied.
+        let next = GridPoint::new(indexed.point.line, indexed.point.column + 1);
+        if selection.is_some_and(|range| {
+            range.contains(indexed.point) || (width == 2 && range.contains(next))
+        }) {
             bg = colors::rgb(theme::palette().terminal_selection);
             (themes, plain) = (true, false);
         }
@@ -2549,7 +2584,11 @@ fn prepare_frame(
             underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
             strikethrough: cell.flags.contains(Flags::STRIKEOUT),
         };
-        let c = if cell.flags.contains(Flags::HIDDEN) {
+        // A tab is kept in the first of the cells it skips, so that it can be
+        // copied, but it's drawn as a blank: shaped with the text around it,
+        // it would move what follows to the shaper's own tab stops, away
+        // from the cells the mouse selects.
+        let c = if cell.flags.contains(Flags::HIDDEN) || cell.c.is_control() {
             ' '
         } else {
             cell.c
@@ -2567,7 +2606,7 @@ fn prepare_frame(
         // character the terminal font has at the grid's width. Anything else
         // is drawn alone at its own cell, because a fallback font may not
         // match the grid's width and would push later characters out of line.
-        if width == 1 && zerowidth.is_none() && fits.check(c) {
+        if width == 1 && zerowidth.is_none() && fits.check(c, style.bold, style.italic) {
             if let Some(batch) = open.as_mut()
                 && batch.row == row
                 && batch.col + batch.cols == col
@@ -2651,17 +2690,7 @@ fn prepare_frame(
                 len: text.len(),
                 font: Font {
                     family,
-                    weight: if batch.style.bold {
-                        FontWeight::BOLD
-                    } else {
-                        FontWeight::NORMAL
-                    },
-                    style: if batch.style.italic {
-                        FontStyle::Italic
-                    } else {
-                        FontStyle::Normal
-                    },
-                    ..font.clone()
+                    ..styled(&font, batch.style.bold, batch.style.italic)
                 },
                 color: batch.style.color,
                 background_color: None,
@@ -3455,6 +3484,220 @@ mod tests {
         feed(&view, &cx, &text);
         cx.run_until_parked();
         (view, cx)
+    }
+
+    /// The characters of `text` that macOS draws away from the cells they're
+    /// selected and copied from, or doesn't draw at all, in `font`.
+    #[cfg(target_os = "macos")]
+    fn misplaced(font: theme::MonoFont, text: &str) -> Vec<String> {
+        use std::collections::BTreeMap;
+
+        let mut cx =
+            gpui::HeadlessAppContext::new(Arc::new(gpui_platform_apple::AppleTextSystem::new()));
+        cx.allow_parking();
+        cx.update(|cx| cx.text_system().add_fonts(theme::bundled_fonts()))
+            .unwrap();
+        let before = theme::current();
+        theme::set(before, font);
+        let path = tempfile::tempdir().unwrap().keep();
+        let spawned = spawn_shell(&path, "/bin/cat", &[]).unwrap();
+        let window = cx
+            .open_window(size(px(900.), px(400.)), move |window, cx| {
+                cx.new(|cx| TerminalView::new(spawned, window, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let view = cx.update(|cx| window.entity(cx).unwrap());
+        let (term, sender, layout) = cx.update(|cx| {
+            let view = view.read(cx);
+            (view.term.clone(), view.sender.clone(), view.layout.clone())
+        });
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *term.lock(), text.as_bytes());
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(900.), px(400.)));
+        let (frame, _) = cx
+            .update_window(window.into(), |_, window, _| {
+                prepare_frame(bounds, &term, &sender, &layout, false, None, &[], window)
+            })
+            .unwrap();
+        theme::set(before, theme::MonoFont::default());
+
+        let (term, at) = (term.lock(), layout.get());
+        let mut wrong = Vec::new();
+        // The text of each cell that glyphs were made for.
+        let mut drawn = BTreeMap::new();
+        for (origin, line) in &frame.lines {
+            let row = ((origin.y - at.origin.y) / at.line_height).round() as i32;
+            let first = ((origin.x - at.origin.x) / at.cell_width).round() as usize;
+            // Each cell's bytes in the line, zero-width characters included.
+            let mut cells: Vec<(usize, Range<usize>)> = Vec::new();
+            let mut next = first;
+            for (ix, c) in line.text.char_indices() {
+                let end = ix + c.len_utf8();
+                match unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) {
+                    0 => cells.last_mut().unwrap().1.end = end,
+                    width => {
+                        cells.push((next, ix..end));
+                        next += width;
+                    }
+                }
+            }
+            for (cell, bytes) in cells {
+                let text = &line.text[bytes.clone()];
+                if text.trim().is_empty() {
+                    continue;
+                }
+                // The line keeps its text even where shaping made no glyph,
+                // so it's the glyphs that say what's seen, and where.
+                let glyph = line
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.glyphs.iter())
+                    .find(|glyph| bytes.contains(&glyph.index));
+                let Some(glyph) = glyph else {
+                    continue;
+                };
+                let x = first as f32 + glyph.position.x / at.cell_width;
+                if (x - cell as f32).abs() > 0.05 {
+                    wrong.push(format!("{text:?} of {:?} at {x:.2}, not {cell}", line.text));
+                }
+                drawn.insert((row, cell), text.to_string());
+            }
+        }
+        // And everything there is to see in the grid is drawn, where it is.
+        let mut expected = BTreeMap::new();
+        for indexed in term.grid().display_iter() {
+            let cell = indexed.cell;
+            if cell.c.is_whitespace() {
+                continue;
+            }
+            let mut text = cell.c.to_string();
+            text.extend(cell.zerowidth().into_iter().flatten());
+            expected.insert((indexed.point.line.0, indexed.point.column.0), text);
+        }
+        assert!(!expected.is_empty());
+        for (at, text) in &expected {
+            if drawn.get(at) != Some(text) {
+                wrong.push(format!("{text:?} at {at:?} drawn as {:?}", drawn.get(at)));
+            }
+        }
+        for (at, text) in &drawn {
+            if !expected.contains_key(at) {
+                wrong.push(format!("{text:?} drawn at {at:?}, where there's nothing"));
+            }
+        }
+        wrong
+    }
+
+    /// What's drawn has to be in the cells it's selected and copied from,
+    /// or the text under the mouse isn't the text that's copied.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn text_is_drawn_in_its_own_cells() {
+        let mut wrong = Vec::new();
+        for font in theme::MonoFont::ALL {
+            for text in [
+                // `ls` lines its columns up with tabs.
+                "agents.rs\t\ticons\ttheme.rs",
+                // Invisible, but the shaper gives them no width.
+                "soft\u{ad}hyphen line\u{2028}end paragraph\u{2029}end",
+                // Menlo has these upright, but not in italics.
+                "\x1b[3m✻ Thinking ★ and ✓ done ❯ go\x1b[0m",
+                "\x1b[1m✻ Thinking ★ and ✓ done ❯ go\x1b[0m",
+                "日本語 text 🎉 done é e\u{301} שלום مرحبا end",
+            ] {
+                wrong.extend(misplaced(font, text).first().map(|w| (font, w.clone())));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[gpui::test]
+    async fn copied_tabs_are_still_tabs(cx: &mut TestAppContext) {
+        let (view, mut cx) = open_shell(cx, "/bin/cat", &[]).await;
+        cx.run_until_parked();
+        feed(&view, &cx, "agents.rs\t\ticons\ttheme.rs\r\n");
+        select(&view, &cx, (0, Side::Left), (39, Side::Right));
+        view.update(&mut cx, |view, cx| view.copy_selection(cx));
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("agents.rs\t\ticons\ttheme.rs"));
+    }
+
+    /// A selection from the second half of a wide character copies it, so
+    /// it's shown as selected too.
+    #[gpui::test]
+    async fn a_wide_character_is_highlighted_when_its_copied(cx: &mut TestAppContext) {
+        let (view, mut cx) = open_shell(cx, "/bin/cat", &[]).await;
+        cx.run_until_parked();
+        feed(&view, &cx, "日本 ok\r\n");
+        select(&view, &cx, (1, Side::Left), (3, Side::Right));
+
+        let (term, sender, layout) = view.read_with(&cx, |view, _| {
+            (view.term.clone(), view.sender.clone(), view.layout.clone())
+        });
+        assert_eq!(term.lock().selection_to_string().as_deref(), Some("日本"));
+        let at = layout.get();
+        let bounds = Bounds::new(
+            at.origin - point(px(PADDING), px(PADDING / 2.)),
+            size(
+                at.cell_width * (at.cols as f32 + 0.5) + px(PADDING * 2.),
+                at.line_height * (at.rows as f32 + 0.5) + px(PADDING),
+            ),
+        );
+        let (frame, resized) = cx.update(|window, _| {
+            prepare_frame(bounds, &term, &sender, &layout, false, None, &[], window)
+        });
+        assert!(!resized);
+        let selected = colors::to_hsla(colors::rgb(theme::palette().terminal_selection));
+        let highlighted: f32 = frame
+            .backgrounds
+            .iter()
+            .filter(|(_, color)| *color == selected)
+            .map(|(bounds, _)| bounds.size.width / at.cell_width)
+            .sum();
+        assert_eq!(highlighted.round(), 4.);
+    }
+
+    /// Copying a selection of blank screen keeps what was copied before.
+    #[gpui::test]
+    async fn copying_nothing_keeps_the_clipboard(cx: &mut TestAppContext) {
+        let (view, mut cx) = open_shell(cx, "/bin/cat", &[]).await;
+        cx.run_until_parked();
+        feed(&view, &cx, "ok\r\n");
+        cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+        let mut copy = |kind, from: (i32, usize), to: (i32, usize)| {
+            let at =
+                |(line, col)| GridPoint::new(alacritty_terminal::index::Line(line), Column(col));
+            let mut selection = Selection::new(kind, at(from), Side::Left);
+            selection.update(at(to), Side::Right);
+            let term = view.read_with(&cx, |view, _| view.term.clone());
+            term.lock().selection = Some(selection);
+            view.update(&mut cx, |view, cx| view.copy_selection(cx));
+            cx.read_from_clipboard().and_then(|item| item.text())
+        };
+        let before = Some("before".to_string());
+        // Past the end of a line, over three blank rows, and a triple click
+        // on one.
+        assert_eq!(copy(SelectionType::Simple, (0, 10), (0, 20)), before);
+        assert_eq!(copy(SelectionType::Simple, (2, 0), (4, 20)), before);
+        assert_eq!(copy(SelectionType::Lines, (3, 5), (3, 5)), before);
+        // Blank rows after text are copied with it.
+        let text = copy(SelectionType::Simple, (0, 0), (2, 5));
+        assert_eq!(text.as_deref(), Some("ok\n"));
+    }
+
+    /// Selects between two places on the screen's first line.
+    fn select(
+        view: &Entity<TerminalView>,
+        cx: &VisualTestContext,
+        from: (usize, Side),
+        to: (usize, Side),
+    ) {
+        let term = view.read_with(cx, |view, _| view.term.clone());
+        let at = |col| GridPoint::new(alacritty_terminal::index::Line(0), Column(col));
+        let mut selection = Selection::new(SelectionType::Simple, at(from.0), from.1);
+        selection.update(at(to.0), to.1);
+        term.lock().selection = Some(selection);
     }
 
     fn selection_range(term: &FairMutex<Term<EventProxy>>) -> Option<(GridPoint, GridPoint)> {

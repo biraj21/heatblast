@@ -54,7 +54,7 @@ use gpui_platform::application;
 use workspace::{
     ActivateTab, AddProject, CloseTab, FindInFiles, GoToFile, Minimize, NewTerminal, NewWorktree,
     NextTab, NextWorktree, PreviousTab, PreviousWorktree, Quit, Refresh, ShowChanges, ShowFiles,
-    ShowHistory, ToggleLeftSidebar, ToggleRightSidebar, Workspace, Zoom,
+    ShowHistory, ShowSettings, ToggleLeftSidebar, ToggleRightSidebar, Workspace, Zoom,
 };
 
 actions!(heatblast, [Hide, HideOthers, ShowAll]);
@@ -84,6 +84,8 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-alt-h", HideOthers, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-m", Minimize, None),
+        // Shift would make it a `<`.
+        KeyBinding::new(if mac { "cmd-," } else { "ctrl-," }, ShowSettings, None),
         KeyBinding::new(keys("o"), AddProject, None),
         KeyBinding::new(keys("n"), NewWorktree, None),
         KeyBinding::new("tab", text_input::FocusNext, Some("Welcome")),
@@ -134,6 +136,9 @@ fn key_bindings() -> Vec<KeyBinding> {
 
 /// Everything the app needs before it opens a window.
 fn init(cx: &mut App) {
+    if let Err(error) = cx.text_system().add_fonts(theme::bundled_fonts()) {
+        log::warn!("the app's own fonts didn't load: {error:#}");
+    }
     editor::init(cx);
     cx.bind_keys(key_bindings());
 }
@@ -145,6 +150,8 @@ fn init(cx: &mut App) {
 fn menus() -> Vec<Menu> {
     vec![
         Menu::new("Heatblast").items([
+            MenuItem::action("Settings…", ShowSettings),
+            MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
             MenuItem::action("Hide Heatblast", Hide),

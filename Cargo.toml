@@ -11,6 +11,8 @@ runtime_shaders = ["gpui_platform/runtime_shaders"]
 [dependencies]
 alphanumeric-sort = "1.5.8"
 alacritty_terminal = "0.26.0"
+# alacritty_terminal's own, whose types wrapping its PTY takes.
+polling = "3.12.0"
 anyhow = "1.0.105"
 # Images in a Markdown preview written into the file as `data:` URLs.
 data-url = "0.3.2"

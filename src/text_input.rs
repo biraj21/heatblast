@@ -637,7 +637,7 @@ impl Render for TextInput {
                     el.h(px(32.))
                         .px_2()
                         .rounded_md()
-                        .font_family(theme::MONO_FONT)
+                        .font_family(theme::mono_font())
                         .text_sm()
                 }
             })

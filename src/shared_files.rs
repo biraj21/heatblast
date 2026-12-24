@@ -574,7 +574,7 @@ mod tests {
             ..Config::default()
         };
         config
-            .save_merged(&Config::default(), &config_path)
+            .save_merged(&Config::default(), &config_path, None)
             .unwrap();
         sync_exclude(&repo, &config_path).unwrap();
         let text = fs::read_to_string(&exclude).unwrap();

@@ -107,10 +107,7 @@ fn preview_shortcut() -> &'static str {
 /// the grammars the diff view uses, so both colour code the same way.
 pub fn init(cx: &mut App) {
     gpui_component::init(cx);
-    match serde_json::from_str::<ThemeConfig>(&theme_json()) {
-        Ok(config) => Theme::update(cx, |theme| theme.apply_config(&Rc::new(config))),
-        Err(error) => log::warn!("the editor's colours didn't load: {error}"),
-    }
+    apply_theme(cx);
     let registry = LanguageRegistry::singleton();
     for language in Language::ALL {
         let (grammar, highlights, injections) = language.grammar();
@@ -126,6 +123,15 @@ pub fn init(cx: &mut App) {
         for alias in language.aliases() {
             registry.register(alias, &config);
         }
+    }
+}
+
+/// Gives gpui-component's parts, the editor above all, the theme and font
+/// that are on.
+pub fn apply_theme(cx: &mut App) {
+    match serde_json::from_str::<ThemeConfig>(&theme_json()) {
+        Ok(config) => Theme::update(cx, |theme| theme.apply_config(&Rc::new(config))),
+        Err(error) => log::warn!("the editor's colours didn't load: {error}"),
     }
 }
 
@@ -162,8 +168,8 @@ fn theme_json() -> String {
         .collect();
     serde_json::json!({
         "name": "Heatblast",
-        "mode": "dark",
-        "mono_font.family": theme::MONO_FONT,
+        "mode": if theme::current().is_light() { "light" } else { "dark" },
+        "mono_font.family": theme::mono_font(),
         "mono_font.size": 13.0,
         "colors": {
             "background": hex(theme::app_bg()),
@@ -660,6 +666,15 @@ impl FileEditor {
                     marks.update(&state, cx);
                 }
             }),
+            // Marks keep the colour they were made in.
+            cx.observe_global::<Theme>({
+                let state = state.downgrade();
+                move |this, cx| {
+                    if let (Some(marks), Some(state)) = (&mut this.marks, state.upgrade()) {
+                        marks.edited(&state, cx);
+                    }
+                }
+            }),
             cx.subscribe(&state, |this, state, event, cx| {
                 if let InputEvent::Change = event {
                     let dirty = this.saved.as_ref() != Some(state.read(cx).text());
@@ -1125,13 +1140,7 @@ impl Render for FileEditor {
                             }
                         }
                     }))
-                    .child(
-                        Editor::new(state)
-                            .bordered(false)
-                            .size_full()
-                            .font_family(theme::MONO_FONT)
-                            .text_size(px(13.)),
-                    )
+                    .child(Editor::new(state).bordered(false).size_full())
                     // After the editor, which sets its colours when drawn.
                     .when(state.read(cx).search_session().is_active(), |el| {
                         el.child(Self::find_layer(state.clone(), cx))
@@ -1638,7 +1647,8 @@ impl FindMarks {
         }
     }
 
-    /// The text changed: marks again, even if the matches are where they were.
+    /// The text or the theme changed: marks again, even if the matches are
+    /// where they were.
     fn edited(&mut self, state: &Entity<EditorState>, cx: &mut App) {
         if self.shown != Some(Found::default()) {
             self.shown = None;

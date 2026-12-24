@@ -16,7 +16,7 @@ use std::future::Future;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
@@ -75,6 +75,7 @@ actions!(
         ShowChanges,
         ShowFiles,
         ShowHistory,
+        ShowSettings,
         GoToFile,
         FindInFiles,
         Refresh,
@@ -660,6 +661,12 @@ enum Modal {
         unlink: Option<(String, Vec<PathBuf>)>,
         scroll: gpui::ScrollHandle,
     },
+    /// The app's own settings, in a small menu over its button.
+    AppSettings {
+        focus: FocusHandle,
+        /// The one the arrow keys or the mouse are on, themes first.
+        row: usize,
+    },
     /// Asks before a worktree is deleted, and whether its branch goes too.
     DeleteWorktree {
         label: String,
@@ -713,6 +720,9 @@ pub struct Workspace {
     /// A save is running, and the config changed again since it started.
     config_saving: bool,
     config_save_again: bool,
+    config_written: Arc<Mutex<Written>>,
+    /// When quitting stops waiting for the config, once it's begun.
+    quit_by: Option<Instant>,
     config_waiters: Vec<oneshot::Sender<bool>>,
     projects: Vec<Project>,
     avatars: project_avatars::Avatars,
@@ -894,9 +904,9 @@ impl Workspace {
                 .unwrap_or(true)
         });
 
-        // A quit that skipped `confirm_quit` still saves the terminals.
+        // A quit that skipped `confirm_quit` still saves everything.
         cx.on_app_quit(|this, cx| {
-            this.save_terminals(true, cx);
+            this.save_before_quit(cx);
             async {}
         })
         .detach();
@@ -927,6 +937,8 @@ impl Workspace {
             config_base: config.clone(),
             config_saving: false,
             config_save_again: false,
+            config_written: Default::default(),
+            quit_by: None,
             config_waiters: Vec::new(),
             config,
             config_broken,
@@ -965,6 +977,7 @@ impl Workspace {
             _ticker: ticker,
             _watching: watching,
         };
+        workspace.apply_appearance(cx);
         if let Some(error) = watch_error {
             workspace.watch_failed(&error);
         }
@@ -1038,44 +1051,37 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             // Read once whatever asked for this is done, so several changes
             // made together are one save.
-            let Ok((sent, base, path)) = this.update(cx, |this, _| {
+            let Ok((sent, base, path, slot, turn)) = this.update(cx, |this, _| {
                 this.config_save_again = false;
+                let slot = this.config_written.clone();
+                // No other save is going on, so this doesn't wait.
+                let turn = slot.lock().unwrap_or_else(PoisonError::into_inner).turn;
                 (
                     this.config.clone(),
                     this.config_base.clone(),
                     this.config_path.clone(),
+                    slot,
+                    turn,
                 )
             }) else {
                 return;
             };
             let ours = sent.clone();
             let result = cx
-                .background_spawn(async move {
-                    let merged = ours.save_merged(&base, &path)?;
-                    let notes = ours
-                        .projects
-                        .iter()
-                        .filter(|project| {
-                            project.shared_files.as_slice()
-                                != base
-                                    .project(&project.path)
-                                    .map_or(&[][..], |prior| prior.shared_files.as_slice())
-                        })
-                        .filter_map(|project| {
-                            shared_files::sync_exclude(&project.path, &path)
-                                .err()
-                                .map(|error| format!("{error:#}"))
-                        })
-                        .collect::<Vec<_>>();
-                    anyhow::Ok((merged, notes))
-                })
+                .background_spawn(
+                    async move { save_in_background(&slot, turn, ours, &base, &path) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.config_saving = false;
+                if let Ok(mut written) = this.config_written.try_lock() {
+                    written.done = None;
+                }
                 let mut again = std::mem::take(&mut this.config_save_again);
                 let saved = result.is_ok();
                 match result {
-                    Ok((merged, notes)) => {
+                    Ok(None) => {}
+                    Ok(Some((merged, notes))) => {
                         again |= this.adopt_config(&sent, merged, cx);
                         if !notes.is_empty() {
                             let detail = notes.join("\n");
@@ -1095,6 +1101,70 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Saves what a quit would lose, before it returns: nothing in the
+    /// background is waited for once the app goes.
+    fn save_before_quit(&mut self, cx: &mut Context<Self>) {
+        self.save_terminals(true, cx);
+        if let Err(error) = self.save_config_now() {
+            log::warn!("settings changed just before quitting weren't saved: {error:#}");
+        }
+    }
+
+    /// Finishes a save still going on in the background, on this thread.
+    /// Another copy of Heatblast that's stuck, or a slow repository, can't
+    /// hold up a quit, or a logout, for long.
+    fn save_config_now(&mut self) -> anyhow::Result<()> {
+        if !self.config_saving || self.config_broken {
+            return Ok(());
+        }
+        // One deadline, however many times quitting saves.
+        let until = *self
+            .quit_by
+            .get_or_insert_with(|| Instant::now() + QUIT_WAIT);
+        let left = || until.saturating_duration_since(Instant::now());
+        let slot = self.config_written.clone();
+        let mut written = loop {
+            match slot.try_lock() {
+                Ok(written) => break written,
+                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+                Err(TryLockError::WouldBlock) if !left().is_zero() => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(TryLockError::WouldBlock) => anyhow::bail!("the last save is stuck"),
+            }
+        };
+        // It wrote what it was sent, which may have changed here since.
+        if let Some((sent, merged)) = written.done.take() {
+            self.config = crate::config::merge(&sent, &self.config, &merged);
+            self.config_base = merged;
+        }
+        let mut projects = std::mem::take(&mut written.rules);
+        if self.config != self.config_base {
+            let merged =
+                self.config
+                    .save_merged(&self.config_base, &self.config_path, Some(left()))?;
+            projects.extend(shared_files_changed(&self.config, &self.config_base));
+            self.config_base = merged;
+        }
+        // One that's yet to start has older settings than these.
+        written.turn += 1;
+        drop(written);
+        if projects.is_empty() {
+            return Ok(());
+        }
+        // Git and another copy's lock can both take a while, so it's left
+        // behind if it does. Sharing files into a worktree updates the
+        // rules again.
+        let path = self.config_path.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(update_rules(&projects, &path)));
+        match finished.recv_timeout(left()) {
+            Ok(notes) if notes.is_empty() => Ok(()),
+            Ok(notes) => anyhow::bail!("shared-file rules: {}", notes.join("; ")),
+            Err(_) => anyhow::bail!("updating shared-file rules took too long"),
+        }
     }
 
     /// Sharing uses saved settings, including any changes the user just made.
@@ -1121,6 +1191,12 @@ impl Workspace {
         self.config = crate::config::merge(sent, &current, &merged);
         if self.config.layout.starred != current.layout.starred {
             self.starred_switched();
+        }
+        if self.config.font != current.font {
+            self.font_changed();
+        }
+        if (self.config.theme, self.config.font) != (current.theme, current.font) {
+            self.apply_appearance(cx);
         }
         self.config_base = merged;
         self.reconcile_projects(&current, cx)
@@ -3728,14 +3804,14 @@ impl Workspace {
     /// asked already; otherwise it asks, and quits if told to.
     fn confirm_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.quit_confirmed {
-            self.save_terminals(true, cx);
+            self.save_before_quit(cx);
             crate::quit::allow();
             return true;
         }
         let busy = self.running_in(|_| true, cx);
         let dirty = self.dirty_in(|_| true, cx);
         if busy == 0 && dirty.is_empty() {
-            self.save_terminals(true, cx);
+            self.save_before_quit(cx);
             crate::quit::allow();
             return true;
         }
@@ -3811,7 +3887,7 @@ impl Workspace {
                 }
                 this.quit_confirmed = true;
                 // Before the terminals stop, so what they show is saved.
-                this.save_terminals(true, cx);
+                this.save_before_quit(cx);
                 crate::quit::quit(cx);
             });
             // The window went meanwhile; a quit macOS is waiting on mustn't
@@ -5296,7 +5372,7 @@ fn code_box() -> gpui::Div {
         .py_1p5()
         .rounded_md()
         .bg(theme::terminal_bg())
-        .font_family(theme::MONO_FONT)
+        .font_family(theme::mono_font())
         .text_xs()
         .text_color(theme::text())
 }
@@ -5576,6 +5652,9 @@ impl Render for Workspace {
             .text_sm()
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                this.toggle_app_settings(window, cx)
+            }))
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             // A dialog keeps the keyboard: Cmd-W, Cmd-T and the rest would act
             // on the tabs behind it, and type what follows into a terminal.
@@ -5757,6 +5836,7 @@ impl Workspace {
                     ),
             )
             .child(list)
+            .child(self.render_settings_button(cx))
             // After the list, whose stuck headings would cover it.
             .child(edge_handle(Edge::Left))
     }
@@ -7083,7 +7163,7 @@ impl Workspace {
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .font_family(theme::MONO_FONT)
+            .font_family(theme::mono_font())
             .text_xs()
             .child(keep_top_row)
             .child(list)
@@ -8064,9 +8144,14 @@ impl Workspace {
                     .into_any_element()
             }
             Some(Modal::CleanUp(clean_up)) => self.render_clean_up(clean_up, viewport_height, cx),
-            Some(Modal::GoToFile { .. }) | None => div().into_any_element(),
+            Some(Modal::GoToFile { .. } | Modal::AppSettings { .. }) | None => {
+                div().into_any_element()
+            }
         };
 
+        if let Some(Modal::AppSettings { focus, row }) = &self.modal {
+            return self.render_app_settings(focus, *row, cx);
+        }
         // Go to File sits near the top, as in other editors, at its own
         // width.
         if let Some(Modal::GoToFile { search, .. }) = &self.modal {
@@ -8146,6 +8231,84 @@ fn tab_folder_hint(path: &Path) -> String {
     format!("…{}{}", std::path::MAIN_SEPARATOR, tail.display())
 }
 
+/// How long quitting waits for the config and what goes with it.
+const QUIT_WAIT: Duration = Duration::from_secs(2);
+
+/// What saves in the background and at quit tell each other. Held while
+/// the config is being written.
+#[derive(Default)]
+struct Written {
+    /// Goes up when a quit has saved: a save from before it does nothing.
+    turn: u64,
+    /// What the last save was sent and what's now on disk, until that's
+    /// taken in.
+    done: Option<(Config, Config)>,
+    /// Projects whose ignore rules that save has yet to update.
+    rules: Vec<PathBuf>,
+}
+
+/// Saves `ours`, what changed since `base`, then brings the ignore rules
+/// up to date. Returns what's now on disk and what went wrong with the
+/// rules, or `None` if a quit saved something newer than `turn`.
+fn save_in_background(
+    slot: &Mutex<Written>,
+    turn: u64,
+    ours: Config,
+    base: &Config,
+    path: &Path,
+) -> anyhow::Result<Option<(Config, Vec<String>)>> {
+    let lock = || slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut written = lock();
+    if written.turn != turn {
+        return Ok(None);
+    }
+    let merged = ours.save_merged(base, path, None)?;
+    let projects = shared_files_changed(&ours, base);
+    written.done = Some((ours, merged.clone()));
+    written.rules = projects.clone();
+    // Not held for the rules, which a quit needn't wait for.
+    drop(written);
+    let notes = update_rules(&projects, path);
+    lock().rules.clear();
+    Ok(Some((merged, notes)))
+}
+
+/// The projects in `ours` whose shared files aren't as in `base`.
+fn shared_files_changed(ours: &Config, base: &Config) -> Vec<PathBuf> {
+    ours.projects
+        .iter()
+        .filter(|project| {
+            project.shared_files.as_slice()
+                != base
+                    .project(&project.path)
+                    .map_or(&[][..], |prior| prior.shared_files.as_slice())
+        })
+        .map(|project| project.path.clone())
+        .collect()
+}
+
+/// Brings the projects' ignore rules in line with the config saved at
+/// `path`, and returns what went wrong.
+fn update_rules(projects: &[PathBuf], path: &Path) -> Vec<String> {
+    projects
+        .iter()
+        .filter_map(|project| {
+            shared_files::sync_exclude(project, path)
+                .err()
+                .map(|error| format!("{error:#}"))
+        })
+        .collect()
+}
+
+/// As [`shortcut`], for the few that are plain Ctrl off macOS.
+fn shortcut_plain(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
 /// How a shortcut reads on this platform, such as ⌘T or Ctrl+Shift+T.
 pub fn shortcut(key: &str) -> String {
     if cfg!(target_os = "macos") {
@@ -8176,6 +8339,9 @@ mod scm_panel;
 
 #[path = "workspace_cleanup.rs"]
 mod clean_up;
+
+#[path = "workspace_appearance.rs"]
+mod appearance;
 
 #[path = "workspace_avatars.rs"]
 mod project_avatars;

@@ -10,11 +10,13 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::shared_files::SharedFile;
+use crate::theme::{MonoFont, Theme};
 
 /// Settings this copy doesn't know, written by a newer one (or one built
 /// from a branch), kept as they were so saving doesn't erase them: serde
@@ -29,6 +31,9 @@ pub struct Config {
     pub version: u32,
     pub projects: Vec<ProjectConfig>,
     pub layout: Layout,
+    pub theme: Theme,
+    /// The font of terminals, the editor and diffs.
+    pub font: MonoFont,
     /// Unknown settings at the top level.
     pub extra: Extra,
     /// Unknown settings in `layout`, kept here so [`Layout`] stays `Copy`.
@@ -44,8 +49,24 @@ struct ConfigFile {
     projects: Vec<ProjectConfig>,
     #[serde(default)]
     layout: LayoutFile,
+    #[serde(
+        default,
+        deserialize_with = "known",
+        skip_serializing_if = "is_default"
+    )]
+    theme: Theme,
+    #[serde(
+        default,
+        deserialize_with = "known",
+        skip_serializing_if = "is_default"
+    )]
+    font: MonoFont,
     #[serde(flatten)]
     extra: Extra,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -62,6 +83,8 @@ impl From<ConfigFile> for Config {
             version: file.version,
             projects: file.projects,
             layout: file.layout.layout,
+            theme: file.theme,
+            font: file.font,
             extra: file.extra,
             layout_extra: file.layout.extra,
         }
@@ -77,6 +100,8 @@ impl From<Config> for ConfigFile {
                 layout: config.layout,
                 extra: config.layout_extra,
             },
+            theme: config.theme,
+            font: config.font,
             extra: config.extra,
         }
     }
@@ -90,16 +115,20 @@ pub struct Layout {
     pub right: Sidebar,
     /// What the right sidebar shows. A field added later, so files without
     /// it get the default, and so does a panel only a newer copy knows.
-    #[serde(default, deserialize_with = "known_panel")]
+    #[serde(default, deserialize_with = "known")]
     pub panel: Panel,
     /// Whether the left sidebar lists only the starred worktrees.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starred: bool,
 }
 
-/// A panel this copy doesn't know, saved by a newer one, opens as the
-/// default instead of making the whole file unreadable.
-fn known_panel<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Panel, D::Error> {
+/// A panel, theme or font this copy doesn't know, saved by a newer one, is
+/// the default instead of making the whole file unreadable.
+fn known<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
@@ -228,15 +257,34 @@ impl Config {
 
     /// Saves what changed since `base`, the config as last read or saved,
     /// into whatever another copy of Heatblast has saved meanwhile. Returns
-    /// the merged config, now on disk.
-    pub fn save_merged(&self, base: &Config, path: &Path) -> Result<Config> {
+    /// the merged config, now on disk. While another copy is saving it
+    /// waits, up to `wait` if there's one.
+    pub fn save_merged(
+        &self,
+        base: &Config,
+        path: &Path,
+        wait: Option<Duration>,
+    ) -> Result<Config> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         // Held until the merged file is in place, so two copies saving at
         // once take turns.
         let lock = fs::File::create(path.with_extension("json.lock"))?;
-        lock.lock()?;
+        match wait {
+            None => lock.lock()?,
+            Some(wait) => {
+                let until = Instant::now() + wait;
+                while let Err(error) = lock.try_lock() {
+                    match error {
+                        fs::TryLockError::WouldBlock if Instant::now() < until => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        error => return Err(error).context("another Heatblast is saving"),
+                    }
+                }
+            }
+        }
         let theirs = Config::load(path)?;
         if theirs.is_newer() {
             anyhow::bail!(
@@ -295,17 +343,21 @@ pub fn merge(base: &Config, ours: &Config, theirs: &Config) -> Config {
         version: VERSION,
         projects,
         layout: merge_layout(&base.layout, &ours.layout, &theirs.layout),
+        theme: pick(base.theme, ours.theme, theirs.theme),
+        font: pick(base.font, ours.font, theirs.font),
         extra: merge_extra(&base.extra, &ours.extra, &theirs.extra),
         layout_extra: merge_extra(&base.layout_extra, &ours.layout_extra, &theirs.layout_extra),
     }
 }
 
+/// Ours if it changed here, or else theirs.
+fn pick<T: PartialEq>(base: T, ours: T, theirs: T) -> T {
+    if ours != base { ours } else { theirs }
+}
+
 /// Each part by itself: showing only starred worktrees in one copy doesn't
 /// undo the panel picked in the other.
 fn merge_layout(base: &Layout, ours: &Layout, theirs: &Layout) -> Layout {
-    fn pick<T: PartialEq>(base: T, ours: T, theirs: T) -> T {
-        if ours != base { ours } else { theirs }
-    }
     Layout {
         left: pick(base.left, ours.left, theirs.left),
         right: pick(base.right, ours.right, theirs.right),
@@ -394,7 +446,7 @@ mod tests {
             ..SharedFile::default()
         });
         config.projects.push(project);
-        let saved = config.save_merged(&Config::default(), &path).unwrap();
+        let saved = config.save_merged(&Config::default(), &path, None).unwrap();
         config.version = VERSION;
         assert_eq!(saved, config);
         assert_eq!(Config::load(&path).unwrap(), config);
@@ -429,7 +481,7 @@ mod tests {
         fs::write(&path, "not json").unwrap();
         assert!(Config::load(&path).is_err());
         // A broken file is never saved over.
-        assert!(config.save_merged(&Config::default(), &path).is_err());
+        assert!(config.save_merged(&Config::default(), &path, None).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "not json");
     }
 
@@ -440,7 +492,7 @@ mod tests {
         let mut start = Config::default();
         start.projects.push(ProjectConfig::new("/shared".into()));
         start.projects.push(ProjectConfig::new("/old".into()));
-        let start = start.save_merged(&Config::default(), &path).unwrap();
+        let start = start.save_merged(&Config::default(), &path, None).unwrap();
 
         // Both copies read the same file.
         let (base_a, mut a) = (start.clone(), start.clone());
@@ -450,10 +502,10 @@ mod tests {
         // base branch on the shared one.
         a.projects.push(ProjectConfig::new("/from-a".into()));
         a.layout.left.width = 300.;
-        a.save_merged(&base_a, &path).unwrap();
+        a.save_merged(&base_a, &path, None).unwrap();
         b.projects.retain(|p| p.path != Path::new("/old"));
         b.project_mut(Path::new("/shared")).unwrap().base_branch = Some("develop".into());
-        let merged = b.save_merged(&base_b, &path).unwrap();
+        let merged = b.save_merged(&base_b, &path, None).unwrap();
 
         let paths: Vec<_> = merged.projects.iter().map(|p| p.path.clone()).collect();
         assert_eq!(paths, [PathBuf::from("/shared"), PathBuf::from("/from-a")]);
@@ -520,11 +572,11 @@ mod tests {
             ..SharedFile::default()
         });
         base.projects.push(project);
-        let base = base.save_merged(&Config::default(), &path).unwrap();
+        let base = base.save_merged(&Config::default(), &path, None).unwrap();
 
         let mut first = base.clone();
         first.projects[0].shared_files.clear();
-        first.save_merged(&base, &path).unwrap();
+        first.save_merged(&base, &path, None).unwrap();
 
         let mut second = base.clone();
         let added = SharedFile {
@@ -532,7 +584,7 @@ mod tests {
             ..SharedFile::default()
         };
         second.projects[0].shared_files.push(added.clone());
-        let merged = second.save_merged(&base, &path).unwrap();
+        let merged = second.save_merged(&base, &path, None).unwrap();
         assert_eq!(merged.projects[0].shared_files, [added]);
     }
 
@@ -545,7 +597,7 @@ mod tests {
         let config = Config::load(&path).unwrap();
         assert!(config.is_newer());
         assert_eq!(config.projects.len(), 1);
-        assert!(config.save_merged(&config, &path).is_err());
+        assert!(config.save_merged(&config, &path, None).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), newer);
     }
 
@@ -579,7 +631,7 @@ mod tests {
         a.collapsed = true;
         a.shared_files[0].mode = crate::shared_files::ShareMode::Copy;
         ours.layout.left.width = 300.;
-        ours.save_merged(&base, &path).unwrap();
+        ours.save_merged(&base, &path, None).unwrap();
 
         let saved: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -687,7 +739,7 @@ mod tests {
         std::os::unix::fs::symlink(&real, &path).unwrap();
         let mut config = Config::default();
         config.projects.push(ProjectConfig::new("/p".into()));
-        config.save_merged(&Config::default(), &path).unwrap();
+        config.save_merged(&Config::default(), &path, None).unwrap();
         assert!(
             fs::symlink_metadata(&path)
                 .unwrap()
@@ -695,5 +747,28 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(Config::load(&real).unwrap().projects.len(), 1);
+    }
+
+    /// The usual theme and font aren't written, and ones only a newer copy
+    /// has leave the rest of the file readable.
+    #[test]
+    fn a_theme_and_font_are_read_and_written() {
+        let config = Config {
+            theme: Theme::CatppuccinMocha,
+            font: MonoFont::System,
+            ..Config::default()
+        };
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["theme"], "catppuccin-mocha");
+        assert_eq!(json["font"], "system");
+        assert_eq!(serde_json::from_value::<Config>(json).unwrap(), config);
+        let json = serde_json::to_value(Config::default()).unwrap();
+        assert!(json.get("theme").is_none() && json.get("font").is_none());
+
+        let newer = r#"{"theme": "solarized", "font": 3, "projects": [{"path": "/a"}]}"#;
+        let config: Config = serde_json::from_str(newer).unwrap();
+        assert_eq!(config.theme, Theme::HeatblastDark);
+        assert_eq!(config.font, MonoFont::JetbrainsMono);
+        assert_eq!(config.projects.len(), 1);
     }
 }

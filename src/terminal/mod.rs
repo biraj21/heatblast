@@ -18,6 +18,7 @@ pub mod foreground;
 pub mod glyphs;
 pub mod keys;
 pub mod mouse;
+mod scheme;
 pub mod shell_history;
 pub mod snapshot;
 
@@ -247,6 +248,7 @@ pub struct TerminalView {
     /// only when its status dot would change.
     on_screen: bool,
     replies: Arc<AtomicUsize>,
+    asked_scheme: scheme::Asked,
     reply_budget: ReplyBudget,
     layout: Rc<Cell<Layout>>,
     scroll_remainder: Pixels,
@@ -370,6 +372,7 @@ pub struct Spawned {
     sender: EventLoopSender,
     events: mpsc::UnboundedReceiver<TermEvent>,
     replies: Arc<AtomicUsize>,
+    asked_scheme: scheme::Asked,
     #[cfg(unix)]
     process: (i32, std::fs::File),
     history: Option<ShellHistory>,
@@ -386,7 +389,7 @@ impl Spawned {
 /// The PTY thread, which hands back the PTY when it stops.
 #[cfg(unix)]
 type PtyThread = std::thread::JoinHandle<(
-    EventLoop<tty::Pty, EventProxy>,
+    EventLoop<scheme::Watched, EventProxy>,
     alacritty_terminal::event_loop::State,
 )>;
 
@@ -581,6 +584,8 @@ fn spawn_with(
     #[cfg(unix)]
     let process = (pty.child().id() as i32, pty.file().try_clone()?);
 
+    let asked_scheme = scheme::Asked::default();
+    let pty = scheme::Watched::new(pty, asked_scheme.clone());
     let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
     let sender = event_loop.channel();
     let thread = event_loop.spawn();
@@ -599,6 +604,7 @@ fn spawn_with(
         sender,
         events,
         replies,
+        asked_scheme,
         #[cfg(unix)]
         process,
         history,
@@ -613,6 +619,7 @@ impl TerminalView {
             sender,
             mut events,
             replies,
+            asked_scheme,
             #[cfg(unix)]
             process,
             history,
@@ -659,6 +666,7 @@ impl TerminalView {
             last_output: None,
             on_screen: true,
             replies,
+            asked_scheme,
             reply_budget: ReplyBudget::new(),
             layout: Rc::default(),
             scroll_remainder: px(0.),
@@ -1302,7 +1310,17 @@ impl TerminalView {
             TermEvent::Bell => cx.emit(TerminalEvent::Bell),
             // Replies to programs that ask the terminal a question, such as
             // where the cursor is. Some programs wait for the answer.
-            TermEvent::PtyWrite(text) => self.write(text.into_bytes()),
+            TermEvent::PtyWrite(text) => {
+                // Programs may check for the mode before turning it on, and
+                // `Term` says it doesn't know it: it's on (1) or off (2).
+                let text = if text == "\x1b[?2031;0$y" {
+                    let state = if self.wants_scheme() { 1 } else { 2 };
+                    format!("\x1b[?2031;{state}$y")
+                } else {
+                    text
+                };
+                self.write(text.into_bytes())
+            }
             TermEvent::ClipboardStore(_, text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text))
             }
@@ -1597,6 +1615,23 @@ impl TerminalView {
         };
         if let Some(bytes) = mouse::encode(&report, mode) {
             self.write(bytes);
+        }
+    }
+
+    /// Whether the program in front asked to be told of a change of theme.
+    fn wants_scheme(&self) -> bool {
+        #[cfg(unix)]
+        let front = foreground::foreground_group(&self.process.1);
+        #[cfg(not(unix))]
+        let front = Some(1);
+        !self.exited && self.asked_scheme.by(front)
+    }
+
+    /// The theme changed: tells the program in front, if it asked, so it can
+    /// change its own colours too.
+    pub fn theme_changed(&self) {
+        if self.wants_scheme() {
+            self.write(scheme::report(theme::current().is_light()).as_bytes());
         }
     }
 
@@ -2100,7 +2135,7 @@ fn window_size(layout: &Layout) -> WindowSize {
 }
 
 fn terminal_font() -> Font {
-    let mut font = font(theme::MONO_FONT);
+    let mut font = font(theme::mono_font());
     font.fallbacks = Some(FontFallbacks::from_fonts(vec![
         "SF Mono".into(),
         "Menlo".into(),
@@ -2124,6 +2159,12 @@ struct TextStyle {
     strikethrough: bool,
 }
 
+/// Whether `c` is one of the characters fonts made for terminals put icons
+/// at: Unicode leaves them to whoever uses them.
+fn is_icon(c: char) -> bool {
+    matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}')
+}
+
 /// A run of cells drawn as one piece of text.
 struct Batch {
     row: usize,
@@ -2131,6 +2172,8 @@ struct Batch {
     cols: usize,
     text: String,
     style: TextStyle,
+    /// An icon the terminal's font lacks, drawn from the one that has it.
+    icon: bool,
 }
 
 fn background(term: &Term<EventProxy>) -> Hsla {
@@ -2174,7 +2217,7 @@ struct Frame {
     /// Box-drawing and block characters, drawn as shapes.
     shapes: Vec<(Bounds<Pixels>, glyphs::Shape, Hsla)>,
     lines: Vec<(Point<Pixels>, ShapedLine)>,
-    cursor: Option<(Bounds<Pixels>, CursorShape, bool)>,
+    cursor: Option<(Bounds<Pixels>, CursorShape, Hsla, bool)>,
     /// Text an input method is composing, drawn over everything else.
     composition: Option<(Bounds<Pixels>, ShapedLine)>,
     line_height: Pixels,
@@ -2357,7 +2400,18 @@ fn prepare_frame(
     let content = term.renderable_content();
     let palette = content.colors;
     let default_bg = colors::resolve(Color::Named(NamedColor::Background), palette);
-    let cursor_color = colors::to_hsla(colors::resolve(Color::Named(NamedColor::Cursor), palette));
+    let mut cursor_color = colors::resolve(Color::Named(NamedColor::Cursor), palette);
+    if colors::may_clash(true, palette)
+        && colors::is_themes(Color::Named(NamedColor::Cursor), palette)
+    {
+        cursor_color = colors::readable(cursor_color, default_bg);
+    }
+    let cursor_color = colors::to_hsla(cursor_color);
+    // Not the cursor's, which a program can hide.
+    let composed_color = colors::to_hsla(colors::readable(
+        colors::resolve(Color::Named(NamedColor::Foreground), palette),
+        default_bg,
+    ));
     let selection = content.selection;
     let cursor = content.cursor;
     let cursor_at = term::point_to_viewport(content.display_offset, cursor.point);
@@ -2400,6 +2454,8 @@ fn prepare_frame(
     let mut batches: Vec<Batch> = Vec::new();
     let mut open: Option<Batch> = None;
     let mut next_match = 0;
+    // The last pair checked, as neighbouring cells mostly share theirs.
+    let mut last_readable = None;
 
     for indexed in content.display_iter {
         let Some(at) = term::point_to_viewport(content.display_offset, indexed.point) else {
@@ -2430,18 +2486,48 @@ fn prepare_frame(
         if cell.flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
         }
-        let mut bg = (bg != default_bg).then(|| colors::to_hsla(bg));
-        let mut fg = colors::to_hsla(fg);
+        let mut themes = colors::is_themes(cell.fg, palette) || colors::is_themes(cell.bg, palette);
+        let mut plain = bg == default_bg;
         if let Some(current) = match_at(found, &mut next_match, indexed.point) {
-            bg = Some(if current {
-                theme::terminal_find_current()
+            bg = colors::rgb(if current {
+                theme::palette().terminal_find_current
             } else {
-                theme::find_match()
+                theme::palette().find_match
             });
+            (themes, plain) = (true, false);
         }
         if selection.is_some_and(|range| range.contains(indexed.point)) {
-            bg = Some(theme::terminal_selection());
+            bg = colors::rgb(theme::palette().terminal_selection);
+            (themes, plain) = (true, false);
         }
+        // Blocks and icons are pictures, whose colours can be close on
+        // purpose, as where one part of a prompt meets the next. Not in
+        // the colour of plain text, though.
+        let drawn_in = if cell.flags.contains(Flags::INVERSE) {
+            cell.bg
+        } else {
+            cell.fg
+        };
+        let picture = || {
+            drawn_in != Color::Named(NamedColor::Foreground)
+                && (is_icon(cell.c) || glyphs::shape(cell.c).is_some())
+        };
+        if themes
+            && colors::may_clash(plain, palette)
+            && !colors::hides(cell.fg, cell.bg)
+            && !picture()
+        {
+            fg = match last_readable {
+                Some((text, on, shown)) if (text, on) == (fg, bg) => shown,
+                _ => {
+                    let shown = colors::readable(fg, bg);
+                    last_readable = Some((fg, bg, shown));
+                    shown
+                }
+            };
+        }
+        let mut bg = (!plain).then(|| colors::to_hsla(bg));
+        let mut fg = colors::to_hsla(fg);
         if block_cursor && cursor_at == Some(at) {
             bg = Some(cursor_color);
             fg = background;
@@ -2499,6 +2585,7 @@ fn prepare_frame(
                     cols: 1,
                     text: c.to_string(),
                     style,
+                    icon: false,
                 });
             }
         } else {
@@ -2511,6 +2598,7 @@ fn prepare_frame(
                 cols: width,
                 text,
                 style,
+                icon: is_icon(c),
             });
         }
     }
@@ -2531,7 +2619,14 @@ fn prepare_frame(
         _ if block_cursor || composing => None,
         shape => cursor_at
             .filter(|at| at.line < rows && at.column.0 < cols)
-            .map(|at| (cell_bounds(at.line, at.column.0, 1), shape, focused)),
+            .map(|at| {
+                (
+                    cell_bounds(at.line, at.column.0, 1),
+                    shape,
+                    cursor_color,
+                    focused,
+                )
+            }),
     };
     drop(term);
 
@@ -2547,9 +2642,15 @@ fn prepare_frame(
             } else {
                 text
             };
+            let family = if batch.icon {
+                theme::TERMINAL_ICON_FONT.into()
+            } else {
+                font.family.clone()
+            };
             let run = TextRun {
                 len: text.len(),
                 font: Font {
+                    family,
                     weight: if batch.style.bold {
                         FontWeight::BOLD
                     } else {
@@ -2583,11 +2684,11 @@ fn prepare_frame(
         let run = TextRun {
             len: text.len(),
             font: font.clone(),
-            color: theme::text(),
+            color: composed_color,
             background_color: None,
             underline: Some(UnderlineStyle {
                 thickness: px(1.),
-                color: Some(theme::text()),
+                color: Some(composed_color),
                 wavy: false,
             }),
             strikethrough: None,
@@ -2677,8 +2778,7 @@ fn paint_frame_contents(frame: Frame, window: &mut Window, cx: &mut App) {
     for (origin, line) in frame.lines {
         let _ = line.paint(origin, frame.line_height, TextAlign::Left, None, window, cx);
     }
-    if let Some((bounds, shape, focused)) = frame.cursor {
-        let color = theme::terminal_cursor();
+    if let Some((bounds, shape, color, focused)) = frame.cursor {
         let quad = match shape {
             CursorShape::Beam if focused => fill(
                 Bounds::new(bounds.origin, size(px(2.), bounds.size.height)),
@@ -2924,6 +3024,45 @@ mod tests {
         cx.simulate_keystrokes("enter");
         wait_for_screen(&view, &mut cx, "the committed text", |s| {
             lines_equal(s, "日本é") == 1
+        });
+    }
+
+    /// A program that asked hears of each change of theme, and gets the new
+    /// background when it asks for that. The shell after it hears nothing.
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn programs_that_ask_are_told_the_theme_changed(cx: &mut TestAppContext) {
+        let (view, mut cx) = open(cx).await;
+        wait_for_screen(&view, &mut cx, "the prompt", |s| !s.trim().is_empty());
+        let change = |cx: &mut VisualTestContext, theme| {
+            view.update(cx, |view, _| {
+                theme::set(theme, Default::default());
+                view.theme_changed();
+            })
+        };
+        // Nobody asked yet, so nothing is typed at the prompt.
+        change(&mut cx, theme::Theme::HeatblastLight);
+        view.update(&mut cx, |view, _| {
+            view.type_text("clear; sh -c \"printf '\\033[?2031h\\033[?2031\\044preadyx'; cat\"\r")
+        });
+        wait_for_screen(&view, &mut cx, "the mode's state", |s| {
+            s.contains("^[[?2031;1$y")
+        });
+        change(&mut cx, theme::Theme::HeatblastDark);
+        wait_for_screen(&view, &mut cx, "dark", |s| s.contains("^[[?997;1n"));
+        change(&mut cx, theme::Theme::CatppuccinLatte);
+        wait_for_screen(&view, &mut cx, "light", |s| s.contains("^[[?997;2n"));
+
+        // Killed, so it never turned the mode off.
+        view.update(&mut cx, |view, _| view.type_text("\x03"));
+        view.update(&mut cx, |view, _| view.type_text("clear; echo ne''xt\r"));
+        wait_for_screen(&view, &mut cx, "the shell", |s| {
+            s.contains("next") && !s.contains("997")
+        });
+        change(&mut cx, theme::Theme::HeatblastDark);
+        view.update(&mut cx, |view, _| view.type_text("echo do''ne\r"));
+        wait_for_screen(&view, &mut cx, "no report", |s| {
+            s.contains("done") && !s.contains("997")
         });
     }
 

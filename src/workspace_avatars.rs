@@ -206,7 +206,7 @@ impl Workspace {
                 .text_size(px(9.))
                 .line_height(px(SIZE))
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme::text())
+                .text_color(theme::initials_text())
                 .child(avatars::initials(owner))
                 .into_any_element(),
         }

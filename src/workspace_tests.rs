@@ -2669,7 +2669,7 @@ async fn another_copys_projects_show_up_here(cx: &mut TestAppContext) {
         let base = Config::load(&config_path).unwrap();
         let mut config = base.clone();
         change(&mut config);
-        config.save_merged(&base, &config_path).unwrap();
+        config.save_merged(&base, &config_path, None).unwrap();
     };
     theirs(&|c| c.projects.push(ProjectConfig::new(other.clone())));
     // Saving anything here takes it in.
@@ -4660,6 +4660,161 @@ fn sidebar_avatar_screenshots() {
     }
 }
 
+/// The settings menu, then a diff, a file and a terminal in each theme.
+/// `cargo test theme_screenshots -- --ignored`.
+#[test]
+#[ignore = "writes screenshots"]
+#[cfg(target_os = "macos")]
+fn theme_screenshots() {
+    use gpui::{AppContext as _, HeadlessAppContext, size};
+
+    let out = std::env::var_os("HEATBLAST_SCREENSHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/screenshots"));
+    fs::create_dir_all(&out).unwrap();
+    let (dir, root) = repo();
+    let code = "// Renews a session that is about to end.\nuse std::time::Duration;\n\n\
+                #[derive(Debug)]\npub struct Session {\n    id: String,\n}\n\n\
+                pub fn refresh(id: &str) -> Option<Session> {\n    \
+                let left = Duration::from_secs(30);\n    renew(id, left)\n}\n";
+    fs::write(root.join("session.rs"), code).unwrap();
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-q", "-m", "Add sessions"]);
+    let changed = code.replace("from_secs(30)", "from_secs(60)").replace(
+        "    renew(id, left)",
+        "    if id.is_empty() {\n        return None;\n    }\n    renew(id, left)",
+    );
+    fs::write(root.join("session.rs"), changed).unwrap();
+    add_worktree(&root, "feat-login");
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+        Arc::new(crate::icons::Assets),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx.update(crate::init);
+    let config_path = dir.path().join("config.json");
+    let window = cx
+        .open_window(size(px(1180.), px(560.)), move |window, cx| {
+            cx.new(|cx| Workspace::new(config_path, window, cx))
+        })
+        .unwrap();
+    let settle = |cx: &mut HeadlessAppContext| {
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let shoot = |cx: &mut HeadlessAppContext, name: String| {
+        cx.update_window(window.into(), |_, window, _| window.refresh())
+            .unwrap();
+        cx.run_until_parked();
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(out.join(format!("theme-{name}.png")))
+            .unwrap();
+    };
+    cx.update(|app| {
+        window
+            .update(app, |w, _, cx| w.insert_project(root.clone(), cx))
+            .unwrap()
+    });
+    settle(&mut cx);
+    let path = cx.update(|app| {
+        window
+            .update(app, |w, window, cx| {
+                let path = w.projects[0].worktrees[0].entry.path.clone();
+                w.toggle_star(&path, cx);
+                w.select(path.clone(), window, cx);
+                w.open_terminal(&path, window, cx);
+                path
+            })
+            .unwrap()
+    });
+    settle(&mut cx);
+    cx.update(|app| {
+        window
+            .update(app, |w, window, cx| {
+                let terminal = w.sessions[&path].terminals().next().unwrap().clone();
+                // The 16 colours as text, dim and bold, some icons, and
+                // characters that must not join into one.
+                let line = "clear; for i in 0 1 2 3 4 5 6 7; do \
+                            printf \"\\033[3${i}mcolour \\033[9${i}mbright \\033[0m\"; done; \
+                            printf '\\n\\033[2mdim\\033[0m plain \\033[1mbold\\033[0m \
+                            \\ue0a0 \\uf07b \\ue7a8 \\uf179 != => ->\\n'; \
+                            printf '\\033[7m reversed \\033[0;39;40m plain on black '; \
+                            for i in 1 2 3 4 5 6 7; do \
+                            printf \"\\033[30;4${i}m black \\033[37;4${i}m white \"; done; \
+                            printf '\\033[0m\\n'\n";
+                terminal.read(cx).type_text(line);
+                w.toggle_app_settings(window, cx);
+            })
+            .unwrap()
+    });
+    settle(&mut cx);
+    for (font, name) in [
+        (theme::MonoFont::JetbrainsMono, "terminal"),
+        (theme::MonoFont::System, "terminal-system-font"),
+    ] {
+        cx.update(|app| {
+            window
+                .update(app, |w, _, cx| w.pick_font(font, cx))
+                .unwrap()
+        });
+        for theme in theme::Theme::ALL {
+            cx.update(|app| {
+                window
+                    .update(app, |w, _, cx| w.pick_theme(theme, cx))
+                    .unwrap()
+            });
+            shoot(&mut cx, format!("{}-{name}", theme.name()));
+        }
+    }
+    // A program that sets only the background, to each theme's text colour.
+    for (theme, color) in [
+        (theme::Theme::HeatblastLight, "#24272e"),
+        (theme::Theme::HeatblastDark, "#d5d7dd"),
+    ] {
+        cx.update(|app| {
+            window
+                .update(app, |w, _, cx| {
+                    w.pick_theme(theme, cx);
+                    let terminal = w.sessions[&path].terminals().next().unwrap().clone();
+                    let line = format!("printf '\\033]11;{color}\\007'\n");
+                    terminal.read(cx).type_text(&line);
+                })
+                .unwrap()
+        });
+        settle(&mut cx);
+        shoot(&mut cx, format!("{}-own-background", theme.name()));
+    }
+    for view in ["diff", "file"] {
+        cx.update(|app| {
+            window
+                .update(app, |w, window, cx| {
+                    w.modal = None;
+                    w.pick_font(theme::MonoFont::JetbrainsMono, cx);
+                    if view == "diff" {
+                        w.open_review(&path, Review::Local, None, window, cx);
+                    } else {
+                        w.open_file(&path, Path::new("session.rs"), window, cx);
+                    }
+                })
+                .unwrap()
+        });
+        settle(&mut cx);
+        for theme in theme::Theme::ALL {
+            cx.update(|app| {
+                window
+                    .update(app, |w, _, cx| w.pick_theme(theme, cx))
+                    .unwrap()
+            });
+            shoot(&mut cx, format!("{}-{view}", theme.name()));
+        }
+    }
+}
+
 /// Adds a worktree called `name`, on a new branch, beside the repository.
 fn add_worktree(root: &Path, name: &str) {
     let path = root.with_file_name(name);
@@ -6230,7 +6385,7 @@ async fn each_list_keeps_its_place_however_its_switched(cx: &mut TestAppContext)
         let base = Config::load(&config_path).unwrap();
         let mut theirs = base.clone();
         theirs.layout.starred = starred;
-        theirs.save_merged(&base, &config_path).unwrap();
+        theirs.save_merged(&base, &config_path, None).unwrap();
         // Saving anything here takes it in.
         workspace.update(&mut cx, |w, cx| {
             w.starred_folded.insert(root.clone());
@@ -6245,6 +6400,252 @@ async fn each_list_keeps_its_place_however_its_switched(cx: &mut TestAppContext)
         let y = if starred { px(0.) } else { px(-20.) };
         assert_eq!(at(&mut cx), (starred, y), "switched here");
     }
+}
+
+/// The settings open over the window from their button or their shortcut.
+/// A theme or font picked there is on at once, and still is after a restart.
+#[gpui::test]
+async fn a_theme_and_font_are_picked_and_kept(cx: &mut TestAppContext) {
+    use theme::{MonoFont, Theme};
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let (window, mut cx) = open(cx, config_path.clone());
+    let workspace = window.root(&mut cx).unwrap();
+    assert_eq!(theme::current(), Theme::HeatblastDark);
+    assert_eq!(theme::mono_font(), "JetBrains Mono NL");
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+
+    click(&mut cx, "app-settings");
+    let button = cx.debug_bounds("app-settings").unwrap();
+    let menu = cx.debug_bounds("app-settings-menu").unwrap();
+    assert!(menu.bottom() <= button.top(), "the menu covers its button");
+    let before = theme::text();
+    click(&mut cx, "theme-Catppuccin Latte");
+    assert_eq!(theme::current(), Theme::CatppuccinLatte);
+    assert_ne!(theme::text(), before);
+    // The editor's own theme goes with it.
+    cx.update(|_, cx| {
+        let editor = gpui_component::Theme::global(cx);
+        assert!(!editor.mode.is_dark());
+        assert_eq!(editor.foreground, theme::text());
+    });
+    // It stays open, to try another.
+    let system = format!("font-{}", MonoFont::System.name());
+    click(&mut cx, Box::leak(system.into_boxed_str()));
+    assert_eq!(theme::mono_font(), MonoFont::System.family());
+
+    // Esc closes it, and so do its shortcut and a click elsewhere.
+    let is_open = |cx: &VisualTestContext| workspace.read_with(cx, |w, _| w.modal.is_some());
+    cx.simulate_keystrokes("escape");
+    assert!(!is_open(&cx));
+    cx.dispatch_action(ShowSettings);
+    assert!(is_open(&cx));
+    cx.dispatch_action(ShowSettings);
+    assert!(!is_open(&cx));
+    click(&mut cx, "app-settings");
+    assert!(is_open(&cx));
+    click(&mut cx, "app-settings");
+    assert!(!is_open(&cx));
+
+    wait_for(&mut cx, "the config to save", |cx| {
+        workspace.read_with(cx, |w, _| !w.config_saving)
+    });
+    theme::set(Theme::default(), MonoFont::default());
+    let (_again, _cx) = open(&mut cx, config_path);
+    assert_eq!(theme::current(), Theme::CatppuccinLatte);
+    assert_eq!(theme::mono_font(), MonoFont::System.family());
+}
+
+/// The settings work from the keyboard alone: their shortcut, the arrow
+/// keys through both lists, Return or Space to pick, and Esc.
+#[gpui::test]
+async fn settings_are_picked_with_the_keyboard(cx: &mut TestAppContext) {
+    use theme::{MonoFont, Theme};
+    let dir = tempfile::tempdir().unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    cx.dispatch_action(ShowSettings);
+    // From the theme that's on, and no further than the first or last.
+    cx.simulate_keystrokes("up down down");
+    assert_eq!(
+        theme::current(),
+        Theme::HeatblastDark,
+        "moving picks nothing"
+    );
+    cx.simulate_keystrokes("enter");
+    assert_eq!(theme::current(), Theme::CatppuccinMocha);
+    cx.simulate_keystrokes("down down down down down down space");
+    assert_eq!(theme::mono_font(), MonoFont::System.family());
+    cx.simulate_keystrokes("up enter");
+    assert_eq!(theme::mono_font(), MonoFont::JetbrainsMono.family());
+    assert_eq!(theme::current(), Theme::CatppuccinMocha);
+    cx.simulate_keystrokes("escape");
+    assert!(workspace.read_with(&cx, |w, _| w.modal.is_none()));
+    // It opens on the theme that's on now.
+    cx.dispatch_action(ShowSettings);
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(theme::current(), Theme::CatppuccinLatte);
+}
+
+/// A theme picked just before quitting is saved, even if another copy of
+/// Heatblast is saving at that moment.
+#[gpui::test]
+async fn quitting_saves_a_theme_just_picked(cx: &mut TestAppContext) {
+    use theme::Theme;
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let (window, mut cx) = open(cx, config_path.clone());
+    let workspace = window.root(&mut cx).unwrap();
+    wait_for(&mut cx, "the config to save", |cx| {
+        workspace.read_with(cx, |w, _| !w.config_saving)
+    });
+
+    let lock = fs::File::create(config_path.with_extension("json.lock")).unwrap();
+    lock.lock().unwrap();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(lock);
+    });
+    // In one update, so the save in the background hasn't begun.
+    let quit = workspace.update_in(&mut cx, |w, window, cx| {
+        w.pick_theme(Theme::CatppuccinMocha, cx);
+        w.confirm_quit(window, cx)
+    });
+    assert!(quit);
+    other.join().unwrap();
+    let saved = Config::load(&config_path).unwrap();
+    assert_eq!(saved.theme, Theme::CatppuccinMocha);
+}
+
+/// A save that finished in the background, but wasn't taken in yet, doesn't
+/// win over what was picked after it, even if that's a change back. What
+/// another copy saved is kept.
+#[gpui::test]
+async fn quitting_saves_a_theme_changed_back(cx: &mut TestAppContext) {
+    use theme::{MonoFont, Theme};
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let (window, mut cx) = open(cx, config_path.clone());
+    let workspace = window.root(&mut cx).unwrap();
+    wait_for(&mut cx, "the config to save", |cx| {
+        workspace.read_with(cx, |w, _| !w.config_saving)
+    });
+    workspace.update(&mut cx, |w, cx| {
+        let mut theirs = w.config.clone();
+        theirs.font = MonoFont::System;
+        theirs
+            .save_merged(&w.config_base, &config_path, None)
+            .unwrap();
+        w.pick_theme(Theme::CatppuccinMocha, cx);
+        let sent = w.config.clone();
+        let merged = sent
+            .save_merged(&w.config_base, &config_path, None)
+            .unwrap();
+        w.config_written.lock().unwrap().done = Some((sent, merged));
+        w.pick_theme(Theme::HeatblastDark, cx);
+        w.save_config_now().unwrap();
+    });
+    let saved = Config::load(&config_path).unwrap();
+    assert_eq!(saved.theme, Theme::HeatblastDark);
+    assert_eq!(saved.font, MonoFont::System);
+}
+
+/// A save that was queued before the quit's own, but starts after it, has
+/// older settings and leaves the file alone.
+#[gpui::test]
+async fn a_queued_save_never_undoes_the_one_at_quit(cx: &mut TestAppContext) {
+    use theme::Theme;
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let (window, mut cx) = open(cx, config_path.clone());
+    let workspace = window.root(&mut cx).unwrap();
+    wait_for(&mut cx, "the config to save", |cx| {
+        workspace.read_with(cx, |w, _| !w.config_saving)
+    });
+    let queued = workspace.update(&mut cx, |w, cx| {
+        w.pick_theme(Theme::HeatblastLight, cx);
+        let slot = w.config_written.clone();
+        let turn = slot.lock().unwrap().turn;
+        let (ours, base) = (w.config.clone(), w.config_base.clone());
+        w.pick_theme(Theme::CatppuccinMocha, cx);
+        w.save_config_now().unwrap();
+        save_in_background(&slot, turn, ours, &base, &config_path).unwrap()
+    });
+    assert!(queued.is_none());
+    let saved = Config::load(&config_path).unwrap();
+    assert_eq!(saved.theme, Theme::CatppuccinMocha);
+}
+
+/// Quitting updates the ignore rules of a file just shared, but doesn't
+/// wait for ever for another copy that has the repository's rules locked.
+/// The settings are saved either way.
+#[gpui::test]
+async fn quitting_never_hangs_on_a_repositorys_rules(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let config_path = dir.path().join("config.json");
+    let (window, mut cx) = open(cx, config_path.clone());
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "the project to save", |cx| {
+        workspace.read_with(cx, |w, _| !w.config_saving)
+    });
+    let root = workspace.read_with(&cx, |w, _| w.projects[0].root.clone());
+    let share = |w: &mut Workspace, path: &str, cx: &mut Context<Workspace>| {
+        let project = w.config.project_mut(&root).unwrap();
+        project.shared_files.push(SharedFile {
+            path: path.into(),
+            mode: Default::default(),
+            extra: Default::default(),
+        });
+        w.save_config(cx);
+        w.save_config_now()
+    };
+    let rules = || fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+
+    workspace.update(&mut cx, |w, cx| share(w, "one.txt", cx).unwrap());
+    assert!(rules().contains("one.txt"));
+
+    let lock = fs::File::create(root.join(".git/heatblast-exclude.lock")).unwrap();
+    lock.lock().unwrap();
+    let started = Instant::now();
+    workspace.update(&mut cx, |w, cx| {
+        w.quit_by = None;
+        assert!(share(w, "two.txt", cx).is_err());
+        // Quitting saves twice, and waits once.
+        let _ = w.save_config_now();
+    });
+    assert!(started.elapsed() < QUIT_WAIT + Duration::from_secs(1));
+    let saved = Config::load(&config_path).unwrap();
+    assert_eq!(saved.project(&root).unwrap().shared_files.len(), 2);
+    drop(lock);
+}
+
+/// A theme picked in another copy of Heatblast is put on here when its
+/// config is taken in, without undoing the font picked here.
+#[gpui::test]
+async fn a_theme_picked_in_another_copy_shows_here(cx: &mut TestAppContext) {
+    use theme::{MonoFont, Theme};
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let (window, mut cx) = open(cx, config_path.clone());
+    let workspace = window.root(&mut cx).unwrap();
+    let base = Config::load(&config_path).unwrap();
+    let mut theirs = base.clone();
+    theirs.theme = Theme::HeatblastLight;
+    theirs.save_merged(&base, &config_path, None).unwrap();
+    workspace.update(&mut cx, |w, cx| w.pick_font(MonoFont::System, cx));
+    wait_for(&mut cx, "their theme", |_| {
+        theme::current() == Theme::HeatblastLight
+    });
+    assert_eq!(theme::mono_font(), MonoFont::System.family());
+    let saved = Config::load(&config_path).unwrap();
+    assert_eq!(saved.theme, Theme::HeatblastLight);
+    assert_eq!(saved.font, MonoFont::System);
 }
 
 /// A worktree's star is in the config no longer than the worktree is in Git:

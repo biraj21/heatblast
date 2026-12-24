@@ -37,7 +37,7 @@ scripts/install-macos.sh                        # build it into /Applications an
 
 [release.md](release.md) covers signing and notarizing the app for other Macs.
 
-1. Click **Add project** in the welcome, which shows how Heatblast works whenever no worktree is selected, or **+** next to PROJECTS, and pick a repo, or any worktree of one. Projects are grouped by GitHub owner, from their remote `origin`, under a line with the owner's picture and name, so work and personal ones tell apart at a glance. Those that aren't on GitHub come last; when none are, there are no groups. While you scroll, the owner and the project you're among stay at the top.
+1. Click **Add project** in the welcome, which shows how Heatblast works whenever no worktree is selected, or **+** next to PROJECTS, and pick a repo, or any worktree of one. Projects are grouped by GitHub owner, from their remote `origin`, under a line with the owner's picture and name, so work and personal ones tell apart at a glance. Those that aren't on GitHub come last; when none are, there are no groups. While you scroll, the owner and the project you're among stay at the top. **Star Worktree**, in a worktree's ⋮ menu (on hover, or right-click the row), puts a star by its name. The ☆ button next to **+** hides the rest: the list stays as it is, by owner and project, with only the starred worktrees and the projects that have one. Projects folded in the full list are open there. Click it again for all of them. It gets a dot when a worktree it hides needs a look, and it's remembered. To star a project, star its main worktree.
 2. Hover a project's name: its **+** makes a new worktree and its gear opens its settings. There you see the patterns in the project's `.worktreeinclude`, with a button to create or edit it, and list files to symlink. You can also pick the base branch there, from the same dropdown as a new worktree's start; **Use Detected** goes back to the detected one.
 3. Click the project's **+** (or Cmd-N) and type a branch name. A new branch starts from the branch chosen under **Start from**, a dropdown of the project's branches, most recently committed first, that you can type to search (Tab reaches it). The base branch is chosen to begin with. An existing branch is checked out as it is. The folder goes in your home folder, at `~/heatblast/workspaces/<repo>/<branch>` (a taken name gets a number, such as `feat-2`); worktrees made before this stay where they are. Linked files and the copies `.worktreeinclude` names are added, and a terminal opens.
 4. Run an agent in the terminal. The middle of the window is a row of tabs, as in VS Code or Zed: every terminal, open file and diff is a tab. **+** at the end of the row opens another terminal. Click a tab to show it, drag it to reorder, and close it with **×** or a middle-click.
@@ -110,11 +110,11 @@ The header above the tabs names the project before the worktree, as in `backend 
 ## Design
 
 ```
-Project (repo path, linked files, base branch)   saved to config.json
- └─ Worktree                                     re-read from Git when its files change
-     ├─ Session: tabs, diff, tree                keyed by folder path
+Project (repo path, linked files, base branch, stars)   saved to config.json
+ └─ Worktree                                            re-read from Git when its files change
+     ├─ Session: tabs, diff, tree                       keyed by folder path
      │   └─ Tab: a terminal, a file, or the diff
-     └─ Diff                                     collected in the background, capped
+     └─ Diff                                            collected in the background, capped
 ```
 
 - **Git is the source of truth.** The app runs `git worktree list --porcelain` instead of keeping its own list, so worktrees made by agents or by hand show up too.
@@ -186,6 +186,7 @@ Project (repo path, linked files, base branch)   saved to config.json
 | `terminal/snapshot.rs`, `terminal/foreground.rs` | A terminal's last lines as text with colours, checked on the way back in; a shell's foreground process, folder and open files, from the OS |
 | `cleanup.rs`, `workspace_cleanup.rs` | Finished worktrees and branches: what deleting each would lose, and the Clean Up dialog |
 | `avatars.rs`, `workspace_avatars.rs` | Projects grouped by GitHub owner: whose each is, and getting, keeping and drawing the owner's picture, or initials without one |
+| `workspace_starred.rs` | Starred worktrees: starring and unstarring, and the button that hides the rest |
 | `workspace_sticky.rs` | The owner and project that stay at the top of the sidebar while it scrolls |
 | `workspace_settings.rs` | The project settings dialog, as drawn |
 | `history.rs` | The HISTORY panel's commits: which page to read next, and when to read them again |

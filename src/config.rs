@@ -7,6 +7,7 @@
 //! what this copy changed since it last read the file wins, and everything
 //! else is kept as the other copy left it.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -91,6 +92,9 @@ pub struct Layout {
     /// it get the default, and so does a panel only a newer copy knows.
     #[serde(default, deserialize_with = "known_panel")]
     pub panel: Panel,
+    /// Whether the left sidebar lists only the starred worktrees.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starred: bool,
 }
 
 /// A panel this copy doesn't know, saved by a newer one, opens as the
@@ -112,6 +116,7 @@ impl Default for Layout {
                 width: 280.,
             },
             panel: Panel::default(),
+            starred: false,
         }
     }
 }
@@ -157,6 +162,9 @@ pub struct ProjectConfig {
     /// group instead of moving it there a moment later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Its starred worktrees, by path.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub starred: BTreeSet<PathBuf>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -169,6 +177,7 @@ impl ProjectConfig {
             base_branch: None,
             collapsed: false,
             owner: None,
+            starred: BTreeSet::new(),
             extra: Extra::new(),
         }
     }
@@ -277,28 +286,31 @@ pub fn merge(base: &Config, ours: &Config, theirs: &Config) -> Config {
             projects.push(project.clone());
             continue;
         };
-        match before {
-            Some(before) => merge_project(before, project, theirs),
-            // Added by both copies: ours, with what only theirs knows.
-            None => {
-                let extra = merge_extra(&Extra::new(), &project.extra, &theirs.extra);
-                *theirs = ProjectConfig {
-                    extra,
-                    ..project.clone()
-                };
-            }
-        }
+        // Added by both copies: each changed what it did since a project just
+        // added, so neither erases the other's stars or shared files.
+        let added = ProjectConfig::new(project.path.clone());
+        merge_project(before.unwrap_or(&added), project, theirs);
     }
     Config {
         version: VERSION,
         projects,
-        layout: if ours.layout != base.layout {
-            ours.layout
-        } else {
-            theirs.layout
-        },
+        layout: merge_layout(&base.layout, &ours.layout, &theirs.layout),
         extra: merge_extra(&base.extra, &ours.extra, &theirs.extra),
         layout_extra: merge_extra(&base.layout_extra, &ours.layout_extra, &theirs.layout_extra),
+    }
+}
+
+/// Each part by itself: showing only starred worktrees in one copy doesn't
+/// undo the panel picked in the other.
+fn merge_layout(base: &Layout, ours: &Layout, theirs: &Layout) -> Layout {
+    fn pick<T: PartialEq>(base: T, ours: T, theirs: T) -> T {
+        if ours != base { ours } else { theirs }
+    }
+    Layout {
+        left: pick(base.left, ours.left, theirs.left),
+        right: pick(base.right, ours.right, theirs.right),
+        panel: pick(base.panel, ours.panel, theirs.panel),
+        starred: pick(base.starred, ours.starred, theirs.starred),
     }
 }
 
@@ -312,6 +324,10 @@ fn merge_project(base: &ProjectConfig, ours: &ProjectConfig, theirs: &mut Projec
     if ours.owner != base.owner {
         theirs.owner.clone_from(&ours.owner);
     }
+    let unstarred = |path: &PathBuf| base.starred.contains(path) && !ours.starred.contains(path);
+    theirs.starred.retain(|path| !unstarred(path));
+    let starred = ours.starred.difference(&base.starred).cloned();
+    theirs.starred.extend(starred);
     theirs.extra = merge_extra(&base.extra, &ours.extra, &theirs.extra);
     theirs.shared_files.retain(|entry| {
         !base.shared_files.iter().any(|file| file.path == entry.path)
@@ -594,6 +610,71 @@ mod tests {
         let merged = merge(&Config::default(), &ours, &theirs);
         assert!(merged.projects[0].collapsed);
         assert_eq!(merged.projects[0].extra["pinned"], true);
+    }
+
+    #[test]
+    fn stars_from_two_copies_are_both_kept() {
+        let with = |starred: &[&str]| {
+            let mut config = Config::default();
+            let mut project = ProjectConfig::new("/p".into());
+            project.starred = starred.iter().map(PathBuf::from).collect();
+            config.projects.push(project);
+            config
+        };
+        // Here `b` was starred and `a` unstarred; there, `c` was starred.
+        let merged = merge(&with(&["/a"]), &with(&["/b"]), &with(&["/a", "/c"]));
+        assert_eq!(merged, {
+            let mut expected = with(&["/b", "/c"]);
+            expected.version = VERSION;
+            expected
+        });
+        let json = serde_json::to_string(&with(&[])).unwrap();
+        assert!(!json.contains("starred"), "nothing to say: {json}");
+    }
+
+    #[test]
+    fn layout_changes_from_two_copies_are_both_kept() {
+        let base = Config::default();
+        let (mut ours, mut theirs) = (base.clone(), base.clone());
+        ours.layout.starred = true;
+        ours.layout.left.width = 300.;
+        theirs.layout.panel = Panel::History;
+        theirs.layout.left.width = 400.;
+        let expected = Layout {
+            starred: true,
+            panel: Panel::History,
+            // Both changed it: ours.
+            left: ours.layout.left,
+            ..base.layout
+        };
+        assert_eq!(merge(&base, &ours, &theirs).layout, expected);
+        // And turned off again here, it's off.
+        let mut off = ours.clone();
+        off.layout.starred = false;
+        assert!(!merge(&ours, &off, &ours).layout.starred);
+    }
+
+    #[test]
+    fn a_project_added_by_both_copies_keeps_both_ones_settings() {
+        let file = |path: &str| -> SharedFile {
+            serde_json::from_value(serde_json::json!({ "path": path })).unwrap()
+        };
+        let mut theirs = Config::default();
+        let mut project = ProjectConfig::new("/p".into());
+        project.starred = ["/a".into()].into();
+        project.shared_files = vec![file(".env")];
+        project.base_branch = Some("develop".into());
+        theirs.projects.push(project.clone());
+        // Just added here, by a copy that hadn't heard of it.
+        let mut ours = Config::default();
+        ours.projects.push(ProjectConfig::new("/p".into()));
+        let merged = merge(&Config::default(), &ours, &theirs);
+        assert_eq!(merged.projects, [project.clone()]);
+
+        ours.projects[0].starred = ["/b".into()].into();
+        project.starred.insert("/b".into());
+        let merged = merge(&Config::default(), &ours, &theirs);
+        assert_eq!(merged.projects, [project]);
     }
 
     #[cfg(unix)]

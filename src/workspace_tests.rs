@@ -4601,6 +4601,63 @@ fn sidebar_avatar_screenshots() {
             .save(out.join(format!("{name}.png")))
             .unwrap();
     }
+    // Two of its worktrees and another project's starred: in the full list,
+    // with the pointer on one, then with the rest hidden and its menu open.
+    let position = gpui::point(px(244.), px(172.));
+    let button = MouseButton::Left;
+    let hover = gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+        position,
+        ..Default::default()
+    });
+    let press = gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+        position,
+        button,
+        click_count: 1,
+        ..Default::default()
+    });
+    let release = gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+        position,
+        button,
+        click_count: 1,
+        ..Default::default()
+    });
+    cx.update(|app| {
+        window
+            .update(app, |w, _, cx| {
+                w.sidebar_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                for (project, worktree) in [(0, 0), (0, 1), (2, 0)] {
+                    let entry = &w.projects[project].worktrees[worktree].entry;
+                    w.toggle_star(&entry.path.clone(), cx);
+                }
+            })
+            .unwrap()
+    });
+    for (name, events) in [
+        ("sidebar-starred-hover", vec![hover]),
+        ("sidebar-starred-only", vec![]),
+        ("sidebar-starred-menu", vec![press, release]),
+    ] {
+        if name == "sidebar-starred-only" {
+            cx.update(|app| {
+                window
+                    .update(app, |w, _, cx| w.show_starred(true, cx))
+                    .unwrap()
+            });
+        }
+        cx.run_until_parked();
+        for event in events {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(event, cx);
+                window.refresh();
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(out.join(format!("{name}.png")))
+            .unwrap();
+    }
 }
 
 /// Adds a worktree called `name`, on a new branch, beside the repository.
@@ -6035,6 +6092,191 @@ async fn owners_and_projects_stay_at_the_top_while_scrolling(cx: &mut TestAppCon
             assert_eq!(w.selected, None);
         });
     }
+}
+
+/// Starring a worktree moves nothing in the list. The button in the heading
+/// hides the others, and projects with none starred, and says when a hidden
+/// one needs a look. A project folded in the full list is open there, and
+/// folds separately. Stars and the button are kept for the next start.
+#[gpui::test]
+async fn starred_worktrees_can_be_listed_alone(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "feat");
+    let config_path = dir.path().join("config.json");
+    let saved = |cx: &mut VisualTestContext| {
+        wait_for(cx, "the config to save", |cx| {
+            workspace.read_with(cx, |w, _| !w.config_saving)
+        });
+        Config::load(&config_path).unwrap()
+    };
+    let toggle_star = |cx: &mut VisualTestContext| {
+        workspace.update(cx, |w, cx| w.toggle_star(&wt, cx));
+        cx.run_until_parked();
+    };
+    let click_filter = |cx: &mut VisualTestContext| {
+        let at = cx.debug_bounds("show-starred").unwrap().center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+
+    let rows = ["worktree-main", "worktree-feat"];
+    let before = rows.map(|row| cx.debug_bounds(row).unwrap());
+    toggle_star(&mut cx);
+    assert_eq!(rows.map(|row| cx.debug_bounds(row).unwrap()), before);
+    assert_eq!(saved(&mut cx).projects[0].starred, [wt.clone()].into());
+
+    // Another project, with none.
+    let (_other_dir, other) = repo();
+    let other_shown = |w: &Workspace| w.sidebar_roots().contains(&other);
+    workspace.update(&mut cx, |w, cx| {
+        w.set_expanded(&root, false, cx);
+        w.insert_project(other.clone(), cx);
+        assert!(other_shown(w));
+    });
+    wait_for(&mut cx, "the other project", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[1].loaded)
+    });
+    click_filter(&mut cx);
+    assert!(cx.debug_bounds("worktree-main").is_none());
+    workspace.read_with(&cx, |w, _| assert!(!other_shown(w)));
+    for open in [false, true] {
+        workspace.update(&mut cx, |w, cx| assert_eq!(w.toggle_open(&root, cx), open));
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("worktree-feat").is_some(), open);
+    }
+    workspace.read_with(&cx, |w, _| assert!(!w.projects[0].expanded));
+    let at = cx.debug_bounds("worktree-feat").unwrap().center();
+    cx.simulate_click(at, gpui::Modifiers::none());
+    workspace.read_with(&cx, |w, _| {
+        assert_eq!(w.selected.as_ref(), Some(&wt));
+        assert_eq!(w.visible_worktrees(), std::slice::from_ref(&wt));
+    });
+    assert!(saved(&mut cx).layout.starred);
+
+    let (window, mut second) = open(&mut cx, config_path.clone());
+    let again = window.root(&mut second).unwrap();
+    wait_for(&mut second, "the starred, after a restart", |cx| {
+        cx.debug_bounds("worktree-feat").is_some()
+    });
+    assert!(second.debug_bounds("worktree-main").is_none());
+    // It's done: it mustn't save over what the first does next.
+    again.update(&mut second, |w, _| w.config_broken = true);
+
+    // A terminal rings in the one that isn't listed.
+    assert!(cx.debug_bounds("hidden-needs-look").is_none());
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.open_terminal(&root, window, cx);
+    });
+    wait_for(&mut cx, "the terminal", |cx| {
+        workspace.read_with(cx, |w, _| w.sessions[&root].terminals().next().is_some())
+    });
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(wt.clone(), window, cx);
+        w.sessions.get_mut(&root).unwrap().bell = true;
+        cx.notify();
+    });
+    wait_for(&mut cx, "the button's dot", |cx| {
+        workspace.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.debug_bounds("hidden-needs-look").is_some()
+    });
+
+    // Unstarred from its menu, the last one leaves the list empty.
+    workspace.update(&mut cx, |w, _| w.worktree_menu = Some(wt.clone()));
+    toggle_star(&mut cx);
+    assert!(cx.debug_bounds("worktree-feat").is_none());
+    workspace.read_with(&cx, |w, _| assert_eq!(w.worktree_menu, None));
+    // A project added is shown, though nothing in it is starred.
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("worktree-main").is_some());
+
+    // Removed from a terminal, a worktree takes its star with it.
+    toggle_star(&mut cx);
+    assert_eq!(saved(&mut cx).projects[0].starred.len(), 1);
+    run_git(&root, &["worktree", "remove", wt.to_str().unwrap()]);
+    workspace.update(&mut cx, |w, cx| w.refresh_all(cx));
+    wait_for(&mut cx, "its row to go", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].worktrees.len() == 1)
+    });
+    assert!(saved(&mut cx).projects[0].starred.is_empty());
+}
+
+/// The full list and the starred one are each scrolled where they were left,
+/// whether it's switched here or by another copy of Heatblast.
+#[gpui::test]
+async fn each_list_keeps_its_place_however_its_switched(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let config_path = dir.path().join("config.json");
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "feat");
+    // Short enough for the full list to scroll.
+    cx.simulate_resize(gpui::size(px(900.), px(120.)));
+    workspace.update(&mut cx, |w, cx| {
+        w.toggle_star(&wt, cx);
+        w.sidebar_scroll.set_offset(gpui::point(px(0.), px(-20.)));
+        cx.notify();
+    });
+    let at = |cx: &mut VisualTestContext| {
+        wait_for(cx, "the config to save", |cx| {
+            workspace.read_with(cx, |w, _| !w.config_saving)
+        });
+        workspace.read_with(cx, |w, _| {
+            (w.config.layout.starred, w.sidebar_scroll.offset().y)
+        })
+    };
+    assert_eq!(at(&mut cx), (false, px(-20.)));
+
+    for starred in [true, false] {
+        let base = Config::load(&config_path).unwrap();
+        let mut theirs = base.clone();
+        theirs.layout.starred = starred;
+        theirs.save_merged(&base, &config_path).unwrap();
+        // Saving anything here takes it in.
+        workspace.update(&mut cx, |w, cx| {
+            w.starred_folded.insert(root.clone());
+            w.save_config(cx)
+        });
+        let y = if starred { px(0.) } else { px(-20.) };
+        assert_eq!(at(&mut cx), (starred, y), "switched by another copy");
+        workspace.read_with(&cx, |w, _| assert!(w.starred_folded.is_empty()));
+    }
+    for starred in [true, false] {
+        workspace.update(&mut cx, |w, cx| w.show_starred(starred, cx));
+        let y = if starred { px(0.) } else { px(-20.) };
+        assert_eq!(at(&mut cx), (starred, y), "switched here");
+    }
+}
+
+/// A worktree's star is in the config no longer than the worktree is in Git:
+/// deleted in the app, or by hand while it was closed.
+#[gpui::test]
+async fn a_star_goes_with_its_worktree(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let config_path = dir.path().join("config.json");
+    let on_disk = || {
+        Config::load(&config_path).unwrap().projects[0]
+            .starred
+            .clone()
+    };
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "feat");
+    workspace.update(&mut cx, |w, cx| w.toggle_star(&wt, cx));
+    wait_for(&mut cx, "the star", |_| on_disk().contains(&wt));
+    cx.dispatch_action(DeleteWorktree { path: wt.clone() });
+    answer_delete(&workspace, &mut cx, "enter");
+    wait_for(&mut cx, "the star to go", |_| on_disk().is_empty());
+    assert!(!wt.exists());
+    let text = fs::read_to_string(&config_path).unwrap();
+    assert!(!text.contains(wt.to_str().unwrap()), "{text}");
+
+    // Two starred, and one of them removed with the app closed.
+    workspace.update(&mut cx, |w, _| w.config_broken = true);
+    let mut config = Config::load(&config_path).unwrap();
+    config.projects[0].starred = [root.clone(), wt.clone()].into();
+    fs::write(&config_path, serde_json::to_string(&config).unwrap()).unwrap();
+    let (_window, mut second) = open(&mut cx, config_path.clone());
+    wait_for(&mut second, "only its star to go", |_| {
+        on_disk() == [root.clone()].into()
+    });
 }
 
 /// An owner's picture is downloaded once for all of their projects and kept

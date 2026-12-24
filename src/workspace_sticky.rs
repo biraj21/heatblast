@@ -36,7 +36,15 @@ impl Workspace {
         // With nothing on GitHub there's nothing to tell apart.
         let on_github = groups.iter().any(|group| group.owner.is_some());
         let mut entries = Vec::new();
-        for group in groups {
+        let only_starred = self.config.layout.starred;
+        for mut group in groups {
+            if only_starred {
+                let any = |project| self.listed_worktrees(project).next().is_some();
+                group.projects.retain(|&(_, project)| any(project));
+                if group.projects.is_empty() {
+                    continue;
+                }
+            }
             if on_github {
                 entries.push(Entry::Owner(group.owner));
             }
@@ -44,6 +52,17 @@ impl Workspace {
             entries.extend(projects.map(|(ix, project)| Entry::Project(ix, project)));
         }
         entries
+    }
+
+    /// The projects listed, for tests.
+    #[cfg(test)]
+    pub(super) fn sidebar_roots(&self) -> Vec<std::path::PathBuf> {
+        let entries = self.sidebar_entries().into_iter();
+        let root = |entry| match entry {
+            Entry::Project(_, project) => Some(project.root.clone()),
+            Entry::Owner(_) => None,
+        };
+        entries.filter_map(root).collect()
     }
 
     /// The owners and projects, for the scrolling list.
@@ -111,7 +130,7 @@ impl Workspace {
                 return None;
             };
             let (top, bottom) = self.entry_span(entry_ix)?;
-            let stuck = top + PROJECT_GAP < line && bottom > line && project.expanded;
+            let stuck = top + PROJECT_GAP < line && bottom > line && self.is_open(project);
             stuck.then_some((ix, project, bottom))
         })?;
         let name = project.name.clone();

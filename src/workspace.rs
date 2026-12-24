@@ -732,6 +732,10 @@ pub struct Workspace {
     cut_labels: truncated::Cut,
     /// Where the list of projects is scrolled to, and where each one is.
     sidebar_scroll: gpui::ScrollHandle,
+    /// The same for the list not shown: the starred worktrees or them all.
+    other_scroll: gpui::ScrollHandle,
+    /// Projects folded while only starred worktrees are listed.
+    starred_folded: HashSet<PathBuf>,
     /// The worktree whose options menu is open, so its button stays shown.
     worktree_menu: Option<PathBuf>,
     modal: Option<Modal>,
@@ -936,6 +940,8 @@ impl Workspace {
             worktree_menu: None,
             cut_labels: Default::default(),
             sidebar_scroll: gpui::ScrollHandle::new(),
+            other_scroll: gpui::ScrollHandle::new(),
+            starred_folded: HashSet::new(),
             modal: None,
             modal_id: 0,
             notice,
@@ -1029,13 +1035,20 @@ impl Workspace {
             return;
         }
         self.config_saving = true;
-        let sent = self.config.clone();
-        let (ours, base, path) = (
-            sent.clone(),
-            self.config_base.clone(),
-            self.config_path.clone(),
-        );
         cx.spawn(async move |this, cx| {
+            // Read once whatever asked for this is done, so several changes
+            // made together are one save.
+            let Ok((sent, base, path)) = this.update(cx, |this, _| {
+                this.config_save_again = false;
+                (
+                    this.config.clone(),
+                    this.config_base.clone(),
+                    this.config_path.clone(),
+                )
+            }) else {
+                return;
+            };
+            let ours = sent.clone();
             let result = cx
                 .background_spawn(async move {
                     let merged = ours.save_merged(&base, &path)?;
@@ -1106,6 +1119,9 @@ impl Workspace {
     fn adopt_config(&mut self, sent: &Config, merged: Config, cx: &mut Context<Self>) -> bool {
         let current = std::mem::take(&mut self.config);
         self.config = crate::config::merge(sent, &current, &merged);
+        if self.config.layout.starred != current.layout.starred {
+            self.starred_switched();
+        }
         self.config_base = merged;
         self.reconcile_projects(&current, cx)
     }
@@ -1178,6 +1194,8 @@ impl Workspace {
             .map(|p| p.worktrees.iter().map(|w| w.entry.path.clone()).collect())
             .unwrap_or_default();
         self.forget_saved_project(root, &worktrees, cx);
+        // Its settings first, so its stars aren't taken off one by one.
+        self.config.projects.retain(|p| p.path != root);
         // Everything open in it goes: its worktrees, its root (a bare
         // repository's, which Git doesn't list), and worktrees just made
         // that Git doesn't list yet. Left behind, their terminals would run
@@ -1187,11 +1205,10 @@ impl Workspace {
             .map(|p| p.made.clone())
             .unwrap_or_default();
         for path in worktrees.iter().chain(&made).chain([&root.to_path_buf()]) {
-            self.forget_worktree_state(path);
+            self.forget_worktree_state(path, cx);
         }
         self.queue.cancel(&Job::Project(root.to_path_buf()));
         self.projects.retain(|p| p.root != root);
-        self.config.projects.retain(|p| p.path != root);
     }
 
     fn add_project(&mut self, _: &AddProject, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1222,6 +1239,7 @@ impl Workspace {
     }
 
     fn insert_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        self.show_starred(false, cx);
         if self.project(&root).is_some() {
             self.set_expanded(&root, true, cx);
         } else {
@@ -1759,6 +1777,7 @@ impl Workspace {
             }
         };
         project.error = None;
+        let first_list = project.worktrees.is_empty();
         let mut bases = state.bases;
         let mut old: HashMap<PathBuf, Worktree> = project
             .worktrees
@@ -1819,7 +1838,10 @@ impl Workspace {
             }
         }
         for gone in forget {
-            self.forget_worktree_state(&gone);
+            self.forget_worktree_state(&gone, cx);
+        }
+        if first_list {
+            self.forget_old_stars(root, &listed, cx);
         }
         for path in stale {
             self.refresh_worktree(path, None);
@@ -2170,8 +2192,9 @@ impl Workspace {
             .into_iter()
             .flat_map(|group| group.projects)
             .map(|(_, project)| project)
-            .filter(|p| p.expanded)
-            .flat_map(|p| p.worktrees.iter().map(|w| w.entry.path.clone()))
+            .filter(|p| self.is_open(p))
+            .flat_map(|p| self.listed_worktrees(p))
+            .map(|(_, w)| w.entry.path.clone())
             .collect()
     }
 
@@ -2413,6 +2436,8 @@ impl Workspace {
                         return;
                     };
                     project.made.push(path.clone());
+                    // Its row would be out of sight in a folded project.
+                    this.set_expanded(&root, true, cx);
                     if this.modal_for(id).is_some() {
                         this.modal = None;
                         // A problem outranks news about where it started.
@@ -2425,6 +2450,8 @@ impl Workspace {
                                 command: None,
                             });
                         }
+                        // Only the starred ones listed wouldn't have it.
+                        this.show_starred(false, cx);
                         this.select(path.clone(), window, cx);
                         this.open_terminal(&path, window, cx);
                     } else {
@@ -2629,7 +2656,7 @@ impl Workspace {
 
     /// A worktree's folder is gone, and so is everything kept about it.
     fn worktree_deleted(&mut self, root: &Path, path: &Path, cx: &mut Context<Self>) {
-        self.forget_worktree_state(path);
+        self.forget_worktree_state(path, cx);
         self.forget_saved_terminals(path, cx);
         self.refresh_project(root, cx);
         cx.notify();
@@ -3405,7 +3432,7 @@ impl Workspace {
     }
 
     fn forget_worktree(&mut self, worktree: &Path, cx: &mut Context<Self>) {
-        self.forget_worktree_state(worktree);
+        self.forget_worktree_state(worktree, cx);
         for project in &mut self.projects {
             project.worktrees.retain(|w| w.entry.path != worktree);
         }
@@ -3414,17 +3441,18 @@ impl Workspace {
 
     /// Forgets everything kept about a worktree that's going: its tabs,
     /// diff and tree, refreshes waiting for it, what it ignores, whether
-    /// it's being deleted or pushed, and the selection. Every way a
+    /// it's being deleted or pushed, its star, and the selection. Every way a
     /// worktree goes comes here, so none leaves part of it behind. Its row
     /// and its saved terminals are for the caller: a worktree Git stopped
     /// listing keeps both while it has tabs.
-    fn forget_worktree_state(&mut self, worktree: &Path) {
+    fn forget_worktree_state(&mut self, worktree: &Path, cx: &mut Context<Self>) {
         self.sessions.remove(worktree);
         self.queue.cancel(&Job::Worktree(worktree.to_path_buf()));
         self.triggers.remove(worktree);
         self.ignored_dirs.remove(worktree);
         self.deleting.remove(worktree);
         self.pushing.remove(worktree);
+        self.forget_star(worktree, cx);
         if self.worktree_menu.as_deref() == Some(worktree) {
             self.worktree_menu = None;
         }
@@ -5662,6 +5690,7 @@ impl Render for Workspace {
 
 impl Workspace {
     fn render_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let only_starred = self.config.layout.starred;
         let mut list = div()
             .id("projects")
             .size_full()
@@ -5670,15 +5699,15 @@ impl Workspace {
             .px_2()
             .pb_2();
 
-        if self.projects.is_empty() {
+        let entries = self.render_sidebar_entries(cx);
+        let hint = if self.projects.is_empty() {
             // The middle of the window says how to add one.
-            list = list.child(
-                div()
-                    .px_2()
-                    .py_3()
-                    .text_color(theme::faint())
-                    .child("No projects yet."),
-            );
+            Some("No projects yet.")
+        } else {
+            (only_starred && entries.is_empty()).then(|| self.no_starred_hint())
+        };
+        if let Some(hint) = hint {
+            list = list.child(div().px_2().py_3().text_color(theme::faint()).child(hint));
         }
 
         let list = div()
@@ -5686,7 +5715,7 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .child(list.children(self.render_sidebar_entries(cx)))
+            .child(list.children(entries))
             .child(self.render_stuck_headings(cx));
 
         div()
@@ -5703,15 +5732,28 @@ impl Workspace {
                 sidebar_heading()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::muted())
-                            .child("PROJECTS"),
+                            .child(if only_starred {
+                                "PROJECTS - STARRED"
+                            } else {
+                                "PROJECTS"
+                            }),
                     )
                     .child(
-                        icon_button("add-project", Icon::Plus, None).on_click(cx.listener(
-                            |this, _, window, cx| this.add_project(&AddProject, window, cx),
-                        )),
+                        div()
+                            .flex_none()
+                            .flex()
+                            .gap_1()
+                            .child(self.render_starred_button(cx))
+                            .child(icon_button("add-project", Icon::Plus, None).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.add_project(&AddProject, window, cx)
+                                }),
+                            )),
                     ),
             )
             .child(list)
@@ -6097,7 +6139,7 @@ impl Workspace {
             .id(("project", project_ix))
             .pt(sticky::PROJECT_GAP)
             .child(self.render_project_header(project, None, cx))
-            .when(project.expanded, |el| {
+            .when(self.is_open(project), |el| {
                 el.when_some(project.error.clone(), |el, error| {
                     el.child(
                         div()
@@ -6129,11 +6171,8 @@ impl Workspace {
                         .border_l_1()
                         .border_color(theme::border())
                         .children(
-                            project
-                                .worktrees
-                                .iter()
-                                .enumerate()
-                                .map(|(ix, worktree)| self.render_worktree_row(ix, worktree, cx)),
+                            self.listed_worktrees(project)
+                                .map(|(ix, w)| self.render_worktree_row(ix, project, w, cx)),
                         ),
                 )
             })
@@ -6174,7 +6213,7 @@ impl Workspace {
                 Workspace::open_settings,
             ))
         };
-        let arrow = if project.expanded {
+        let arrow = if self.is_open(project) {
             Icon::ChevronDown
         } else {
             Icon::ChevronRight
@@ -6230,9 +6269,8 @@ impl Workspace {
                     })),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                let expanded = this.project(&root).is_some_and(|p| p.expanded);
-                this.set_expanded(&root, !expanded, cx);
-                if let Some(line) = stuck.filter(|_| expanded) {
+                let open = this.toggle_open(&root, cx);
+                if let Some(line) = stuck.filter(|_| !open) {
                     this.scroll_to_project(&root, line);
                 }
             }))
@@ -6242,6 +6280,7 @@ impl Workspace {
     fn render_worktree_row(
         &self,
         ix: usize,
+        project: &Project,
         worktree: &Worktree,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -6252,8 +6291,15 @@ impl Workspace {
         let missing = !worktree.is_live();
         let gone = worktree.gone;
         let is_main = worktree.entry.is_main;
+        let starred = self.is_starred(project, &path);
+        let star_label = if starred {
+            "Unstar Worktree"
+        } else {
+            "Star Worktree"
+        };
         let menu_path = path.clone();
         let menu_label = label.clone();
+        let menu_workspace = cx.entity().downgrade();
         let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             let path = menu_path.clone();
             // The name as the list shows it, and the real path (no `~`), so
@@ -6261,7 +6307,16 @@ impl Workspace {
             let name = menu_label.clone();
             let full = path.to_string_lossy().into_owned();
             let copy_icon = || gpui_component::Icon::new(gpui_component::IconName::Copy);
+            let (workspace, star_path) = (menu_workspace.clone(), path.clone());
             let menu = menu
+                .item(
+                    PopupMenuItem::new(star_label)
+                        .icon(gpui_component::Icon::empty().path(Icon::Star.path()))
+                        .on_click(move |_, _, cx| {
+                            let _ = workspace.update(cx, |w, cx| w.toggle_star(&star_path, cx));
+                        }),
+                )
+                .separator()
                 .item(
                     PopupMenuItem::new("Copy Worktree Name")
                         .icon(copy_icon())
@@ -6343,8 +6398,20 @@ impl Workspace {
         } else {
             worktree_details(terminals, worktree.changes())
         };
+        // After the name: a house for the main worktree, and its star.
+        let marks: Vec<_> = [
+            is_main.then(|| (Icon::House, theme::faint())),
+            starred.then(|| (Icon::Star, theme::yellow())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let row = div()
             .id(("worktree", ix))
+            .debug_selector({
+                let label = label.clone();
+                move || format!("worktree-{label}")
+            })
             .group("worktree-row")
             .flex()
             .flex_col()
@@ -6358,23 +6425,23 @@ impl Workspace {
                 el.hover(|s| s.bg(theme::hover()))
             })
             .when(!is_selected && menu_open, |el| el.bg(theme::hover()))
-            // The name, its whole self on hover when it doesn't fit, then the
-            // main worktree's house just after it, so every name starts in
-            // the same place.
+            // The name, its whole self on hover when it doesn't fit, then its
+            // marks just after it, so every name starts in the same place.
             .child(
                 div().flex().items_center().child(
                     truncated::label(
                         ("worktree-name", ix),
                         crate::paths::display(&path).into(),
                         label.into(),
-                        is_main.then(|| {
+                        (!marks.is_empty()).then(|| {
                             const GAP: f32 = 6.;
                             const SIZE: f32 = 13.;
-                            let house = div()
-                                .flex_none()
-                                .ml(px(GAP))
-                                .child(Icon::House.sized(px(SIZE), theme::faint()));
-                            (house.into_any_element(), px(GAP + SIZE))
+                            let width = px((GAP + SIZE) * marks.len() as f32);
+                            let marks = marks.into_iter().map(|(icon, color)| {
+                                icon.sized(px(SIZE), color).ml(px(GAP)).into_any_element()
+                            });
+                            let marks = div().flex_none().flex().children(marks);
+                            (marks.into_any_element(), width)
                         }),
                         &self.cut_labels,
                     )
@@ -8115,6 +8182,9 @@ mod project_avatars;
 
 #[path = "workspace_settings.rs"]
 mod settings;
+
+#[path = "workspace_starred.rs"]
+mod starred;
 
 #[path = "workspace_sticky.rs"]
 mod sticky;

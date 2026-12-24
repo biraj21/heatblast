@@ -22,7 +22,16 @@ if [[ -z $binary ]]; then
         bench) built=release ;;
         *) built=$profile ;;
     esac
-    cargo build --profile "$profile"
+    # The Metal Toolchain compiles shaders at build time, and it's a download
+    # of its own even with Xcode. Without it, they're compiled as the app
+    # opens. It's run, not looked up: Xcode has a `metal` that only says the
+    # toolchain is missing.
+    features=
+    if ! xcrun -sdk macosx metal --version > /dev/null 2>&1; then
+        echo "No Metal Toolchain, so shaders will be compiled when Heatblast opens." >&2
+        features=runtime_shaders
+    fi
+    cargo build --profile "$profile" ${features:+--features "$features"}
     binary=target/$built/heatblast
 fi
 # Before the old app is deleted.

@@ -23,6 +23,10 @@ installs exactly what a release would be.
 scripts/bundle-macos.sh
 ```
 
+Install the Metal Toolchain first (`xcodebuild -downloadComponent
+MetalToolchain`). Without it the script still works, but says so, and the
+app compiles its shaders each time it opens.
+
 This makes `target/release/Heatblast.app` from the release build, with
 `assets/macos/Info.plist`, the icon `assets/macos/AppIcon.icns` and the
 entitlements in `assets/macos/Heatblast.entitlements`.

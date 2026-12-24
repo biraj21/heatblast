@@ -21,6 +21,42 @@ Editors like VS Code show one worktree at a time. Heatblast shows all of them, r
 
 It stays bare bones on purpose: terminals, a small editor and the diff, each in its own tab.
 
+## Install
+
+Heatblast runs on macOS and is built from source. It isn't on Homebrew, and there's no download yet. It also compiles for Linux and Windows, but hasn't been run there.
+
+### With a coding agent
+
+Paste this to Claude Code, Codex or another agent:
+
+```text
+Install Heatblast on this Mac from https://github.com/biraj21/heatblast. Follow the "Instructions for agents" section of its README.
+```
+
+### By hand
+
+You need [Rust](https://rustup.rs) 1.91 or newer and Apple's Command Line Tools (`xcode-select --install`). Then:
+
+```sh
+git clone https://github.com/biraj21/heatblast.git
+cd heatblast
+scripts/install-macos.sh
+```
+
+This builds `Heatblast.app`, puts it in `/Applications` and opens it. To update, run `git pull` and then the script again.
+
+### Instructions for agents
+
+1. Check that `xcode-select -p` and `cargo --version` work. If the first doesn't, run `xcode-select --install` and ask the user to finish it in the window that opens. If the second doesn't, ask before installing Rust from <https://rustup.rs>. If Rust is older than 1.91, run `rustup update stable`.
+2. Clone `https://github.com/biraj21/heatblast.git` somewhere it can stay, as updates are built from it. If it's already cloned, run `git pull` there instead.
+3. From that folder, run `scripts/install-macos.sh`. The first build takes a few minutes, so allow it at least 15.
+4. It's done when the script prints `Installed Heatblast …` and `/Applications/Heatblast.app` exists.
+
+- Use only this script to install. Heatblast isn't on Homebrew or crates.io, and `cargo build`, `cargo run` and `cargo install` make a bare program, not the app with its icon.
+- The Metal Toolchain isn't needed. The script does without it.
+- If it can't write to `/Applications`, run `mkdir -p ~/Applications && HEATBLAST_INSTALL_DIR=~/Applications scripts/install-macos.sh`.
+- If Heatblast is already running, don't quit it: that stops the agents in its terminals. Tell the user to quit and open it again when they're ready.
+
 ## Not another Electron app
 
 Heatblast is written in Rust on [GPUI](https://gpui.rs/), the GPU-drawn UI framework behind Zed. There's no browser inside it.
@@ -29,15 +65,14 @@ Heatblast is written in Rust on [GPUI](https://gpui.rs/), the GPU-drawn UI frame
 - A diff of 645,000 changed lines scrolls at about 1.4 ms a frame and takes 7–8 MB more memory.
 - Idle, it costs next to nothing: it watches the file system instead of polling Git, with a check every 30 s for what watchers miss.
 
-## Running it
+## Development
 
 ```sh
 cargo run --release                             # with Xcode's Metal Toolchain
 cargo run --release --features runtime_shaders  # without it
-scripts/install-macos.sh                        # build Heatblast.app into /Applications
 ```
 
-It runs on macOS. It also compiles for Linux and Windows, but hasn't been run there yet.
+These run Heatblast without installing it, so there's no app or icon.
 
 ## More
 

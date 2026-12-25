@@ -5,3 +5,15 @@ __pycache__
 *.local
 
 *.env
+
+# Certificates and keys for releasing: docs/release.md
+*.cer
+*.certSigningRequest
+*.p12
+*.p8
+
+# Finder leaves these in every folder it opens.
+*.DS_Store
+# But this one is ours: how the disk image's window looks when it's opened, with
+# Heatblast beside Applications. scripts/make-dmg-layout.py writes it.
+!assets/macos/dmg.DS_Store

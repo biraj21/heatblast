@@ -1,6 +1,157 @@
 # Releasing Heatblast on macOS
 
-## Install on this Mac
+1. [Release a version](#release-a-version): what to do each time.
+2. [Keys and accounts](#keys-and-accounts): where each came from, and how to
+   set them up again on a new Mac.
+3. [How the app is built](#how-the-app-is-built): the details, for changing it.
+
+## Release a version
+
+Set the version in `Cargo.toml`, run `cargo check` so `Cargo.lock` has it
+too, then commit, and once CI passes, tag it:
+
+```sh
+git tag v0.2.0
+git push origin main v0.2.0
+```
+
+`.github/workflows/release.yml` then runs the tests, builds `Heatblast.dmg` for
+Apple silicon, signs and notarizes it, and publishes it as a GitHub release.
+Nothing is published if a test fails, or if the tag isn't the version in
+`Cargo.toml`.
+
+To try it without publishing, use Actions → Release → Run workflow: the disk
+image is kept with the run.
+
+`scripts/release-macos.sh` does the same on this Mac, without the tests, up to
+`target/release/Heatblast.dmg`. If Apple refuses it, the script prints why.
+
+## Keys and accounts
+
+These are already set up, so a normal release needs nothing from here. It's
+for me, for a new Mac or a lost key. No secret values go here, as this repo is
+public.
+
+| What | Where it came from | Where it's kept |
+| --- | --- | --- |
+| Apple Developer membership | [developer.apple.com](https://developer.apple.com/account), as an individual | My Apple account |
+| `DeveloperID.p12`: the **Developer ID Application** certificate and its private key | Made on Apple's website on 25 December 2026, then exported from Keychain Access | This Mac's login keychain, password manager |
+| The `.p12`'s password | I chose it when exporting | `.env`, password manager |
+| `AuthKey_….p8`: the API key for notarizing | App Store Connect, Team Keys. **It can be downloaded only once** | Password manager |
+| The API key's ID and issuer ID | The same page as the API key | `.env`, password manager |
+| `heatblast.dev` | Bought on Cloudflare on 25 December 2026. The app's ID, `dev.heatblast.Heatblast`, comes from it, so keep it renewed | Cloudflare |
+
+The password manager is the backup. `.env` is in the repo's folder, but Git
+ignores it, so a new clone doesn't have it. GitHub has the secrets too, but
+never shows them again, so they can't be copied back from there.
+
+**The certificate expires on 24 January 2028.** Before then,
+[make a new one](#make-the-certificate), [make `.env`](#make-env) again and
+[update GitHub](#update-githubs-secrets). Versions already released keep
+working after it expires, but new ones can't be signed with it.
+
+### A new Mac, with the backup
+
+GitHub already has the secrets, so pushing a tag still releases with none of
+this. It's for releasing from the Mac itself, or for changing the secrets.
+
+1. Install Xcode and Rust, clone the repo, and run
+   `xcodebuild -downloadComponent MetalToolchain`.
+2. Get `DeveloperID.p12` and the `.p8` from the password manager. Double-click
+   the `.p12`, choose the **login** keychain and type its password.
+3. Check that this lists a `Developer ID Application` certificate:
+   ```sh
+   security find-identity -v -p codesigning
+   ```
+   If it doesn't, install Apple's **Developer ID - G2** certificate from
+   [its certificates page](https://www.apple.com/certificateauthority/) and look again.
+4. [Make `.env`](#make-env).
+5. Save the API key for `notarytool`, then run `scripts/release-macos.sh`:
+   ```sh
+   xcrun notarytool store-credentials heatblast \
+     --key ~/Desktop/AuthKey_XXXXXXXXXX.p8 --key-id KEY-ID --issuer ISSUER-ID
+   ```
+
+### The worst case: no backup
+
+If I can still sign in to my Apple account, nothing is lost for good: make a
+new certificate and a new API key, then make `.env` and update GitHub.
+Versions already released keep working.
+
+#### Make the certificate
+
+In Xcode, this is Settings → Apple Accounts → my individual team →
+Manage Certificates → + → Developer ID Application. In December 2026 that
+failed with "This operation can only be performed by the account holder",
+though I am the account holder. The website worked:
+
+1. In **Keychain Access**, choose Keychain Access → Certificate Assistant →
+   Request a Certificate From a Certificate Authority. Type my email, leave
+   the CA's empty, and choose **Saved to disk**. This also makes the private
+   key, on this Mac only.
+2. Open [Apple's new certificate page](https://developer.apple.com/account/resources/certificates/add)
+   and check that the team at the top right is my individual one.
+3. Choose **Developer ID Application**, then **G2 Sub-CA** if it asks, and
+   upload the file from step 1.
+4. Download the `.cer` and double-click it. After this, the `.cer` and the
+   request file can be deleted.
+5. In Keychain Access, under login → My Certificates, right-click the
+   **Developer ID Application** certificate → Export, as `DeveloperID.p12` on the
+   Desktop, with a strong password.
+6. Put the `.p12` and its password in the password manager.
+
+Don't revoke the old certificate just because its key is lost: apps signed
+with it could stop opening. Revoke it only if someone else may have the key.
+
+#### Make the API key
+
+1. Open [App Store Connect](https://appstoreconnect.apple.com/access/integrations/api)
+   → Users and Access → Integrations → Team Keys, as my individual team.
+2. Make a key named `Heatblast notarization` with the **Developer** role.
+3. Download the `.p8` to the Desktop, and copy the **Key ID** beside it and
+   the **Issuer ID** above the list.
+4. Put all three in the password manager, and revoke the old key on the same
+   page.
+
+### Make .env
+
+In the repo's folder, make a file named `.env` with these three, in single
+quotes:
+
+```sh
+MACOS_CERTIFICATE_PASSWORD=''
+APPLE_API_KEY_ID=''
+APPLE_API_ISSUER_ID=''
+```
+
+Then add the two files' contents, and let only my account read it:
+
+```sh
+echo "MACOS_CERTIFICATE='$(base64 -i ~/Desktop/DeveloperID.p12)'" >> .env
+echo "APPLE_API_KEY='$(cat ~/Desktop/AuthKey_*.p8)'" >> .env
+chmod 600 .env
+```
+
+Delete both files from the Desktop once they're in the password manager.
+
+### Update GitHub's secrets
+
+Needed only when a value changes. Signed in to `gh` as the repo's owner:
+
+```sh
+gh auth status
+gh secret set -f .env
+gh secret list
+```
+
+The list should have five names: `MACOS_CERTIFICATE`,
+`MACOS_CERTIFICATE_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_KEY_ID` and
+`APPLE_API_ISSUER_ID`. Then check them with Actions → Release → Run workflow,
+which publishes nothing.
+
+## How the app is built
+
+### Install on this Mac
 
 ```sh
 scripts/install-macos.sh
@@ -17,7 +168,7 @@ It uses the `local` profile in `Cargo.toml`, which is much quicker to build
 than `release` and makes a somewhat bigger app. `HEATBLAST_PROFILE=release`
 installs exactly what a release would be.
 
-## Build the app
+### Build the app
 
 ```sh
 scripts/bundle-macos.sh
@@ -37,9 +188,10 @@ it writes the cleaned logo to `assets/logo/heatblast-logo.png`, the
 1024-point icon to `assets/logo/heatblast-icon.png` and every size macOS
 uses to `AppIcon.icns`. The icon puts the logo on a dark rounded square:
 macOS 26 puts any other shape in a grey square of its own.
-`HEATBLAST_BUNDLE_ID` sets the bundle identifier. Use a reverse domain you
-own, such as `com.example.heatblast`; it can't easily change after release,
-because macOS keys permissions and preferences to it.
+
+The bundle identifier is `dev.heatblast.Heatblast`, from heatblast.dev. It
+can't easily change after release, because macOS keys permissions and
+preferences to it. `HEATBLAST_BUNDLE_ID` sets another, for a build of your own.
 
 The script signs the bundle ad hoc (`codesign --sign -`). That seals its
 contents and lets it run on the Mac that built it, but no other Mac trusts
@@ -49,37 +201,17 @@ signature and Apple's notarization ticket.
 The release profile in `Cargo.toml` explains its settings: fat LTO, one
 codegen unit, and `panic = "abort"`, with panics written to the log first.
 
-## Sign with a Developer ID
-
-You need a paid Apple Developer account. Do this once:
-
-1. In Xcode, Settings → Accounts, add the Apple ID, then Manage
-   Certificates → + → **Developer ID Application**. The certificate and its
-   private key land in your login keychain.
-2. Find its name, which looks like
-   `Developer ID Application: Your Name (TEAMID1234)`:
-   ```sh
-   security find-identity -v -p codesigning
-   ```
-
-Then, for each release:
-
-```sh
-codesign --force --timestamp --options runtime \
-  --entitlements assets/macos/Heatblast.entitlements \
-  --sign "Developer ID Application: Your Name (TEAMID1234)" \
-  target/release/Heatblast.app
-codesign --verify --strict --verbose=2 target/release/Heatblast.app
-```
+### How it's signed
 
 - `--options runtime` turns on the hardened runtime, which notarization
   requires.
 - `--timestamp` adds Apple's secure timestamp, which notarization requires
   too.
-
 - `--entitlements` keeps the entitlements: `--force` replaces the whole
   signature, and without them the hardened runtime refuses the microphone,
   the camera and Apple Events.
+- The app is notarized before it goes in the disk image, and the disk image
+  after, so each carries its own ticket and opens on a Mac that's offline.
 
 macOS asks the user about those on behalf of the app that started a
 program, so a program run in Heatblast's terminals, such as a voice tool or
@@ -89,46 +221,8 @@ asks without a reason in `Info.plist` (`NSMicrophoneUsageDescription` and
 the others). Everything else Heatblast does, running shells and Git as
 ordinary child processes and drawing with Metal, needs none.
 
-## Notarize
+### The disk image
 
-Store credentials once, with an app-specific password made at
-appleid.apple.com, or with an App Store Connect API key:
-
-```sh
-xcrun notarytool store-credentials heatblast \
-  --apple-id you@example.com --team-id TEAMID1234
-```
-
-For each release, zip the signed app, submit it and wait for the verdict,
-then staple the ticket so the app checks out offline too:
-
-```sh
-ditto -c -k --keepParent target/release/Heatblast.app Heatblast.zip
-xcrun notarytool submit Heatblast.zip --keychain-profile heatblast --wait
-xcrun stapler staple target/release/Heatblast.app
-spctl --assess --type execute --verbose target/release/Heatblast.app
-```
-
-If it's rejected, `xcrun notarytool log <submission-id> --keychain-profile heatblast`
-says why. The usual reasons are a missing `--options runtime` or
-`--timestamp`, or a binary inside the bundle that wasn't signed.
-
-Then distribute the stapled app, zipped again with `ditto` or in a disk image
-(`hdiutil create -volname Heatblast -srcfolder target/release/Heatblast.app -ov Heatblast.dmg`).
-A disk image should be signed and notarized itself as well.
-
-## Universal builds
-
-To run on Intel Macs too, build both architectures and join them before
-bundling:
-
-```sh
-rustup target add x86_64-apple-darwin
-cargo build --release --target aarch64-apple-darwin
-cargo build --release --target x86_64-apple-darwin
-mkdir -p target/universal
-lipo -create -output target/universal/heatblast \
-  target/aarch64-apple-darwin/release/heatblast \
-  target/x86_64-apple-darwin/release/heatblast
-HEATBLAST_BINARY=target/universal/heatblast scripts/bundle-macos.sh
-```
+`scripts/make-dmg.sh` puts the app beside a link to Applications. How the
+window looks is in `assets/macos/dmg.DS_Store`, which
+`scripts/make-dmg-layout.py` writes.

@@ -1,0 +1,106 @@
+# Pushing a tag such as v0.2.0 runs the tests, builds Heatblast.dmg, signed and
+# notarized, and publishes it as a GitHub release. Run by hand (Actions → Release → Run
+# workflow), it does everything but publish, and keeps the disk image with the
+# run. The secrets it needs are in docs/release.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    # Intel, as in ci.yml, though what it builds is for Apple silicon.
+    runs-on: macos-26-intel
+    # The tests, a build with fat LTO, then two waits for Apple.
+    timeout-minutes: 120
+    permissions:
+      contents: write # To publish the release.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [[ $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version."
+            exit 1
+          fi
+
+      # As in ci.yml. In this job rather than one before it, so there's only one
+      # wait for a Mac, and nothing is released unless they pass.
+      - name: Run the tests
+        run: cargo test --locked --features runtime_shaders
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+          RUST_TEST_THREADS: "4"
+          SHELL: /bin/zsh
+
+      # No cache, unlike CI: what's given to others is built from scratch.
+      # The signing key only arrives once the build is done.
+      - name: Get the Metal Toolchain
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Build
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
+
+      - name: Import the signing key
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          API_KEY: ${{ secrets.APPLE_API_KEY }}
+          API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          keychain_password=$(openssl rand -hex 24)
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 14400 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+
+          base64 --decode <<< "$CERTIFICATE" > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
+            -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          # Lets codesign use the key without a dialog nobody would answer.
+          security set-key-partition-list -S apple-tool:,apple: \
+            -s -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+
+          printf '%s\n' "$API_KEY" > "$RUNNER_TEMP/api-key.p8"
+          xcrun notarytool store-credentials heatblast --keychain "$keychain" \
+            --key "$RUNNER_TEMP/api-key.p8" --key-id "$API_KEY_ID" --issuer "$API_ISSUER_ID"
+          rm "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/api-key.p8"
+          echo "HEATBLAST_NOTARY_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+      - name: Sign, notarize and make the disk image
+        env:
+          HEATBLAST_BINARY: target/aarch64-apple-darwin/release/heatblast
+        run: scripts/release-macos.sh
+
+      - name: Keep the disk image with the run
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/release/Heatblast.dmg
+          archive: false
+          if-no-files-found: error
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" target/release/Heatblast.dmg \
+            --verify-tag --title "Heatblast ${GITHUB_REF_NAME#v}" --generate-notes

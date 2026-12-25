@@ -35,7 +35,7 @@ scripts/bundle-macos.sh                         # target/release/Heatblast.app
 scripts/install-macos.sh                        # build it into /Applications and open it
 ```
 
-[release.md](release.md) covers signing and notarizing the app for other Macs.
+[release.md](release.md) covers releasing a signed, notarized app for other Macs.
 
 1. Click **Add project** in the welcome, which shows how Heatblast works whenever no worktree is selected, or **+** next to PROJECTS, and pick a repo, or any worktree of one. Projects are grouped by GitHub owner, from their remote `origin`, under a line with the owner's picture and name, so work and personal ones tell apart at a glance. Those that aren't on GitHub come last; when none are, there are no groups. While you scroll, the owner and the project you're among stay at the top. **Star Worktree**, in a worktree's ⋮ menu (on hover, or right-click the row), puts a star by its name. The ☆ button next to **+** hides the rest: the list stays as it is, by owner and project, with only the starred worktrees and the projects that have one. Projects folded in the full list are open there. Click it again for all of them. It gets a dot when a worktree it hides needs a look, and it's remembered. To star a project, star its main worktree.
 2. Hover a project's name: its **+** makes a new worktree and its gear opens its settings. There you see the patterns in the project's `.worktreeinclude`, with a button to create or edit it, and list files to symlink. You can also pick the base branch there, from the same dropdown as a new worktree's start; **Use Detected** goes back to the detected one.
@@ -220,6 +220,7 @@ Project (repo path, linked files, base branch, stars)   saved to config.json
 | `repo_cases_tests.rs` | Unusual repositories: odd names, renames, symlinks, submodules |
 | `paths.rs` | How a path is shown: in full, with home as `~`. Every label and message uses it; Clippy refuses `Path::display` elsewhere (`clippy.toml`) |
 | `scripts/bundle-macos.sh`, `scripts/install-macos.sh`, `assets/macos/` | The `.app` bundle, its Info.plist, entitlements and placeholder icon. The installer takes a lock, so two installs take turns, and puts the old app back if the new one can't be moved in |
+| `scripts/release-macos.sh`, `scripts/make-dmg.sh`, `scripts/make-dmg-layout.py` | A release: the Apple silicon build, signing and notarizing, the disk image, and how its window looks |
 | `scripts/update-lucide-icons.py`, `assets/lucide/` | Copying the Lucide icons in use from a release; the icons and ISC licence |
 | `scripts/update-material-icons.py`, `assets/material-icons/` | Importing Material Icon Theme from its published extension; the icons, rules and MIT licence |
 | `assets/fonts/` | The bundled fonts, a folder each with its weights and licence: JetBrains Mono, and the Nerd Font that draws icons |
@@ -297,7 +298,7 @@ where `zcc` is a script running `zig cc -target x86_64-linux-gnu "$@"` without c
 
 ### CI
 
-`.github/workflows/ci.yml` runs on every push to `main` that changes more than docs: formatting and Clippy in one job, the tests in another, side by side on GitHub's `macos-26` Macs, which are free for public repositories. What keeps it fast:
+`.github/workflows/ci.yml` runs on every push to `main` that changes what the app is built from (`src`, `assets`, Cargo's files), so not for docs or scripts: formatting and Clippy in one job, the tests in another, side by side on GitHub's `macos-26-intel` Macs, which are free for public repositories. Its Apple silicon ones are too, but there aren't enough of them: up to 24 December 2026, 5 of 11 runs failed because a job got no Mac within 15 minutes. So the tests run on Intel there, and on Apple silicon only on our own Macs. Clippy checks the Apple silicon build, which is the one released. What keeps it fast:
 
 - **Only Heatblast itself is compiled.** `rust-cache` keeps the compiled dependencies, until `Cargo.lock`, `Cargo.toml` or Rust changes. They're saved even if a test fails. On an M-series Mac with three jobs, that takes the tests' build from about 60 seconds to 12. It has to be 2.9.3 or later: older ones don't know Cargo's new `target` layout and throw away many of the dependencies.
 - **No debug info, no incremental files.** Less to compile, link and cache.
@@ -305,6 +306,8 @@ where `zcc` is a script running `zig cc -target x86_64-linux-gnu "$@"` without c
 - **`cargo test`, not nextest.** nextest runs each test in a process of its own, so each would make again the repository they now copy.
 
 It builds with `runtime_shaders`, as GitHub's Macs don't always have the Metal Toolchain. So a broken shader or a release build isn't checked there.
+
+`.github/workflows/release.yml` makes the releases: see [release.md](release.md). It's on GitHub rather than Xcode Cloud, which builds Xcode projects, and Heatblast is built by Cargo.
 
 ## Speed
 

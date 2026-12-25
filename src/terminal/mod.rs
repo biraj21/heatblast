@@ -17,13 +17,14 @@ pub mod find;
 pub mod foreground;
 pub mod glyphs;
 pub mod keys;
+pub mod links;
 pub mod mouse;
 mod scheme;
 pub mod shell_history;
 pub mod snapshot;
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -53,10 +54,11 @@ use gpui::Keystroke;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase,
     ElementInputHandler, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    Font, FontFallbacks, FontStyle, FontWeight, Hsla, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine,
-    SharedString, StrikethroughStyle, Subscription, Task, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, canvas, div, fill, font, outline, point, prelude::*, px, size,
+    Font, FontFallbacks, FontStyle, FontWeight, HitboxBehavior, Hsla, KeyDownEvent, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
+    ShapedLine, SharedString, StrikethroughStyle, Subscription, Task, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, canvas, div, fill, font, outline, point, prelude::*,
+    px, size,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -202,6 +204,26 @@ impl Layout {
         (col, row, side)
     }
 
+    /// Whether `position` is over a cell, not the space around them.
+    fn contains(&self, position: Point<Pixels>) -> bool {
+        let area = size(
+            self.cell_width * self.cols as f32,
+            self.line_height * self.rows as f32,
+        );
+        Bounds::new(self.origin, area).contains(&position)
+    }
+
+    /// Where the cells at `cols` of row `row` are.
+    fn cells(&self, row: usize, cols: Range<usize>) -> Bounds<Pixels> {
+        Bounds::new(
+            point(
+                self.origin.x + self.cell_width * cols.start as f32,
+                self.origin.y + self.line_height * row as f32,
+            ),
+            size(self.cell_width * cols.len() as f32, self.line_height),
+        )
+    }
+
     /// How many lines a selection dragged to height `y` scrolls by each
     /// [`DRAG_SCROLL_EVERY`]: back (positive) above the text, forward
     /// below it, one more for each line's height further out, at most a
@@ -226,6 +248,8 @@ impl Layout {
 
 /// How often a selection dragged past the top or bottom scrolls.
 const DRAG_SCROLL_EVERY: Duration = Duration::from_millis(25);
+/// How far a press on a link moves before it's a drag, which opens nothing.
+const LINK_SLIP: Pixels = px(5.);
 
 pub enum TerminalEvent {
     /// The shell ended normally, so its tab can close. One that failed, or
@@ -271,6 +295,12 @@ pub struct TerminalView {
     /// The cell movement was last reported in. Programs hear about movement
     /// from cell to cell, not every pixel.
     mouse_cell: Option<(usize, usize)>,
+    /// The link last drawn as one a click opens (see [`links`]): the one
+    /// under the mouse while the key for it is held.
+    shown_link: Rc<RefCell<Option<links::Link>>>,
+    /// The address of the link a click began on, and where that was. It
+    /// opens on release, if it's still the link drawn under the mouse.
+    pressed_link: Option<(String, Point<Pixels>)>,
     /// Whether the program was last told the terminal has focus.
     has_focus: bool,
     /// The find bar, while it's open (Cmd-F; see [`find`]).
@@ -677,6 +707,8 @@ impl TerminalView {
             marked_selection: None,
             mouse_buttons: Vec::new(),
             mouse_cell: None,
+            shown_link: Rc::default(),
+            pressed_link: None,
             has_focus: false,
             find: None,
             lines: None,
@@ -1639,7 +1671,84 @@ impl TerminalView {
         }
     }
 
-    fn report_focus(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    /// The address of the link drawn as one a click opens.
+    #[cfg(test)]
+    pub fn shown_link(&self) -> Option<String> {
+        self.shown_link.borrow().as_ref().map(|l| l.url.clone())
+    }
+
+    /// Where the first `text` on screen is: the middle of its first cell.
+    #[cfg(test)]
+    pub fn place_of(&self, text: &str) -> Point<Pixels> {
+        let screen = self.screen_text();
+        let (row, col) = screen
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| Some((row, line[..line.find(text)?].chars().count())))
+            .unwrap_or_else(|| panic!("no {text:?} in:\n{screen}"));
+        self.layout.get().cells(row, col..col + 1).center()
+    }
+
+    /// The link to draw with the mouse at `position` and `modifiers` held.
+    fn link_at(
+        &self,
+        position: Point<Pixels>,
+        modifiers: &Modifiers,
+        window: &Window,
+        cx: &App,
+    ) -> Option<links::Link> {
+        self.shows_links(modifiers, window, cx)
+            .then(|| link_under(&self.term.lock(), self.layout.get(), position))
+            .flatten()
+    }
+
+    /// Whether the link under the mouse is drawn as one: while the key is
+    /// held in the window in front, and during a click on one, even with the
+    /// key up already or in a window behind.
+    fn shows_links(&self, modifiers: &Modifiers, window: &Window, cx: &App) -> bool {
+        let held = opens_links(modifiers, cx) && window.is_window_active();
+        !self.selecting && (held || self.pressed_link.is_some())
+    }
+
+    /// The mouse moved, over the terminal or not: draws again if that
+    /// changes the link shown.
+    fn link_moved(
+        &mut self,
+        over: bool,
+        event: &MouseMoveEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let link = over
+            .then(|| self.link_at(event.position, &event.modifiers, window, cx))
+            .flatten();
+        if link != *self.shown_link.borrow() {
+            cx.notify();
+        }
+    }
+
+    /// Cmd or another such key was pressed or let go, wherever the keyboard
+    /// is: the link under the mouse shows or stops showing.
+    pub fn modifiers_changed(
+        &mut self,
+        modifiers: &Modifiers,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shown_link.borrow().is_some()
+            || self
+                .link_at(window.mouse_position(), modifiers, window, cx)
+                .is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    fn report_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Letting go of Cmd after Cmd-Tab isn't heard here.
+        if self.shown_link.borrow().is_some() {
+            cx.notify();
+        }
         let focused = crate::focus::has_keyboard(&self.focus_handle, window);
         if focused == self.has_focus {
             return;
@@ -1657,6 +1766,24 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        // A click that opens a link is never the program's.
+        if event.button == MouseButton::Left {
+            // The program may have put another link there since the last
+            // frame. With none drawn, as when the key was only just pressed,
+            // it has to be by the release.
+            self.pressed_link = opens_links(&event.modifiers, cx)
+                .then(|| link_under(&self.term.lock(), self.layout.get(), event.position))
+                .flatten()
+                .filter(|link| {
+                    let shown = self.shown_link.borrow();
+                    shown.as_ref().is_none_or(|shown| shown.url == link.url)
+                })
+                .map(|link| (link.url, event.position));
+            if self.pressed_link.is_some() {
+                cx.notify();
+                return;
+            }
+        }
         if let Some(mode) = self.program_has_mouse(&event.modifiers) {
             let Some(button) = mouse_button(event.button) else {
                 return;
@@ -1698,7 +1825,7 @@ impl TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        if self.selecting {
+        if self.selecting || self.pressed_link.is_some() {
             return;
         }
         if let Some(mode) = self.program_has_mouse(&event.modifiers) {
@@ -1721,6 +1848,22 @@ impl TerminalView {
     /// the selection follows the mouse, and past the top or bottom the
     /// terminal scrolls, for as long as the mouse stays there.
     fn on_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some((_, from)) = self.pressed_link {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.pressed_link = None;
+            } else if slipped(from, event.position) {
+                self.pressed_link = None;
+                // Dragged, so it selects, as it would without the key. Not
+                // where the program has the mouse: it never heard the press.
+                if self.program_has_mouse(&event.modifiers).is_none() {
+                    let (point, side) = self.grid_point(from);
+                    self.term.lock().selection =
+                        Some(Selection::new(SelectionType::Simple, point, side));
+                    self.selecting = true;
+                    self.drag_scroll = None;
+                }
+            }
+        }
         if !self.selecting {
             return;
         }
@@ -1789,6 +1932,17 @@ impl TerminalView {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left
+            && let Some((url, from)) = self.pressed_link.take()
+        {
+            let shown = self.shown_link.borrow().as_ref().map(|link| &link.url) == Some(&url);
+            // The second click of two would open it twice.
+            if shown && event.click_count < 2 && !slipped(from, event.position) {
+                cx.open_url(&url);
+            }
+            cx.notify();
+            return;
+        }
         let held = mouse_button(event.button)
             .and_then(|button| self.mouse_buttons.iter().position(|b| *b == button));
         if let Some(ix) = held {
@@ -2010,6 +2164,31 @@ fn last_clipboard_write_only(batch: &mut Vec<TermEvent>) {
         ix += 1;
         keep
     });
+}
+
+/// Whether a click with `modifiers` held opens a link: Cmd on a Mac, Ctrl
+/// elsewhere, as in editors and other terminals.
+fn opens_links(modifiers: &Modifiers, cx: &App) -> bool {
+    modifiers.secondary(cx) && !modifiers.alt
+}
+
+/// Whether a press on a link at `from` is a drag by the time it's at `to`.
+fn slipped(from: Point<Pixels>, to: Point<Pixels>) -> bool {
+    (to - from).magnitude() > f64::from(LINK_SLIP)
+}
+
+/// The link under `mouse` in `term`, laid out as `layout`. Takes the terminal
+/// locked: between two locks its scrollback, and so the point, can go.
+fn link_under<T>(term: &Term<T>, layout: Layout, mouse: Point<Pixels>) -> Option<links::Link> {
+    if !layout.contains(mouse) {
+        return None;
+    }
+    let (col, row, _) = layout.cell_at(mouse);
+    let at = GridPoint::new(row, Column(col));
+    links::at(
+        term,
+        term::viewport_to_point(term.grid().display_offset(), at),
+    )
 }
 
 /// The button a program hears about for one GPUI reports.
@@ -2251,6 +2430,9 @@ struct Frame {
     /// Text an input method is composing, drawn over everything else.
     composition: Option<(Bounds<Pixels>, ShapedLine)>,
     line_height: Pixels,
+    /// The link under the mouse in this very text, and how far the text is
+    /// scrolled back.
+    link: Option<(links::Link, usize)>,
 }
 
 /// A path as the shell in the terminal would need it typed: POSIX quoting
@@ -2282,7 +2464,10 @@ impl Render for TerminalView {
         let marked = self.marked_text.clone();
         let focus_handle = self.focus_handle.clone();
         let view = cx.entity();
+        let drawn = view.clone();
         let refind = view.downgrade();
+        let grid = self.layout.clone();
+        let shown_link = self.shown_link.clone();
         let found = self.matches_on_screen();
         // An arrow while the program has the mouse, as in other terminals.
         let cursor_style = if mouse::wanted(*self.term.lock().mode()) {
@@ -2320,7 +2505,7 @@ impl Render for TerminalView {
             // Files dragged from the file tree, or from Finder and the like.
             .drag_over::<DraggedFile>(|style, _, _, _| style.opacity(0.85))
             .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
-                this.drop_paths(std::slice::from_ref(&file.0), window, cx)
+                this.drop_paths(&file.full_paths(), window, cx)
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_paths(paths.paths(), window, cx)
@@ -2328,8 +2513,12 @@ impl Render for TerminalView {
             .child(
                 canvas(
                     move |bounds, window, cx| {
+                        let mouse = drawn
+                            .read(cx)
+                            .shows_links(&window.modifiers(), window, cx)
+                            .then(|| window.mouse_position());
                         let (frame, resized) = prepare_frame(
-                            bounds, &term, &sender, &layout, focused, marked, &found, window,
+                            bounds, &term, &sender, &layout, focused, marked, &found, mouse, window,
                         );
                         // Reflow moved the text, so the matches are found
                         // again where it is now.
@@ -2340,16 +2529,32 @@ impl Render for TerminalView {
                                 });
                             });
                         }
-                        frame
+                        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                        (frame, hitbox)
                     },
-                    move |bounds, frame, window, cx| {
+                    move |bounds, (mut frame, hitbox), window, cx| {
+                        // Found anew each frame, as output and scrolling move
+                        // the text under a mouse that's still. `is_hovered`
+                        // would say no after typing, until the mouse moves.
+                        let link = frame
+                            .link
+                            .take()
+                            .filter(|_| hitbox.should_handle_scroll(window));
+                        if link.is_some() {
+                            window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+                        }
+                        shown_link.replace(link.as_ref().map(|(link, _)| link.clone()));
                         // A selection's drag is followed wherever the mouse
                         // goes, over other views or out of the window, which
                         // the terminal's own handlers don't hear about.
                         let dragged = view.downgrade();
-                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture {
-                                let _ = dragged.update(cx, |view, cx| view.on_drag(event, cx));
+                                let over = hitbox.should_handle_scroll(window);
+                                let _ = dragged.update(cx, |view, cx| {
+                                    view.on_drag(event, cx);
+                                    view.link_moved(over, event, window, cx);
+                                });
                             }
                         });
                         // Typed text and input methods reach the terminal
@@ -2359,7 +2564,13 @@ impl Render for TerminalView {
                             ElementInputHandler::new(bounds, view),
                             cx,
                         );
-                        paint_frame(frame, window, cx)
+                        paint_frame(frame, window, cx);
+                        if let Some((link, scrolled)) = link {
+                            let mask = ContentMask { bounds };
+                            window.with_content_mask(Some(mask), |window| {
+                                paint_link(&link, scrolled, grid.get(), window, cx)
+                            });
+                        }
                     },
                 )
                 .size_full(),
@@ -2370,7 +2581,8 @@ impl Render for TerminalView {
 
 /// Fits the grid to the space available, resizing the terminal if needed,
 /// then turns its cells into backgrounds and shaped text. Also says if it
-/// resized: `found` was then read before, so it isn't drawn.
+/// resized: `found` was then read before, so it isn't drawn. `mouse` is where
+/// to look for a link, if one there is to be drawn.
 #[allow(clippy::too_many_arguments)]
 fn prepare_frame(
     bounds: Bounds<Pixels>,
@@ -2380,6 +2592,7 @@ fn prepare_frame(
     focused: bool,
     marked: Option<String>,
     found: &[(find::Match, bool)],
+    mouse: Option<Point<Pixels>>,
     window: &mut Window,
 ) -> (Frame, bool) {
     let font = terminal_font();
@@ -2425,6 +2638,9 @@ fn prepare_frame(
         let _ = sender.send(Msg::Resize(window_size(&layout)));
     }
     let found = if resized { &[][..] } else { found };
+    let link = mouse
+        .and_then(|mouse| link_under(&term, layout, mouse))
+        .map(|link| (link, term.grid().display_offset()));
 
     let background = background(&term);
     let content = term.renderable_content();
@@ -2737,6 +2953,7 @@ fn prepare_frame(
         lines,
         cursor,
         line_height,
+        link,
     };
     (frame, resized)
 }
@@ -2842,6 +3059,72 @@ fn paint_frame_contents(frame: Frame, window: &mut Window, cx: &mut App) {
             cx,
         );
     }
+}
+
+/// Underlines a link a click would open. One whose text isn't its address
+/// also gets the address, in a box under it, or above on the last row.
+fn paint_link(
+    link: &links::Link,
+    scrolled: usize,
+    layout: Layout,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let row_of = |line: alacritty_terminal::index::Line| {
+        let row = line.0 + scrolled as i32;
+        (0..layout.rows as i32)
+            .contains(&row)
+            .then_some(row as usize)
+    };
+    for (line, cols) in &link.spans {
+        let Some(row) = row_of(*line) else {
+            continue;
+        };
+        let mut under = layout.cells(row, cols.clone());
+        under.origin.y += under.size.height - px(2.);
+        under.size.height = px(1.);
+        window.paint_quad(fill(under, theme::accent()));
+    }
+    let (Some((first, cols)), Some((last, _))) = (link.spans.first(), link.spans.last()) else {
+        return;
+    };
+    if !link.hides || layout.cols < 3 {
+        return;
+    }
+    let row = match row_of(*last) {
+        Some(row) if row + 1 < layout.rows => row + 1,
+        _ => row_of(*first).unwrap_or(0).saturating_sub(1),
+    };
+    // A cell of space each side.
+    let text = links::shorten(&link.url, layout.cols - 2);
+    let width = text.chars().count() + 2;
+    let col = cols.start.min(layout.cols.saturating_sub(width));
+    let bounds = layout.cells(row, col..col + width);
+    window.paint_quad(
+        fill(bounds, theme::panel_bg())
+            .border_widths(px(1.))
+            .border_color(theme::border()),
+    );
+    let run = TextRun {
+        len: text.len(),
+        font: terminal_font(),
+        color: theme::text(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window
+        .text_system()
+        .shape_line(text.into(), px(FONT_SIZE), &[run], None);
+    let origin = bounds.origin + point(layout.cell_width, px(0.));
+    let _ = line.paint(
+        origin,
+        layout.line_height,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -3154,6 +3437,187 @@ mod tests {
         cx.deactivate_window();
         let screen = wait_for_screen(&view, &mut cx, "the focus report", |s| s.contains("^[[O"));
         assert_eq!(screen.matches("^[[<").count(), 8, "{screen}");
+    }
+
+    /// Cmd-click (Ctrl-click elsewhere) opens the link under the mouse,
+    /// which shows as one while the key is held. Without it, or on other
+    /// text, a click does what it did.
+    #[gpui::test]
+    async fn a_click_with_the_key_held_opens_a_link(cx: &mut TestAppContext) {
+        let (view, mut cx) = open(cx).await;
+        cx.update(|window, _| window.activate_window());
+        wait_for_screen(&view, &mut cx, "the prompt", |s| !s.trim().is_empty());
+        view.update(&mut cx, |view, _| {
+            view.type_text("clear; echo; echo 'on http://localhost:3000/a or'\\ not\r")
+        });
+        wait_for_screen(&view, &mut cx, "the link", |s| {
+            s.lines()
+                .any(|line| line == "on http://localhost:3000/a or not")
+        });
+        let held = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        let none = Modifiers::none();
+        let link = view.read_with(&cx, |view, _| view.place_of("calhost"));
+        let beside = view.read_with(&cx, |view, _| view.place_of("or not"));
+        let shown = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.shown_link())
+        };
+        let url = Some("http://localhost:3000/a".to_string());
+
+        // The key alone shows it, with the mouse still and after typing.
+        cx.simulate_mouse_move(link, None, none);
+        assert_eq!(shown(&mut cx), None);
+        cx.simulate_keystrokes("x");
+        let press = |modifiers, cx: &mut VisualTestContext| {
+            cx.simulate_modifiers_change(modifiers);
+            view.update_in(cx, |view, window, cx| {
+                view.modifiers_changed(&modifiers, window, cx)
+            });
+        };
+        press(held, &mut cx);
+        assert_eq!(shown(&mut cx), url);
+        press(none, &mut cx);
+        assert_eq!(shown(&mut cx), None);
+        // So does moving onto it, and off it.
+        cx.simulate_mouse_move(link, None, held);
+        assert_eq!(shown(&mut cx), url);
+        cx.simulate_mouse_move(beside, None, held);
+        assert_eq!(shown(&mut cx), None);
+        cx.simulate_mouse_move(point(px(-5.), px(-5.)), None, held);
+        assert_eq!(shown(&mut cx), None);
+
+        // Only with the key, on the link, pressed and let go.
+        cx.simulate_click(link, none);
+        cx.simulate_click(beside, held);
+        cx.simulate_mouse_move(link, None, held);
+        cx.run_until_parked();
+        cx.simulate_mouse_down(link, MouseButton::Left, held);
+        assert_eq!(cx.opened_url(), None);
+        cx.simulate_mouse_up(link, MouseButton::Left, held);
+        assert_eq!(cx.opened_url(), url);
+        cx.update(|_, cx| cx.open_url("about:blank"));
+
+        // Dragged, it selects instead.
+        let term = view.read_with(&cx, |view, _| view.term.clone());
+        assert_eq!(term.lock().selection_to_string(), None);
+        cx.simulate_mouse_down(link, MouseButton::Left, held);
+        cx.simulate_mouse_move(link + point(px(3.), px(0.)), MouseButton::Left, held);
+        assert_eq!(term.lock().selection_to_string(), None);
+        cx.simulate_mouse_move(beside, MouseButton::Left, held);
+        cx.simulate_mouse_up(beside, MouseButton::Left, held);
+        let selected = term.lock().selection_to_string().unwrap();
+        assert!(selected.contains("host:3000/a"), "{selected:?}");
+        assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
+    }
+
+    /// What opens is what was on screen when the button went down, even if
+    /// the program has just put another link there.
+    #[gpui::test]
+    async fn a_click_opens_only_the_link_it_showed(cx: &mut TestAppContext) {
+        let (view, mut cx) = open(cx).await;
+        cx.update(|window, _| window.activate_window());
+        wait_for_screen(&view, &mut cx, "the prompt", |s| !s.trim().is_empty());
+        view.update(&mut cx, |view, _| {
+            view.type_text("clear; echo re''ady; sleep 30\r")
+        });
+        wait_for_screen(&view, &mut cx, "sleep", |s| lines_equal(s, "ready") == 1);
+        let term = view.read_with(&cx, |view, _| view.term.clone());
+        // Without a frame: the screen has changed, what's drawn hasn't.
+        let put = |text: &str| {
+            let mut parser: Processor = Processor::new();
+            parser.advance(&mut *term.lock(), format!("\x1b[2J\x1b[H{text}").as_bytes());
+        };
+        let marked = |url: &str| format!("\x1b]8;;{url}\x1b\\the link\x1b]8;;\x1b\\");
+        let draw = |cx: &mut VisualTestContext| {
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        };
+        let held = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        let none = Modifiers::none();
+        put(&marked("https://a.dev"));
+        draw(&mut cx);
+        let link = view.read_with(&cx, |view, _| view.place_of("link"));
+
+        cx.simulate_mouse_move(link, None, held);
+        cx.run_until_parked();
+        put(&marked("https://b.dev"));
+        cx.simulate_click(link, held);
+        assert_eq!(cx.opened_url(), None);
+        // Seen, it opens.
+        draw(&mut cx);
+        cx.simulate_click(link, held);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://b.dev"));
+
+        // The key pressed just before the button, with no frame between, and
+        // let go just before it: the link shows while the button is down.
+        for url in ["https://c.dev", "https://d.dev"] {
+            cx.simulate_mouse_move(link, None, none);
+            put(&marked(url));
+            draw(&mut cx);
+            cx.update(|window, cx| {
+                let modifiers = gpui::ModifiersChangedEvent {
+                    modifiers: held,
+                    capslock: Default::default(),
+                };
+                let press = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: link,
+                    modifiers: held,
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                window.dispatch_event(gpui::PlatformInput::ModifiersChanged(modifiers), cx);
+                window.dispatch_event(gpui::PlatformInput::MouseDown(press), cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_modifiers_change(none);
+            cx.run_until_parked();
+            cx.simulate_mouse_up(link, MouseButton::Left, none);
+            assert_eq!(cx.opened_url().as_deref(), Some(url));
+        }
+        cx.run_until_parked();
+        assert_eq!(view.read_with(&cx, |view, _| view.shown_link()), None);
+    }
+
+    /// A program that has the mouse hears nothing of a click that opens a
+    /// link, and all of any other with the same key. In a window behind,
+    /// too, where links don't show until one is pressed.
+    #[gpui::test]
+    async fn links_open_while_a_program_has_the_mouse(cx: &mut TestAppContext) {
+        let (view, mut cx) = open(cx).await;
+        wait_for_screen(&view, &mut cx, "the prompt", |s| !s.trim().is_empty());
+        view.update(&mut cx, |view, _| {
+            view.type_text(
+                "clear; printf '\\e[?1002h\\e[?1006h\\e]8;;https://a.dev/7\\e\\\\PR-%d\\e]8;;\\e\\\\ x' 7; cat\r",
+            )
+        });
+        let term = view.read_with(&cx, |view, _| view.term.clone());
+        wait_for_screen(&view, &mut cx, "the link", |s| s.contains("PR-7 x"));
+        assert!(term.lock().mode().contains(TermMode::SGR_MOUSE));
+        let held = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        let link = view.read_with(&cx, |view, _| view.place_of("PR-7"));
+        cx.simulate_mouse_down(link, MouseButton::Left, held);
+        cx.simulate_mouse_move(link + point(px(1.), px(0.)), MouseButton::Left, held);
+        cx.simulate_mouse_up(link, MouseButton::Left, held);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.dev/7"));
+
+        // Dragged along it, it doesn't open, and as the program didn't hear
+        // of the press, it hears of none of the rest.
+        cx.update(|_, cx| cx.open_url("about:blank"));
+        cx.simulate_mouse_down(link, MouseButton::Left, held);
+        cx.simulate_mouse_move(link + point(px(9.), px(0.)), MouseButton::Left, held);
+        cx.simulate_mouse_up(link + point(px(9.), px(0.)), MouseButton::Left, held);
+        assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
+        // Even if only the release is heard to be further on.
+        cx.simulate_mouse_down(link, MouseButton::Left, held);
+        cx.simulate_mouse_up(link + point(px(9.), px(0.)), MouseButton::Left, held);
+        assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
+
+        // Beside it, the program gets the press and the release.
+        let beside = view.read_with(&cx, |view, _| view.place_of(" x"));
+        cx.simulate_click(beside, held);
+        let screen = wait_for_screen(&view, &mut cx, "the click", |s| s.contains('m'));
+        assert_eq!(screen.matches("^[[<").count(), 2, "{screen}");
     }
 
     #[test]
@@ -3517,7 +3981,17 @@ mod tests {
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(900.), px(400.)));
         let (frame, _) = cx
             .update_window(window.into(), |_, window, _| {
-                prepare_frame(bounds, &term, &sender, &layout, false, None, &[], window)
+                prepare_frame(
+                    bounds,
+                    &term,
+                    &sender,
+                    &layout,
+                    false,
+                    None,
+                    &[],
+                    None,
+                    window,
+                )
             })
             .unwrap();
         theme::set(before, theme::MonoFont::default());
@@ -3645,7 +4119,17 @@ mod tests {
             ),
         );
         let (frame, resized) = cx.update(|window, _| {
-            prepare_frame(bounds, &term, &sender, &layout, false, None, &[], window)
+            prepare_frame(
+                bounds,
+                &term,
+                &sender,
+                &layout,
+                false,
+                None,
+                &[],
+                None,
+                window,
+            )
         });
         assert!(!resized);
         let selected = colors::to_hsla(colors::rgb(theme::palette().terminal_selection));

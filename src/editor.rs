@@ -25,15 +25,17 @@ use anyhow::Result;
 use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, ImageSource, KeyBinding, ObjectFit, PromptLevel, SharedString, Subscription, Task,
-    WeakEntity, Window, actions, div, img, prelude::*, px,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, ImageSource, KeyBinding, ObjectFit, PromptLevel, SharedString,
+    Subscription, Task, WeakEntity, Window, actions, div, img, prelude::*, px,
 };
+use gpui_base::ElementExt as _;
 use gpui_component::highlighter::{GrammarConfig, LanguageRegistry};
 use gpui_component::input::{
-    Editor, EditorState, InputEditsEvent, InputEvent, Point, RangeDecoration,
+    Copy, Editor, EditorState, InputEditsEvent, InputEvent, Point, RangeDecoration,
     RangeDecorationCollection, RangeDecorationStyle, TextDecoration, TextDecorationCollection,
 };
+use gpui_component::text::{TextView, TextViewState};
 use gpui_component::{Rope, RopeExt as _, Theme, ThemeConfig};
 
 use crate::highlight::{self, Language};
@@ -265,6 +267,9 @@ pub struct FileEditor {
     moving: bool,
     /// The rendered view of Markdown or SVG is shown, not the text.
     previewing: bool,
+    /// The rendered Markdown, while it's shown. It has the keyboard then, so
+    /// Select All works before anything in it is clicked.
+    markdown: Option<Entity<TextViewState>>,
     /// Opened as an image, by its name then: a tab stays what it opened
     /// as, so renaming `draft.txt` to `draft.png` keeps its text and edits.
     image: Option<gpui::ImageFormat>,
@@ -291,8 +296,9 @@ impl EventEmitter<EditorEvent> for FileEditor {}
 
 impl Focusable for FileEditor {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        match &self.view {
-            View::Ready(state) if !self.previewing => state.read(cx).focus_handle(cx),
+        match (&self.view, &self.markdown) {
+            (View::Ready(state), _) if !self.previewing => state.read(cx).focus_handle(cx),
+            (_, Some(markdown)) => markdown.read(cx).focus_handle().clone(),
             _ => self.focus_handle.clone(),
         }
     }
@@ -335,6 +341,7 @@ impl FileEditor {
             saving: None,
             moving: false,
             previewing: false,
+            markdown: None,
             image,
             svg: None,
             go_to: None,
@@ -557,21 +564,21 @@ impl FileEditor {
         let View::Ready(state) = &self.view else {
             return;
         };
-        if preview::Kind::of(&self.path).is_none() {
+        let Some(kind) = preview::Kind::of(&self.path) else {
             return;
-        }
+        };
         self.previewing = !self.previewing;
+        self.markdown = None;
         if !self.previewing {
             // Its images aren't shown anymore.
             preview::release(cx.entity_id().as_u64(), cx);
             self.svg = None;
+        } else if matches!(kind, preview::Kind::Markdown) {
+            let text = state.read(cx).text().to_string();
+            self.markdown = Some(cx.new(|cx| TextViewState::markdown(&text, cx)));
         }
-        if self.previewing {
-            window.focus(&self.focus_handle, cx);
-        } else {
-            let focus = state.read(cx).focus_handle(cx);
-            window.focus(&focus, cx);
-        }
+        let focus = self.focus_handle(cx);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -591,11 +598,30 @@ impl FileEditor {
                     .map(Path::to_path_buf)
                     .unwrap_or_default();
                 let owner = cx.entity_id().as_u64();
+                let markdown = self
+                    .markdown
+                    .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown(&text, cx)))
+                    .clone();
+                markdown.update(cx, |markdown, cx| markdown.set_text(&text, cx));
                 div()
                     .size_full()
                     .track_focus(&self.focus_handle)
+                    .debug_selector(|| "markdown-preview".into())
+                    // Before the text view does it, which would trim the
+                    // indentation of selected code too.
+                    .capture_action(|_: &Copy, window, cx| {
+                        let text = gpui_base::TextSelection::selected_text(window, cx);
+                        let text = text.trim_start_matches('\n').trim_end();
+                        if !text.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+                            cx.stop_propagation();
+                        }
+                    })
+                    // What turns the mouse's presses and drags into a
+                    // selection. It belongs before the text it selects.
+                    .child(gpui_base::TextSelectionLayer)
                     .child(
-                        gpui_component::text::TextView::markdown("markdown-preview", text)
+                        TextView::new(&markdown)
                             .selectable(true)
                             .scrollable(true)
                             .image_source(move |uri| preview::markdown_image(&folder, owner, uri))
@@ -603,6 +629,9 @@ impl FileEditor {
                             .px_8()
                             .py_6(),
                     )
+                    // The layer hears the whole window's mouse: a drag from
+                    // elsewhere, such as a sidebar's edge, selects nothing.
+                    .contain_text_selection("markdown-selection")
                     .into_any_element()
             }
             preview::Kind::Svg => {
@@ -730,6 +759,7 @@ impl FileEditor {
         cx: &mut Context<Self>,
     ) {
         self.previewing = false;
+        self.markdown = None;
         match &self.view {
             View::Ready(state) => select_in(&state.clone(), line, at, window, cx),
             _ => self.go_to = Some((line, at)),
@@ -993,6 +1023,9 @@ impl FileEditor {
         if preview::Kind::of(&self.path).is_none() && self.previewing {
             self.previewing = false;
             preview::release(cx.entity_id().as_u64(), cx);
+        }
+        if !matches!(preview::Kind::of(&self.path), Some(preview::Kind::Markdown)) {
+            self.markdown = None;
         }
         if let View::Ready(state) = &self.view {
             let language = language_of(&self.path);
@@ -1837,6 +1870,59 @@ mod tests {
             let (grammar, highlights, _) = language.grammar();
             tree_sitter::Query::new(&grammar, &rename_captures(&highlights))
                 .unwrap_or_else(|e| panic!("{}: {e}", language.name()));
+        }
+    }
+
+    /// The editor finds the code inside Astro's markup by itself, apart from
+    /// the review's highlighter, from the same queries. In a Markdown file's
+    /// code fence it goes only as far as the markup.
+    #[gpui::test]
+    fn astro_is_coloured_in_the_editor(cx: &mut gpui::TestAppContext) {
+        cx.update(init);
+        let theme = cx.update(|cx| Theme::global(cx).highlight_theme.clone());
+        let astro = crate::highlight::tests::ASTRO;
+        for (language, text) in [
+            ("astro", astro.to_string()),
+            ("markdown", format!("```astro\n{astro}```\n")),
+        ] {
+            let mut highlighter = gpui_component::highlighter::SyntaxHighlighter::new(language);
+            assert!(highlighter.update(None, &Rope::from(text.as_str()), None));
+            let styles = highlighter.styles(&(0..text.len()), theme.as_ref());
+            let has = |piece: &str, name: &str| {
+                let look = highlight::CAPTURES
+                    .iter()
+                    .find(|capture| capture.name == name)
+                    .unwrap()
+                    .look;
+                let color = look.style().color.unwrap().to_rgb();
+                let at = text.find(piece).unwrap();
+                let (range, style) = styles
+                    .iter()
+                    .find(|(range, _)| range.contains(&at))
+                    .unwrap();
+                let shown = style.color.map(gpui::Hsla::to_rgb);
+                assert!(
+                    shown.is_some_and(|c| (c.r - color.r).abs() < 0.01
+                        && (c.g - color.g).abs() < 0.01
+                        && (c.b - color.b).abs() < 0.01),
+                    "{piece:?} isn't {name} in {language}: {range:?} is {shown:?}"
+                );
+            };
+            has("<!-- a note", "comment");
+            has("Card title", "constructor");
+            has("title=", "attribute");
+            has("li class", "tag");
+            has("br>", "tag");
+            if language == "markdown" {
+                continue;
+            }
+            has("import", "keyword");
+            has("\"wide\"", "string");
+            has("/* a comment */", "comment");
+            has("await", "keyword");
+            has("\"none\"", "string");
+            has("number", "type");
+            has("color", "property");
         }
     }
 

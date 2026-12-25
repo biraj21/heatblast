@@ -14,10 +14,21 @@
 //! it's next opened, and at most [`READS_AT_ONCE`] folders are read at a
 //! time, so a reload of a big tree doesn't start a flood of Git processes.
 //!
-//! Copy and Paste work on the selected entry. Copy puts its path on the
-//! clipboard as text, so pasting into a terminal types it, with the path
-//! attached for Heatblast; Paste takes that, or files copied in Finder or
-//! Explorer, and copies them into the selected folder (`paste.rs`).
+//! Several entries can be selected ([`Selection`]): Cmd-click (Ctrl-click
+//! elsewhere) adds or removes one, and Shift-click or Shift with an arrow
+//! takes a range. Copy, Delete and a drag take them all; what needs one
+//! entry, such as Paste's folder, uses the one picked last.
+//!
+//! Copy puts the paths on the clipboard as text, so pasting into a terminal
+//! types them, with the paths attached for Heatblast; Paste takes those, or
+//! files copied in Finder or Explorer, and copies them into the selected
+//! folder (`paste.rs`).
+//!
+//! Rows dragged onto a folder, a file in it, or the empty space below for
+//! the top, are moved there. The folder they'd go in is tinted, contents
+//! and all, and a closed one held over opens. Only this worktree's own
+//! files are taken. Escape ends the drag, and a click that slips onto the
+//! next row isn't one ([`DRAG_MEANT`]).
 //!
 //! New File, New Folder and Rename are typed in place, as in VS Code and
 //! Zed: a row with a name field opens at the top of the folder, or the
@@ -37,23 +48,28 @@
 //! status` exactly. Symbolic links are shown and marked but never followed
 //! on their own, so a link loop can't hang the tree.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
-    App, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyBinding, MouseButton, ScrollStrategy, SharedString, Subscription, UniformListScrollHandle,
-    Window, actions, div, prelude::*, px, uniform_list,
+    App, Bounds, ClickEvent, ClipboardEntry, ClipboardItem, Context, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, Pixels, Point,
+    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window, actions,
+    div, prelude::*, px, uniform_list,
 };
+use gpui_base::ElementExt as _;
 use gpui_component::menu::ContextMenuExt as _;
 use serde::{Deserialize, Serialize};
 
 use crate::diff::FileStatus;
 use crate::file_icons;
+use crate::file_ops::Renamed;
 use crate::git;
 use crate::icons::Icon;
 use crate::text_input::{TextInput, TextInputEvent};
@@ -64,6 +80,8 @@ actions!(
     [
         SelectPrevious,
         SelectNext,
+        ExtendPrevious,
+        ExtendNext,
         Collapse,
         Expand,
         Activate,
@@ -81,6 +99,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("up", SelectPrevious, context),
         KeyBinding::new("down", SelectNext, context),
+        KeyBinding::new("shift-up", ExtendPrevious, context),
+        KeyBinding::new("shift-down", ExtendNext, context),
         KeyBinding::new("left", Collapse, context),
         KeyBinding::new("right", Expand, context),
         // As in Finder and VS Code on a Mac, Enter renames and Cmd-Down
@@ -152,9 +172,94 @@ pub fn clipboard_files(item: &ClipboardItem) -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// A file being dragged out of the tree, by its full path. Terminals take
-/// it and type the path.
-pub struct DraggedFile(pub PathBuf);
+/// What's being dragged from a tree: one row, or everything selected.
+/// Terminals type the paths; a folder of the same tree takes the files.
+pub struct DraggedFile {
+    /// The worktree they're in.
+    root: PathBuf,
+    /// What's dragged, as [`Selection::paths`] gives it. Set when the drag
+    /// starts, so drawing the rows doesn't list a big selection each time.
+    paths: OnceCell<Rc<[PathBuf]>>,
+    /// Ends the drag on Escape. Dropped with the drag, so Escape is only
+    /// taken while there's one.
+    escape: OnceCell<Subscription>,
+}
+
+impl DraggedFile {
+    pub fn full_paths(&self) -> Vec<PathBuf> {
+        let paths = self.paths.get().into_iter().flat_map(|paths| paths.iter());
+        paths.map(|path| self.root.join(path)).collect()
+    }
+}
+
+/// The rows selected.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Selection {
+    /// The one picked last, which the arrow keys move from.
+    lead: Option<PathBuf>,
+    /// The others.
+    others: BTreeSet<PathBuf>,
+    /// Where a range starts, if not at `lead`.
+    anchor: Option<PathBuf>,
+}
+
+impl Selection {
+    fn only(path: PathBuf) -> Self {
+        Self {
+            lead: Some(path),
+            ..Self::default()
+        }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.lead.as_deref() == Some(path) || self.others.contains(path)
+    }
+
+    /// Adds `path`, or removes it if it's there.
+    fn toggle(&mut self, path: PathBuf) {
+        if self.lead.as_ref() == Some(&path) {
+            self.lead = self.others.pop_last();
+        } else if !self.others.remove(&path) {
+            self.others.extend(self.lead.replace(path.clone()));
+        }
+        self.anchor = Some(path);
+    }
+
+    /// Lets go of what `keep` says no to.
+    fn retain(&mut self, keep: impl Fn(&PathBuf) -> bool) {
+        self.others.retain(&keep);
+        if self.lead.as_ref().is_some_and(|lead| !keep(lead)) {
+            self.lead = self.others.pop_last();
+        }
+    }
+
+    /// Makes `path` the one picked last, if it's one of them. A range still
+    /// starts where it would have.
+    fn pick(&mut self, path: &Path) {
+        if let Some(path) = self.others.take(path) {
+            let lead = self.lead.replace(path);
+            self.anchor = self.anchor.take().or_else(|| lead.clone());
+            self.others.extend(lead);
+        }
+    }
+
+    /// All of them, by path, without what's inside a folder that's
+    /// selected too: it goes where the folder goes. That's so for a linked
+    /// folder as well, though what's in it stays behind when the link goes:
+    /// a range over an open link takes in all it shows, and trashing that
+    /// would empty the folder it points to.
+    fn paths(&self) -> Vec<PathBuf> {
+        let all: BTreeSet<&PathBuf> = self.others.iter().chain(&self.lead).collect();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for path in all {
+            // In order of path, a folder comes right before what's in it.
+            if !paths.last().is_some_and(|last| path.starts_with(last)) {
+                paths.push(path.clone());
+            }
+        }
+        paths
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -217,8 +322,13 @@ pub enum TreeEvent {
     Create { kind: NewEntry, path: PathBuf },
     /// A new name was typed: rename `from` to `to`.
     Rename { from: PathBuf, to: PathBuf },
-    /// Delete was asked for: ask first, then move it to the Trash.
-    Delete(PathBuf),
+    /// Delete was asked for: ask first, then move these to the Trash.
+    Delete(Vec<PathBuf>),
+    /// These were dropped on `folder`, empty for the top: move them in.
+    Move {
+        paths: Vec<PathBuf>,
+        folder: PathBuf,
+    },
 }
 
 /// What New File and New Folder make.
@@ -260,7 +370,21 @@ pub struct FileTree {
     focus_handle: FocusHandle,
     folders: HashMap<PathBuf, Folder>,
     expanded: BTreeSet<PathBuf>,
-    selected: Option<PathBuf>,
+    selection: Selection,
+    /// The selection as a mouse press found it, for the row pressed to put
+    /// back if the press may be the start of dragging it.
+    before_press: Option<Selection>,
+    /// Where the mouse was pressed, until it has been [`DRAG_MEANT`] away.
+    pressed_at: Option<Point<Pixels>>,
+    /// What's being dragged out of this tree, while it is.
+    dragging: Option<Rc<[PathBuf]>>,
+    /// The folder a drag would drop into, drawn tinted.
+    drop_folder: Option<PathBuf>,
+    /// The same while a frame is laid out: the tree says the top, then the
+    /// row under the mouse, if there's one, says its folder.
+    drop_folder_next: Option<PathBuf>,
+    /// Opens the folder held over, unless the mouse leaves it first.
+    opening: Option<Task<()>>,
     rows: Rc<Vec<Row>>,
     scroll: UniformListScrollHandle,
     statuses: Arc<BTreeMap<PathBuf, FileStatus>>,
@@ -273,8 +397,9 @@ pub struct FileTree {
     stale: HashSet<PathBuf>,
     /// Whether `rows` needs rebuilding.
     rows_stale: bool,
-    /// What to select once its row appears: a file just pasted.
-    select_when_shown: Option<PathBuf>,
+    /// What to select once all their rows appear: files just pasted or
+    /// moved.
+    select_when_shown: Vec<PathBuf>,
     /// A name being typed for New File, New Folder or Rename.
     edit: Option<Edit>,
 }
@@ -294,7 +419,13 @@ impl FileTree {
             focus_handle: cx.focus_handle(),
             folders: HashMap::new(),
             expanded: BTreeSet::from([PathBuf::new()]),
-            selected: None,
+            selection: Selection::default(),
+            before_press: None,
+            pressed_at: None,
+            dragging: None,
+            drop_folder: None,
+            drop_folder_next: None,
+            opening: None,
             rows: Rc::default(),
             scroll: UniformListScrollHandle::new(),
             statuses: Arc::default(),
@@ -304,7 +435,7 @@ impl FileTree {
             waiting: VecDeque::new(),
             stale: HashSet::new(),
             rows_stale: false,
-            select_when_shown: None,
+            select_when_shown: Vec::new(),
             edit: None,
         };
         tree.read_folder(PathBuf::new(), cx);
@@ -485,21 +616,24 @@ impl FileTree {
         let mut rows = flatten(&self.folders, &self.expanded);
         self.place_edit(&mut rows);
         self.rows = Rc::new(rows);
-        if let Some(wanted) = &self.select_when_shown
-            && let Some(ix) = self
-                .rows
-                .iter()
-                .position(|row| row_path(row) == Some(wanted))
-        {
-            self.selected = self.select_when_shown.take();
-            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        let wanted = &self.select_when_shown;
+        if self.selection == Selection::default() && wanted.is_empty() {
+            return;
+        }
+        let shown: HashSet<&PathBuf> = self.rows.iter().filter_map(row_path).collect();
+        if !wanted.is_empty() && wanted.iter().all(|path| shown.contains(path)) {
+            let mut wanted = std::mem::take(&mut self.select_when_shown).into_iter();
+            self.selection = Selection {
+                lead: wanted.next(),
+                others: wanted.collect(),
+                anchor: None,
+            };
+            if let Some(ix) = self.selected_index() {
+                self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+            }
         }
         // Keep the selection, unless what was selected is gone.
-        if let Some(selected) = &self.selected
-            && !self.rows.iter().any(|row| row_path(row) == Some(selected))
-        {
-            self.selected = None;
-        }
+        self.selection.retain(|path| shown.contains(path));
     }
 
     fn entry(&self, path: &Path) -> Option<&Entry> {
@@ -525,7 +659,7 @@ impl FileTree {
         let Some(entry) = self.entry(path).cloned() else {
             return;
         };
-        self.selected = Some(path.to_path_buf());
+        self.selection = Selection::only(path.to_path_buf());
         if entry.kind.is_dir() {
             self.toggle(path, cx);
         } else {
@@ -537,20 +671,30 @@ impl FileTree {
         cx.notify();
     }
 
-    /// Copy: the selected entry's full path, as text and for Paste.
+    /// Copy: the selected entries' full paths, as text and for Paste. They
+    /// share a line, as a new line pasted into a terminal could be Enter.
     fn copy(&mut self, cx: &mut Context<Self>) {
-        let Some(selected) = &self.selected else {
+        let files: Vec<PathBuf> = self
+            .selection
+            .paths()
+            .iter()
+            .map(|path| self.root.join(path))
+            .collect();
+        if files.is_empty() {
             return;
-        };
-        let full = self.root.join(selected);
-        let text = full.to_string_lossy().into_owned();
+        }
+        let text = files
+            .iter()
+            .map(|file| file.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
         // The attached paths are JSON, which can't hold a name that isn't
         // UTF-8 (possible on Linux): such a file is copied as text alone.
-        cx.write_to_clipboard(if full.to_str().is_some() {
+        cx.write_to_clipboard(if files.iter().all(|file| file.to_str().is_some()) {
             ClipboardItem::new_string_with_json_metadata(
                 text,
                 CopiedFiles {
-                    heatblast_files: vec![full],
+                    heatblast_files: files,
                 },
             )
         } else {
@@ -597,7 +741,7 @@ impl FileTree {
     /// Where Paste, New File and New Folder put things: the selected
     /// folder, or the selected file's folder, or the top.
     pub fn target_folder(&self) -> PathBuf {
-        match &self.selected {
+        match &self.selection.lead {
             Some(path) if self.entry(path).is_some_and(|e| e.kind.is_dir()) => path.clone(),
             Some(path) => path.parent().map(Path::to_path_buf).unwrap_or_default(),
             None => PathBuf::new(),
@@ -608,16 +752,33 @@ impl FileTree {
     /// reads them now rather than when the watcher gets to it, and
     /// selects it once it's there.
     pub fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let folders: Vec<PathBuf> = path.ancestors().skip(1).map(Path::to_path_buf).collect();
-        for folder in folders.iter().rev() {
-            self.expanded.insert(folder.clone());
-        }
-        for folder in folders {
+        self.reveal_all(vec![path.to_path_buf()], cx);
+    }
+
+    fn reveal_all(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let folders: BTreeSet<PathBuf> = paths
+            .iter()
+            .flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf))
+            .collect();
+        self.expanded.extend(folders.iter().cloned());
+        for folder in folders.into_iter().rev() {
             self.read_folder(folder, cx);
         }
-        self.select_when_shown = Some(path.to_path_buf());
+        self.select_when_shown = paths;
         self.rows_stale = true;
         cx.notify();
+    }
+
+    /// The workspace's answer to [`TreeEvent::Move`]: what moved, shown
+    /// selected in its new place.
+    pub fn moved(&mut self, moved: &[Renamed], cx: &mut Context<Self>) {
+        if moved.is_empty() {
+            return;
+        }
+        // Where they were is read now too, so they aren't seen twice.
+        let left: Vec<PathBuf> = moved.iter().map(|done| done.from.clone()).collect();
+        self.files_changed(&left, cx);
+        self.reveal_all(moved.iter().map(|done| done.to.clone()).collect(), cx);
     }
 
     /// Whether the keyboard is in the tree, or its name field.
@@ -637,11 +798,16 @@ impl FileTree {
     }
 
     /// Rename: the selected entry's name becomes a field, with the name
-    /// picked but not the extension, so typing replaces the name only.
+    /// picked but not the extension, so typing replaces the name only. With
+    /// several selected it does nothing.
     pub fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = self.selected.as_ref().and_then(|p| self.entry(p)).cloned() else {
+        let lead = self.selection.lead.as_ref();
+        let Some(entry) = lead.and_then(|p| self.entry(p)).cloned() else {
             return;
         };
+        if !self.selection.others.is_empty() {
+            return;
+        }
         let is_dir = entry.kind.is_dir();
         let folder = entry
             .path
@@ -909,23 +1075,53 @@ impl FileTree {
             .into_any_element()
     }
 
-    fn selected_index(&self) -> Option<usize> {
-        let selected = self.selected.as_ref()?;
+    fn index_of(&self, path: &Path) -> Option<usize> {
         self.rows
             .iter()
-            .position(|row| row_path(row) == Some(selected))
+            .position(|row| row_path(row).is_some_and(|p| p == path))
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        self.index_of(self.selection.lead.as_ref()?)
     }
 
     fn select_index(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.sync_rows();
         if let Some(path) = self.rows.get(ix).and_then(row_path) {
-            self.selected = Some(path.clone());
+            self.selection = Selection::only(path.clone());
             self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
             cx.notify();
         }
     }
 
-    fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+    /// Selects from where the range started to the row at `ix`, and only
+    /// that.
+    fn select_to(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.rows.get(ix).and_then(row_path).cloned() else {
+            return;
+        };
+        let start = [&self.selection.anchor, &self.selection.lead]
+            .into_iter()
+            .flatten()
+            .find_map(|path| Some((path.clone(), self.index_of(path)?)));
+        let (anchor, from) = start.unwrap_or_else(|| (path.clone(), ix));
+        self.selection = Selection {
+            others: self.rows[from.min(ix)..=from.max(ix)]
+                .iter()
+                .filter_map(row_path)
+                .filter(|other| **other != path)
+                .cloned()
+                .collect(),
+            lead: Some(path),
+            anchor: Some(anchor),
+        };
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Moves to the next or previous row; with `extend` the selection
+    /// stretches there instead.
+    fn step(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
         self.sync_rows();
         let paths: Vec<usize> = (0..self.rows.len())
             .filter(|&ix| row_path(&self.rows[ix]).is_some())
@@ -945,13 +1141,161 @@ impl FileTree {
                 paths[at]
             }
         };
-        self.select_index(next, cx);
+        if extend {
+            self.select_to(next, cx);
+        } else {
+            self.select_index(next, cx);
+        }
+    }
+
+    /// A press on `path`'s row selects it, so a menu acts on it at once.
+    /// One on a row already selected keeps the selection, as it may be
+    /// dragged from there, and so does one with Shift or Cmd: the click
+    /// says what those do.
+    fn press(&mut self, path: &Path, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        self.select_when_shown.clear();
+        let before = self.before_press.take();
+        self.selection = match before {
+            Some(before) if keep || before.contains(path) => before,
+            _ => Selection::only(path.to_path_buf()),
+        };
+        cx.notify();
+    }
+
+    fn click(&mut self, path: &Path, event: &ClickEvent, cx: &mut Context<Self>) {
+        let modifiers = event.modifiers();
+        if modifiers.shift {
+            self.sync_rows();
+            if let Some(ix) = self.index_of(path) {
+                self.select_to(ix, cx);
+            }
+        } else if modifiers.secondary(cx) {
+            self.selection.toggle(path.to_path_buf());
+            cx.notify();
+        } else {
+            self.activate(path, event.click_count() > 1, cx);
+        }
+    }
+
+    /// A drag of `path`'s row starts: it takes everything selected if
+    /// that's one of them. Gives what's drawn under the mouse, which names
+    /// what goes, the folder rather than the row in it that was pressed.
+    fn drag_started(&mut self, path: &Path, dragged: &DraggedFile) -> SharedString {
+        let paths = if self.selection.contains(path) {
+            self.selection.paths()
+        } else {
+            vec![path.to_path_buf()]
+        };
+        let label = match paths.as_slice() {
+            [one] => one.file_name().unwrap_or_default().to_string_lossy().into(),
+            several => format!("{} items", several.len()),
+        };
+        let paths = dragged.paths.get_or_init(|| paths.into());
+        self.dragging = Some(paths.clone());
+        self.drop_folder = None;
+        label.into()
+    }
+
+    /// Whether the drag is meant, rather than a click that slipped. Until it
+    /// is, nothing is tinted, opened or moved. It's the mouse that has to
+    /// move, not rows scrolling under it.
+    fn drag_meant(&mut self, window: &Window) -> bool {
+        let mouse = window.mouse_position();
+        if self
+            .pressed_at
+            .is_some_and(|at| (mouse - at).magnitude() >= DRAG_MEANT)
+        {
+            self.pressed_at = None;
+        }
+        self.pressed_at.is_none()
+    }
+
+    /// Whether `folder` can take `paths`: they aren't going into
+    /// themselves, and aren't all there already.
+    fn can_drop(paths: &[PathBuf], folder: &Path) -> bool {
+        !paths.iter().any(|path| folder.starts_with(path))
+            && !paths.iter().all(|path| path.parent() == Some(folder))
+    }
+
+    /// Finds the folder a drag is over, each time the tree is laid out, so
+    /// the tint stays under the mouse when it's the rows that move: by
+    /// scrolling, or as files come and go. The tree is laid out before its
+    /// rows, which then say their folder; it's settled after the frame.
+    fn aim(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let over = self.drag_meant(window) && bounds.contains(&window.mouse_position());
+        self.drop_folder_next = over.then(PathBuf::new);
+        let tree = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = tree.update(cx, |this, cx| {
+                let paths = this.dragging.as_deref().unwrap_or_default();
+                let next = this
+                    .drop_folder_next
+                    .take()
+                    .filter(|folder| Self::can_drop(paths, folder));
+                if this.drop_folder == next {
+                    return;
+                }
+                this.drop_folder = next;
+                cx.notify();
+                this.open_if_held(cx);
+            });
+        });
+    }
+
+    /// A closed folder that files are held over opens, to drop them
+    /// further in.
+    fn open_if_held(&mut self, cx: &mut Context<Self>) {
+        self.opening = None;
+        let Some(folder) = self.drop_folder.clone() else {
+            return;
+        };
+        // A linked folder opens only when clicked.
+        if self.expanded.contains(&folder)
+            || !self.entry(&folder).is_some_and(|e| e.kind == Kind::Dir)
+        {
+            return;
+        }
+        self.opening = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(OPEN_WHEN_HELD).await;
+            let _ = this.update(cx, |this, cx| {
+                if cx.has_active_drag()
+                    && this.drop_folder.as_ref() == Some(&folder)
+                    && !this.expanded.contains(&folder)
+                {
+                    this.toggle(&folder, cx);
+                }
+            });
+        }));
+    }
+
+    /// Files were let go over `folder`: the row that was under the mouse
+    /// says so, whatever was tinted a frame before. Those from another
+    /// worktree, whose tree was shown when the drag began, aren't taken.
+    fn dropped(
+        &mut self,
+        dragged: &DraggedFile,
+        folder: &Path,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if dragged.root == self.root
+            && self.drag_meant(window)
+            && let Some(paths) = dragged.paths.get()
+            && Self::can_drop(paths, folder)
+        {
+            cx.emit(TreeEvent::Move {
+                paths: paths.to_vec(),
+                folder: folder.to_path_buf(),
+            });
+        }
+        cx.notify();
     }
 
     /// Left: close the selected folder, or else go to its parent.
     fn collapse(&mut self, cx: &mut Context<Self>) {
         self.sync_rows();
-        let Some(selected) = self.selected.clone() else {
+        let Some(selected) = self.selection.lead.clone() else {
             return;
         };
         if self.expanded.contains(&selected) {
@@ -969,7 +1313,7 @@ impl FileTree {
     /// Right: open the selected folder, or else go to its first entry.
     fn expand(&mut self, cx: &mut Context<Self>) {
         self.sync_rows();
-        let Some(selected) = self.selected.clone() else {
+        let Some(selected) = self.selection.lead.clone() else {
             return;
         };
         if !self.entry(&selected).is_some_and(|e| e.kind.is_dir()) {
@@ -1012,7 +1356,13 @@ impl FileTree {
             .filter_map(|ix| self.rows.get(ix).map(|row| (ix, row)))
             .map(|(ix, row)| {
                 let depth = row_depth(row);
-                let base = tree_row(("tree-row", ix), depth);
+                // A row is known by its path, so a press stays with its file
+                // if rows come or go above it before the click or the drag.
+                let id = match row_path(row) {
+                    Some(path) => ElementId::Path(Arc::from(path.as_path())),
+                    None => ("tree-row", ix).into(),
+                };
+                let base = tree_row(id, depth);
                 match row {
                     Row::Error { message, .. } => base
                         .text_color(theme::red())
@@ -1034,7 +1384,11 @@ impl FileTree {
                     Row::Entry {
                         entry, expanded, ..
                     } => {
-                        let selected = self.selected.as_ref() == Some(&entry.path);
+                        let selected = self.selection.contains(&entry.path);
+                        // For the top, the whole tree is tinted instead.
+                        let dropping = self.drop_folder.as_ref().is_some_and(|folder| {
+                            !folder.as_os_str().is_empty() && entry.path.starts_with(folder)
+                        });
                         let status = self.status_of(entry);
                         let color = match status {
                             Some(status) => status_color(status),
@@ -1042,8 +1396,22 @@ impl FileTree {
                             None => theme::text(),
                         };
                         let path = entry.path.clone();
-                        let full = self.root.join(&entry.path);
                         let name: SharedString = entry.name.clone().into();
+                        let dragged = DraggedFile {
+                            root: self.root.clone(),
+                            paths: OnceCell::new(),
+                            escape: OnceCell::new(),
+                        };
+                        let tree = cx.entity().downgrade();
+                        let into = if entry.kind.is_dir() {
+                            entry.path.clone()
+                        } else {
+                            entry
+                                .path
+                                .parent()
+                                .map(Path::to_path_buf)
+                                .unwrap_or_default()
+                        };
                         let selector = entry.path.clone();
                         base.debug_selector(move || {
                             format!("tree-row-{}", selector.to_string_lossy())
@@ -1056,7 +1424,10 @@ impl FileTree {
                                 theme::hover()
                             })
                         })
-                        .when(!selected, |el| el.hover(|s| s.bg(theme::hover())))
+                        .when(dropping, |el| el.bg(drop_tint()))
+                        .when(!selected && !dropping, |el| {
+                            el.hover(|s| s.bg(theme::hover()))
+                        })
                         .child(tree_chevron(entry.kind.is_dir().then_some(*expanded)))
                         .child(
                             if entry.kind.is_dir() {
@@ -1088,28 +1459,61 @@ impl FileTree {
                         })
                         .on_mouse_down(MouseButton::Left, {
                             let path = entry.path.clone();
-                            cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus_handle, cx);
-                                this.selected = Some(path.clone());
-                                cx.notify();
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                let modifiers = event.modifiers;
+                                let keep = modifiers.shift || modifiers.secondary(cx);
+                                this.press(&path, keep, window, cx);
                             })
                         })
-                        // A right click picks the row the menu acts on.
+                        // A right click picks the row the menu acts on, or
+                        // keeps all that's selected if it's one of them: New
+                        // File and Paste then go by the row clicked.
                         .on_mouse_down(MouseButton::Right, {
                             let path = entry.path.clone();
                             cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus_handle, cx);
-                                this.select_when_shown = None;
-                                this.selected = Some(path.clone());
-                                cx.notify();
+                                this.press(&path, false, window, cx);
+                                this.selection.pick(&path);
                             })
                         })
-                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                            this.activate(&path, event.click_count() > 1, cx)
+                        .on_click(cx.listener({
+                            let path = path.clone();
+                            move |this, event: &ClickEvent, _, cx| this.click(&path, event, cx)
                         }))
-                        .on_drag(DraggedFile(full), move |_, _, _, cx| {
-                            cx.new(|_| DragLabel(name.clone()))
+                        .on_drag(dragged, {
+                            let tree = tree.clone();
+                            move |dragged, _, _, cx| {
+                                // Before any key binding, wherever the keyboard is.
+                                dragged.escape.get_or_init(|| {
+                                    cx.intercept_keystrokes(|event, window, cx| {
+                                        if event.keystroke.key == "escape" {
+                                            cx.stop_active_drag(window);
+                                            cx.stop_propagation();
+                                        }
+                                    })
+                                });
+                                let label = tree
+                                    .update(cx, |tree, _| tree.drag_started(&path, dragged))
+                                    .unwrap_or_default();
+                                cx.new(|_| DragLabel(label))
+                            }
                         })
+                        .when(self.dragging.is_some(), |el| {
+                            let into = into.clone();
+                            el.on_prepaint(move |bounds, window, cx| {
+                                let over = bounds.contains(&window.mouse_position());
+                                let _ = tree.update(cx, |tree, _| {
+                                    // Unset, the drag isn't meant yet, or the mouse
+                                    // is outside the tree, over a part of the row
+                                    // that's scrolled away.
+                                    if over && tree.drop_folder_next.is_some() {
+                                        tree.drop_folder_next = Some(into);
+                                    }
+                                });
+                            })
+                        })
+                        .on_drop(cx.listener(move |this, dragged: &DraggedFile, window, cx| {
+                            this.dropped(dragged, &into, window, cx)
+                        }))
                         .into_any_element()
                     }
                 }
@@ -1197,17 +1601,36 @@ impl FileTree {
     }
 
     pub fn selected(&self) -> Option<&Path> {
-        self.selected.as_deref()
+        self.selection.lead.as_deref()
+    }
+
+    /// Everything selected, by path.
+    pub fn all_selected(&self) -> Vec<PathBuf> {
+        let Selection { lead, others, .. } = &self.selection;
+        let all: BTreeSet<&PathBuf> = others.iter().chain(lead).collect();
+        all.into_iter().cloned().collect()
+    }
+
+    /// The folder a drag would drop into.
+    pub fn drop_folder(&self) -> Option<&Path> {
+        self.drop_folder.as_deref()
     }
 
     pub fn select(&mut self, path: Option<&str>) {
-        self.selected = path.map(PathBuf::from);
+        self.selection = path
+            .map(|path| Selection::only(path.into()))
+            .unwrap_or_default();
     }
 }
 
 impl Render for FileTree {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_rows();
+        if !cx.has_active_drag() {
+            self.dragging = None;
+            self.drop_folder = None;
+            self.opening = None;
+        }
         div()
             .id("file-tree")
             // While a name is typed, the tree's keys (arrows, F2, Delete)
@@ -1219,12 +1642,14 @@ impl Render for FileTree {
             })
             .track_focus(&self.focus_handle)
             .size_full()
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(true, cx)))
-            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.step(false, cx)))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(true, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.step(false, false, cx)))
+            .on_action(cx.listener(|this, _: &ExtendNext, _, cx| this.step(true, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPrevious, _, cx| this.step(false, true, cx)))
             .on_action(cx.listener(|this, _: &Collapse, _, cx| this.collapse(cx)))
             .on_action(cx.listener(|this, _: &Expand, _, cx| this.expand(cx)))
             .on_action(cx.listener(|this, _: &Activate, _, cx| {
-                if let Some(path) = this.selected.clone() {
+                if let Some(path) = this.selection.lead.clone() {
                     this.activate(&path, true, cx);
                 }
             }))
@@ -1238,24 +1663,45 @@ impl Render for FileTree {
             }))
             .on_action(cx.listener(|this, _: &Rename, window, cx| this.start_rename(window, cx)))
             .on_action(cx.listener(|this, _: &Delete, _, cx| {
-                if let Some(selected) = this.selected.clone() {
+                let selected = this.selection.paths();
+                if !selected.is_empty() {
                     cx.emit(TreeEvent::Delete(selected));
                 }
             }))
             // Any press here selects nothing first; a row's own handler,
-            // which runs after, selects it. So a press on the empty space
-            // below the rows leaves nothing selected, and New File goes at
-            // the top.
+            // which runs after, selects it or puts back what was. So a press
+            // on the empty space below the rows leaves nothing selected, and
+            // New File goes at the top.
             // While a name is typed, a click away from it makes it, and
             // the selection is left for when that's done.
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                // Any button, as GPUI drops what's dragged when any is let
+                // go: a click on the way isn't meant to.
+                this.pressed_at = Some(event.position);
                 if this.edit.is_some() {
+                    this.before_press = None;
                     return;
                 }
-                this.selected = None;
-                this.select_when_shown = None;
+                this.before_press = Some(std::mem::take(&mut this.selection));
+                this.select_when_shown.clear();
                 cx.notify();
             }))
+            .when(self.dragging.is_some(), |el| {
+                let tree = cx.weak_entity();
+                el.relative().on_prepaint(move |bounds, window, cx| {
+                    let _ = tree.update(cx, |tree, cx| tree.aim(bounds, window, cx));
+                })
+            })
+            // The rows take what's let go on them; this is the space below.
+            .on_drop(cx.listener(|this, dragged: &DraggedFile, window, cx| {
+                this.dropped(dragged, Path::new(""), window, cx)
+            }))
+            .when(
+                self.drop_folder
+                    .as_ref()
+                    .is_some_and(|folder| folder.as_os_str().is_empty()),
+                |el| el.bg(drop_tint()),
+            )
             .child(
                 uniform_list(
                     "file-tree-rows",
@@ -1272,9 +1718,11 @@ impl Render for FileTree {
                 let tree = cx.entity().downgrade();
                 let focus = self.focus_handle.clone();
                 move |menu, _, cx| {
-                    let selected = tree
-                        .upgrade()
-                        .is_some_and(|tree| tree.read(cx).selected.is_some());
+                    let (selected, one) = tree.upgrade().map_or((false, false), |tree| {
+                        let selection = &tree.read(cx).selection;
+                        let any = selection.lead.is_some();
+                        (any, any && selection.others.is_empty())
+                    });
                     let files = cx
                         .read_from_clipboard()
                         .is_some_and(|item| !clipboard_files(&item).is_empty());
@@ -1285,7 +1733,7 @@ impl Render for FileTree {
                         .menu_with_enable("Copy", Box::new(Copy), selected)
                         .menu_with_enable("Paste", Box::new(Paste), files)
                         .separator()
-                        .menu_with_enable("Rename", Box::new(Rename), selected)
+                        .menu_with_enable("Rename", Box::new(Rename), one)
                         .menu_with_enable(
                             format!("Move to {}", crate::file_ops::TRASH),
                             Box::new(Delete),
@@ -1296,7 +1744,20 @@ impl Render for FileTree {
     }
 }
 
-/// What's drawn under the pointer while a file is dragged.
+/// How far the mouse has to have been from where it was pressed for a drag
+/// to be meant. GPUI starts one after 2px, which a click easily slips by. It's
+/// under half a row, so from the middle of one the next can still be reached.
+const DRAG_MEANT: f64 = 10.;
+
+/// How long files are held over a closed folder before it opens.
+const OPEN_WHEN_HELD: Duration = Duration::from_millis(600);
+
+/// The folder that dragged files would go in, and what's in it.
+fn drop_tint() -> gpui::Hsla {
+    theme::accent().opacity(0.15)
+}
+
+/// What's drawn under the pointer while files are dragged.
 struct DragLabel(SharedString);
 
 impl Render for DragLabel {

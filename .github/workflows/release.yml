@@ -53,7 +53,7 @@ jobs:
             --status success --limit 1 --json headSha --jq '.[0].headSha // ""') || last=
           passed=false
           if [[ -n $last ]] && git fetch --quiet --depth 1 origin "$last" &&
-            git diff --quiet "$last" HEAD -- src assets 'Cargo.*' .cargo clippy.toml .github/workflows/ci.yml; then
+            git diff --quiet "$last" HEAD -- src assets vendor 'Cargo.*' .cargo clippy.toml .github/workflows/ci.yml; then
             passed=true
           fi
           echo "CI last passed at ${last:-no commit}. The same code: $passed"

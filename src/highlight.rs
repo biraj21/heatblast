@@ -29,9 +29,10 @@ pub enum Language {
     MarkdownInline,
     Shell,
     Css,
+    Astro,
 }
 
-const LANGUAGES: usize = 13;
+const LANGUAGES: usize = 14;
 
 /// File extensions, and the names code fences and injections use.
 const NAMES_BY_LANGUAGE: &[(&str, Language)] = &[
@@ -66,7 +67,49 @@ const NAMES_BY_LANGUAGE: &[(&str, Language)] = &[
     ("shell", Language::Shell),
     ("console", Language::Shell),
     ("css", Language::Css),
+    ("astro", Language::Astro),
 ];
+
+/// Astro's markup, coloured as TSX's is: tags and attributes, with
+/// components told from elements by their capital. The grammar's own query
+/// colours brackets and gives attributes and doctypes other names.
+const ASTRO_HIGHLIGHTS: &str = r#"
+((tag_name) @tag (#match? @tag "^[^A-Z]"))
+((tag_name) @constructor (#match? @constructor "^[A-Z]"))
+(erroneous_end_tag_name) @tag
+(doctype) @tag
+(attribute_name) @attribute
+(attribute "=" @operator)
+(attribute (attribute_value) @string)
+(quoted_attribute_value) @string
+(attribute_backtick_string) @string
+(comment) @comment
+"#;
+
+/// The code inside Astro's markup, each piece by itself. Markup splits an
+/// expression in pieces, `{items.map((item) => (` and `))}`, and the
+/// grammar's own query joins all of a file's into one text. That runs
+/// neighbours together, so `{a}{await b}` has no `await`, and one slip spoils
+/// the rest. A piece alone still has its strings, keywords and names.
+///
+/// An attribute's expression isn't split, and can have markup in it: TSX.
+///
+/// After a mistake in the markup, the grammar can call the rest of the file a
+/// `frontmatter_js_block`. A real one comes after `---`, and is in an `ERROR`,
+/// not a `frontmatter`, for some of the time it's being typed.
+const ASTRO_INJECTIONS: &str = r#"
+([
+  (frontmatter (frontmatter_js_block) @injection.content)
+  (frontmatter (ERROR (frontmatter_js_block) @injection.content))
+  (ERROR "---" (frontmatter_js_block) @injection.content)
+  (permissible_text) @injection.content
+  (script_element (raw_text) @injection.content)
+] (#set! injection.language "typescript"))
+((attribute_js_expr) @injection.content
+  (#set! injection.language "tsx"))
+(style_element (raw_text) @injection.content
+  (#set! injection.language "css"))
+"#;
 
 impl Language {
     /// By file name, as editors do.
@@ -121,6 +164,7 @@ impl Language {
         Language::MarkdownInline,
         Language::Shell,
         Language::Css,
+        Language::Astro,
     ];
 
     /// The name the editor knows the language by. Injections, such as a
@@ -140,6 +184,7 @@ impl Language {
             Language::MarkdownInline => "markdown_inline",
             Language::Shell => "bash",
             Language::Css => "css",
+            Language::Astro => "astro",
         }
     }
 
@@ -226,6 +271,11 @@ impl Language {
                 tree_sitter_css::LANGUAGE.into(),
                 tree_sitter_css::HIGHLIGHTS_QUERY.into(),
                 "",
+            ),
+            Language::Astro => (
+                tree_sitter_astro::LANGUAGE.into(),
+                ASTRO_HIGHLIGHTS.into(),
+                ASTRO_INJECTIONS,
             ),
         }
     }
@@ -461,7 +511,7 @@ pub fn highlight(language: Language, text: &str) -> Option<FileColors> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn names(colors: &FileColors, number: u32, text: &str) -> Vec<(String, &'static str)> {
@@ -494,6 +544,7 @@ mod tests {
             Language::MarkdownInline,
             Language::Shell,
             Language::Css,
+            Language::Astro,
         ] {
             assert!(language.config().is_some(), "{language:?}");
         }
@@ -521,6 +572,10 @@ mod tests {
         assert_eq!(Language::for_path("web/App.TSX"), Some(Language::Tsx));
         assert_eq!(Language::for_path("Cargo.lock"), Some(Language::Toml));
         assert_eq!(Language::for_path("ci/deploy.yml"), Some(Language::Yaml));
+        assert_eq!(
+            Language::for_path("src/pages/index.astro"),
+            Some(Language::Astro)
+        );
         assert_eq!(Language::for_path("Makefile"), None);
         assert_eq!(Language::for_path("notes.txt"), None);
     }
@@ -532,4 +587,123 @@ mod tests {
         assert!(names(&colors, 1, "# Title").contains(&("Title".into(), "text.title")));
         assert!(names(&colors, 4, "let x = 1;").contains(&("let".into(), "keyword")));
     }
+
+    #[test]
+    fn astro_colours_its_markup_and_the_code_in_it() {
+        let colors = highlight(Language::Astro, ASTRO).unwrap();
+        let has = |line: &str, piece: &str, name: &str| {
+            let number = ASTRO.lines().position(|l| l == line).unwrap() as u32 + 1;
+            let names = names(&colors, number, line);
+            assert!(
+                names.contains(&(piece.into(), name)),
+                "{piece:?} isn't {name} in {names:?}"
+            );
+        };
+        has("import Card from \"./Card.astro\";", "import", "keyword");
+        has("<!-- a note -->", "<!-- a note -->", "comment");
+        let card = "<Card title={`Hi ${items.length}`} open class=\"wide\">";
+        has(card, "Card", "constructor");
+        has(card, "title", "attribute");
+        has(card, "length", "property");
+        has(card, "\"wide\"", "string");
+        has("  {/* a comment */}", "/* a comment */", "comment");
+        // Neighbours aren't run together.
+        has("  {items.length}{await load(1)}", "length", "property");
+        has("  {items.length}{await load(1)}", "await", "keyword");
+        // Code and markup inside each other, however deep.
+        has("  {items.map((item) => (", "=>", "operator");
+        let item = "    <li class=\"q\">Don't {item.name ?? \"none\"}</li>";
+        has(item, "li", "tag");
+        has(item, "\"none\"", "string");
+        has("  {items.length > 0 && <br>}", "0", "number");
+        has("  {items.length > 0 && <br>}", "br", "tag");
+        has("  const n: number = 1;", "const", "keyword");
+        has("  .q { color: red; }", "color", "property");
+
+        // Markup in an attribute's expression, and types.
+        let line = "<List row={(x: Item) => <b>{pick<Item>(x)}</b>} />";
+        let colors = highlight(Language::Astro, line).unwrap();
+        let names = names(&colors, 1, line);
+        for (piece, name) in [("b", "tag"), ("pick", "function"), ("Item", "type")] {
+            assert!(
+                names.contains(&(piece.into(), name)),
+                "{piece} in {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn astro_with_a_mistake_keeps_the_colours_it_can() {
+        // A tag and an expression left open, as while typing.
+        let text = "---\nconst a = 1;\n---\n<div class=\"x\n<p>{a</p>\n<style>\n.q { color: red; }\n</style>\n";
+        let colors = highlight(Language::Astro, text).unwrap();
+        assert!(names(&colors, 2, "const a = 1;").contains(&("const".into(), "keyword")));
+        // The closing `---` isn't typed yet.
+        let text = "---\nconst a = 1;\n";
+        let colors = highlight(Language::Astro, text).unwrap();
+        assert!(names(&colors, 2, "const a = 1;").contains(&("const".into(), "keyword")));
+        // Markup after a mistake isn't taken for frontmatter.
+        for mistake in ["<!-- a", "</b>", "}"] {
+            let text = format!("---\nconst a = 1;\n---\n{mistake}\n<p>const b</p>\n");
+            let colors = highlight(Language::Astro, &text).unwrap();
+            assert!(names(&colors, 2, "const a = 1;").contains(&("const".into(), "keyword")));
+            assert_eq!(names(&colors, 5, "<p>const b</p>"), [], "{mistake}");
+        }
+        // Cut off at every so many characters.
+        for cut in (0..ASTRO.len()).step_by(3) {
+            assert!(highlight(Language::Astro, &ASTRO[..cut]).is_some(), "{cut}");
+        }
+    }
+
+    #[test]
+    fn astro_nested_very_deep_doesnt_crash() {
+        // Unlimited, the grammar's scanner overflowed at 10,000 on as little
+        // stack as macOS gives a background thread. See its README.
+        let parse = || {
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_astro::LANGUAGE.into())
+                .unwrap();
+            for start in ["---\n", "<p a={", "<p a=`", "{"] {
+                let text = start.to_string() + &"`${".repeat(100_000);
+                assert!(parser.parse(&text, None).is_some(), "{start}");
+            }
+        };
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(parse)
+            .unwrap()
+            .join()
+            .unwrap();
+
+        // Past the limit there are still colours.
+        let text = format!("<p a={{{}", "`${".repeat(500));
+        let colors = highlight(Language::Astro, &text).unwrap();
+        assert!(names(&colors, 1, &text).contains(&("p".into(), "tag")));
+        // Side by side, any number are fine.
+        let text = format!("<p a={{{}1}} />", "`${b}` + ".repeat(2_000));
+        let colors = highlight(Language::Astro, &text).unwrap();
+        assert!(names(&colors, 1, &text).contains(&("1".into(), "number")));
+    }
+
+    pub const ASTRO: &str = r#"---
+import Card from "./Card.astro";
+const { items } = Astro.props;
+---
+<!-- a note -->
+<Card title={`Hi ${items.length}`} open class="wide">
+  {/* a comment */}
+  {items.length}{await load(1)}
+  {items.map((item) => (
+    <li class="q">Don't {item.name ?? "none"}</li>
+  ))}
+  {items.length > 0 && <br>}
+</Card>
+<script>
+  const n: number = 1;
+</script>
+<style>
+  .q { color: red; }
+</style>
+"#;
 }

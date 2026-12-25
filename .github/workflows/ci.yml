@@ -11,6 +11,7 @@ on:
     paths:
       - "src/**"
       - "assets/**" # Icons and fonts, built into the app.
+      - "vendor/**" # Dependencies with changes of our own.
       - "Cargo.*" # Dependencies and the version.
       - ".cargo/**"
       - clippy.toml

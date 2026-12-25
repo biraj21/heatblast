@@ -1,0 +1,7 @@
+// How Cloudflare Workers serves the site: only the built files, no code.
+{
+  "name": "heatblast",
+  "compatibility_date": "2026-12-24",
+  "assets": { "directory": "./dist" },
+  "routes": [{ "pattern": "heatblast.dev", "custom_domain": true }],
+}

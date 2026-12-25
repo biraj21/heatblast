@@ -1,0 +1,326 @@
+---
+import { getImage, Image } from "astro:assets";
+import ChevronDown from "@lucide/astro/icons/chevron-down";
+import logo from "../../../assets/logo/heatblast-logo.png";
+import screenshot from "../../../docs/heatblast-ss.jpeg";
+
+const title = "Heatblast";
+const tagline = "A 🔥 dev environment for modern software engineering.";
+const repo = "https://github.com/biraj21/heatblast";
+// Every release has a file of this name, so the link never changes.
+const download = `${repo}/releases/latest/download/Heatblast.dmg`;
+
+const alt =
+  "Heatblast: projects and worktrees on the left, Claude Code running in a terminal tab, and the Changes panel with a commit message on the right";
+
+const icon = await getImage({ src: logo, width: 96, format: "png" });
+const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}: {tagline}</title>
+    <meta name="description" content={tagline} />
+    <meta name="theme-color" content="#15161a" />
+    <link rel="icon" type="image/png" href={icon.src} />
+    <link rel="canonical" href={Astro.site} />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content={Astro.site} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={tagline} />
+    <meta property="og:image" content={new URL(preview.src, Astro.site)} />
+    <meta name="twitter:card" content="summary_large_image" />
+  </head>
+  <body>
+    <main>
+      <Image src={logo} alt="" width={80} densities={[1, 2]} loading="eager" />
+      <h1>{title}</h1>
+      <p class="tagline">{tagline}</p>
+      <p>
+        One window for all your projects, Git worktrees and parallel coding
+        agents.
+      </p>
+      <nav>
+        <button class="button download" popovertarget="downloads">
+          Download
+          <ChevronDown size={18} />
+        </button>
+        <div id="downloads" popover>
+          <a href={download}>Mac (Apple silicon)</a>
+        </div>
+        <a class="button secondary" href={repo}>
+          <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
+            ></path>
+          </svg>
+          GitHub
+        </a>
+      </nav>
+      <p class="note">Free and open source. Needs a Mac with Apple silicon.</p>
+      <button class="screenshot" popovertarget="full" title="Enlarge">
+        <Image
+          src={screenshot}
+          alt={alt}
+          widths={[640, 1100, 1600]}
+          sizes="(max-width: 1000px) calc(100vw - 48px), 1000px"
+          loading="eager"
+        />
+      </button>
+      <div id="full" popover>
+        <button popovertarget="full" title="Close" autofocus>
+          <Image src={screenshot} alt={alt} loading="lazy" />
+        </button>
+      </div>
+      <section>
+        <h2>Philosophy</h2>
+        <p>
+          <strong>Heatblast is bare bones on purpose.</strong>
+        </p>
+        <p>
+          One window with all your projects and all their worktrees. Terminals,
+          diffs, files and a basic code editor. That's enough to get any amount
+          of work done.
+        </p>
+        <p>
+          I build it so I can use it every day, not to pile on a thousand
+          features.
+        </p>
+        <p>
+          It's also here to show off my own product taste. It's not trying to
+          satisfy everybody, and if it's not for you, that's fine.
+        </p>
+      </section>
+    </main>
+    <footer>
+      © 2026 <a href="https://biraj.wtf">Biraj</a>
+    </footer>
+  </body>
+</html>
+
+<style>
+  /* The colours of the app's own dark theme (src/theme.rs), and its logo's orange. */
+  :root {
+    color-scheme: dark;
+    --bg: #15161a;
+    --border: #2c2e35;
+    --text: #d5d7dd;
+    --muted: #8b8f9a;
+    --flame: #ff8a00;
+  }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--muted);
+    font:
+      17px/1.5 system-ui,
+      sans-serif;
+  }
+
+  main {
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: clamp(24px, 4vh, 56px) 24px 64px;
+    text-align: center;
+  }
+
+  h1 {
+    margin: 0 0 8px;
+    color: var(--text);
+    font-size: clamp(36px, 5vw, 48px);
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+  }
+
+  p {
+    margin: 0 auto;
+    max-width: 44em;
+    text-wrap: balance;
+  }
+
+  .tagline {
+    margin-bottom: 8px;
+    color: var(--text);
+    font-size: clamp(19px, 2.6vw, 23px);
+  }
+
+  nav {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin: 22px 0 12px;
+  }
+
+  a {
+    color: var(--text);
+    text-underline-offset: 4px;
+  }
+
+  a:focus-visible,
+  .button:focus-visible,
+  .screenshot:focus-visible {
+    outline: 2px solid var(--flame);
+    outline-offset: 4px;
+    border-radius: 8px;
+  }
+
+  .button {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 11px clamp(14px, 5vw, 22px);
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: var(--flame);
+    color: var(--bg);
+    font: inherit;
+    font-weight: 600;
+    text-decoration: none;
+    cursor: pointer;
+  }
+
+  .button:hover {
+    background: #ffa033;
+  }
+
+  .download {
+    anchor-name: --download;
+  }
+
+  /* Under the button. A browser that can't do that shows it mid-screen. */
+  #downloads {
+    position-anchor: --download;
+    padding: 6px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: #202227;
+    box-shadow: 0 12px 32px #0008;
+  }
+
+  @supports (position-area: bottom) {
+    #downloads {
+      inset: auto;
+      margin: 8px 0 0;
+      position-area: bottom span-right;
+    }
+  }
+
+  #downloads a {
+    display: block;
+    padding: 9px 14px;
+    border-radius: 6px;
+    text-decoration: none;
+  }
+
+  #downloads a:hover {
+    background: #2f333d;
+  }
+
+  .secondary {
+    border-color: var(--border);
+    background: #202227;
+    color: var(--text);
+  }
+
+  .secondary:hover {
+    background: #2f333d;
+  }
+
+  .note {
+    font-size: 14px;
+  }
+
+  /* As big as fits under the text without scrolling, but never tiny. */
+  .screenshot {
+    display: block;
+    width: clamp(min(100%, 640px), (100vh - 420px) * 1.594, 100%);
+    margin: 28px auto 0;
+    padding: 0;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: none;
+    cursor: zoom-in;
+  }
+
+  .screenshot:hover {
+    border-color: var(--muted);
+  }
+
+  .screenshot img {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+
+  /* The whole screen, so a click anywhere closes it, as Escape does. */
+  #full {
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    max-width: none;
+    max-height: none;
+    padding: 0;
+    border: 0;
+    background: #0e0f12f2;
+  }
+
+  #full button {
+    display: grid;
+    place-items: center;
+    min-width: 100%;
+    min-height: 100%;
+    padding: 0;
+    border: 0;
+    background: none;
+    cursor: zoom-out;
+  }
+
+  /* On a phone it's wider than the screen, to read it by sliding across. */
+  #full img {
+    display: block;
+    width: max(min(97vw, 95vh * 1.594), 900px);
+    height: auto;
+    border-radius: 8px;
+  }
+
+  :root:has(#full:popover-open) {
+    overflow: hidden;
+  }
+
+  section {
+    max-width: 34em;
+    margin: 72px auto 0;
+    text-align: left;
+  }
+
+  h2 {
+    margin: 0 0 16px;
+    color: var(--text);
+    font-size: 26px;
+    letter-spacing: -0.01em;
+  }
+
+  section p {
+    margin-bottom: 14px;
+    text-wrap: pretty;
+  }
+
+  strong {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  footer {
+    padding: 0 24px 40px;
+    text-align: center;
+    font-size: 14px;
+  }
+</style>

@@ -22,8 +22,9 @@ use super::colors;
 /// How far from the mouse an address is read, each way, in cells. A longer
 /// one isn't a link, rather than open cut short.
 const MAX_REACH: usize = 2048;
-/// What an address doesn't end with: it's the sentence's around it.
-const TRAILING: &str = ".,;:!?'*([";
+/// What an address doesn't end with: it's the sentence's around it, or the
+/// `%` zsh puts after output that didn't end its line.
+const TRAILING: &str = ".,;:!?'*([%";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
@@ -201,7 +202,8 @@ fn fits(c: char) -> bool {
 
 /// Whether an address before `cell` surely ends there: at a blank, a quote,
 /// a frame's edge. An emoji, a dash or an accented letter may be more of it,
-/// as may what's past [`MAX_REACH`], and `…` says there was more.
+/// as may what's past [`MAX_REACH`]; `…` says there was more, and `{` that
+/// something goes there, as in `/users/{id}`.
 fn ends(cell: &Cell) -> bool {
     if is_hidden(cell) {
         return true;
@@ -209,7 +211,7 @@ fn ends(cell: &Cell) -> bool {
     let c = cell.c;
     !is_spacer(cell)
         && !fits(c)
-        && (c.is_ascii()
+        && ((c.is_ascii() && c != '{')
             || c.is_whitespace()
             || matches!(
                 c,
@@ -237,50 +239,87 @@ fn find(text: &[char], under: usize) -> Option<(Range<usize>, String)> {
     None
 }
 
-/// The address that starts at `start`: where it ends, and what to open.
+/// The address that starts at `start`: where it ends, and what to open. The
+/// host and port are checked before the rest is read: a long run of broken
+/// addresses would be read to its end for each.
 fn starting(text: &[char], start: usize) -> Option<(usize, String)> {
     let rest = &text[start..];
     let before = start.checked_sub(1).map(|ix| text[ix]);
-    let string = |end: usize| rest[..end].iter().collect::<String>();
-    if let Some(scheme) = ["http://", "https://"].iter().find(|s| begins(rest, s)) {
-        // The host is looked at before the rest is read: a long run of
-        // addresses without one would be read to its end for each.
-        let named = rest[scheme.len()..]
-            .iter()
-            .take_while(|c| !"/?#".contains(**c))
-            .last()
-            .is_some_and(|c| *c != '@');
-        if !named || before.is_some_and(|c| c.is_ascii_alphanumeric()) {
-            return None;
-        }
-        let end = extent(rest, before);
-        let url = string(end);
-        return host(&url)
-            .is_some_and(|host| !host.is_empty())
-            .then_some((start + end, url));
-    }
-    // `localhost:3000`, but not in `postgres://localhost:5432`, `me@…` or
-    // `my-localhost:3000`.
-    if before.is_some_and(|c| c.is_alphanumeric() || ".-_/@:%".contains(c)) {
-        return None;
-    }
-    let host = local_host(rest)?;
-    let digits = rest
-        .get(host + 1..)?
-        .iter()
-        .take_while(|c| c.is_ascii_digit())
-        .count();
-    let port = host + 1 + digits;
-    let number: String = rest[host + 1..port].iter().collect();
-    if rest[host] != ':' || !number.parse::<u16>().is_ok_and(|port| port > 0) {
-        return None;
-    }
-    let end = match rest.get(port) {
-        Some('/' | '?' | '#') => extent(rest, before).max(port),
-        Some(c) if c.is_ascii_alphanumeric() || *c == '_' => return None,
-        _ => port,
+    let scheme = scheme(rest);
+    let inside = |c: char| match scheme {
+        Some(_) => c.is_ascii_alphanumeric(),
+        // `localhost:3000`, but not in `postgres://localhost:5432`, `me@…`
+        // or `my-localhost:3000`.
+        None => c.is_alphanumeric() || ".-_/@:%".contains(c),
     };
-    Some((start + end, format!("http://{}", string(end))))
+    if before.is_some_and(inside) {
+        return None;
+    }
+    let host = match scheme {
+        Some(from) => from + web_host(&rest[from..])?,
+        None => local_host(rest)?,
+    };
+    let colon = rest.get(host) == Some(&':');
+    let number: String = rest[host + usize::from(colon)..]
+        .iter()
+        .take_while(|c| colon && c.is_ascii_digit())
+        .collect();
+    // Without a scheme, only the port says it's a server.
+    let portless = scheme.is_some() && number.is_empty();
+    if !portless && !number.parse::<u16>().is_ok_and(|port| port > 0) {
+        return None;
+    }
+    let port = host + usize::from(colon) + number.len();
+    let end = match rest.get(port) {
+        Some('/' | '?' | '#') => port + extent(&rest[port..], before),
+        // As in `localhost:3000ms`, `http://a.dev:PORT` or `http://a.$TLD`.
+        Some(c) if c.is_ascii_alphanumeric() || "_$".contains(*c) => return None,
+        Some('%') if rest.get(port + 1).is_some_and(|c| c.is_alphanumeric()) => return None,
+        _ => extent(&rest[..port], before),
+    };
+    let address: String = rest[..end].iter().collect();
+    let url = match scheme {
+        Some(_) => address,
+        None => format!("http://{address}"),
+    };
+    Some((start + end, url))
+}
+
+/// How long the scheme that `text` starts with is, if it's one that opens.
+fn scheme(text: &[char]) -> Option<usize> {
+    ["http://", "https://"]
+        .iter()
+        .find(|scheme| begins(text, scheme))
+        .map(|scheme| scheme.len())
+}
+
+/// How long the host that `text` starts with is, and any name and password
+/// before it, if there's one. `text` is what follows a scheme.
+fn web_host(text: &[char]) -> Option<usize> {
+    let user = text
+        .iter()
+        .take_while(|c| !"/?#,;()[]'".contains(**c))
+        .count();
+    let from = text[..user]
+        .iter()
+        .rposition(|c| *c == '@')
+        .map_or(0, |at| at + 1);
+    let host = &text[from..];
+    if host.first() == Some(&'[') {
+        let address: String = host[1..]
+            .iter()
+            .take_while(|c| c.is_ascii_hexdigit() || ":.".contains(**c))
+            .collect();
+        address.parse::<std::net::Ipv6Addr>().ok()?;
+        let end = address.len() + 1;
+        return (host.get(end) == Some(&']')).then_some(from + end + 1);
+    }
+    let name = host
+        .iter()
+        .take_while(|c| c.is_alphanumeric() || ".-_".contains(**c))
+        .count();
+    let named = host[..name].iter().any(|c| c.is_alphanumeric());
+    named.then_some(from + name)
 }
 
 fn begins(text: &[char], with: &str) -> bool {
@@ -308,8 +347,8 @@ fn local_host(text: &[char]) -> Option<usize> {
 }
 
 /// How much of `text` is the address it starts with: up to a bracket closed
-/// but not opened in it, or the quote it's in, without the punctuation of
-/// the sentence around it.
+/// but not opened in it, the quote it's in, or the next address of a list,
+/// without the punctuation of the sentence around it.
 fn extent(text: &[char], before: Option<char>) -> usize {
     let mut open = Vec::new();
     let mut end = 0;
@@ -319,6 +358,7 @@ fn extent(text: &[char], before: Option<char>) -> usize {
             '[' => open.push(']'),
             ')' | ']' if open.pop() != Some(c) => break,
             '\'' if before == Some('\'') => break,
+            ',' | ';' if scheme(&text[end + 1..]).is_some() => break,
             _ => {}
         }
         end += 1;
@@ -413,6 +453,16 @@ mod tests {
             ("http://[::1]:3000/a", "http://[::1]:3000/a"),
             ("https://a.dev/日本", "https://a.dev/日本"),
             ("https://a.dev/really?!", "https://a.dev/really"),
+            ("https://a.dev/@1.2,3z;x=1", "https://a.dev/@1.2,3z;x=1"),
+            ("https://me:p@a.dev:80/b", "https://me:p@a.dev:80/b"),
+            ("https://a.dev,me@a.dev", "https://a.dev"),
+            ("https://a.dev./b", "https://a.dev./b"),
+            ("https://a.dev: ok", "https://a.dev"),
+            ("**http://a.dev:80**", "http://a.dev:80"),
+            ("http://[::]:3000,", "http://[::]:3000"),
+            // As zsh ends output that didn't end its line.
+            ("https://a.dev/b%", "https://a.dev/b"),
+            ("http://a.dev:80%", "http://a.dev:80"),
         ] {
             assert_eq!(all(text), [want], "{text}");
         }
@@ -424,6 +474,15 @@ mod tests {
             "javascript:alert(1)",
             "nothttp://a.dev",
             "a.dev/b",
+            "http://.../b",
+            "http://$HOST/b",
+            "http://a.$TLD/b",
+            "http://a.dev:PORT/b",
+            "http://a.dev:%PORT%/b",
+            "http://a.dev:80a/b",
+            "http://a.dev:99999/b",
+            "http://[a.dev]/b",
+            "http://[]/b",
         ] {
             assert_eq!(all(text), [""; 0], "{text}");
         }
@@ -431,6 +490,52 @@ mod tests {
             all("https://a.dev https://b.dev"),
             ["https://a.dev", "https://b.dev"]
         );
+    }
+
+    /// As in a server's allowed origins, or the addresses it listens on.
+    #[test]
+    fn a_list_is_a_link_for_each_address() {
+        for (text, want) in [
+            (
+                "http://a.dev:80,http://b.dev",
+                ["http://a.dev:80", "http://b.dev"],
+            ),
+            (
+                "http://a.dev;https://b.dev",
+                ["http://a.dev", "https://b.dev"],
+            ),
+            (
+                "http://a.dev/x,y,http://b.dev/z",
+                ["http://a.dev/x,y", "http://b.dev/z"],
+            ),
+            (
+                "http://a.dev/;https://b.dev/",
+                ["http://a.dev/", "https://b.dev/"],
+            ),
+            (
+                "http://[::1],http://[::1]:80/",
+                ["http://[::1]", "http://[::1]:80/"],
+            ),
+            (
+                "localhost:1/x,http://b.dev",
+                ["http://localhost:1/x", "http://b.dev"],
+            ),
+        ] {
+            assert_eq!(all(text), want, "{text}");
+        }
+        // From any cell of each, and not from between them.
+        let list = term("http://localhost:3000,localhost:5173", 40, 2);
+        for col in 0..40 {
+            let want = [
+                ("http://localhost:3000", 0..21),
+                ("http://localhost:5173", 22..36),
+            ]
+            .into_iter()
+            .find(|(_, cols)| cols.contains(&col));
+            let found = link(&list, 0, col).map(|link| (link.url, link.spans));
+            let want = want.map(|(url, cols)| (url.to_string(), vec![(Line(0), cols)]));
+            assert_eq!(found, want, "{col}");
+        }
     }
 
     #[test]
@@ -442,6 +547,7 @@ mod tests {
             ("[::1]:3000", "http://[::1]:3000"),
             ("0.0.0.0:3000->80/tcp", "http://0.0.0.0:3000"),
             ("localhost:3000/?a=b,", "http://localhost:3000/?a=b"),
+            ("localhost:3000%", "http://localhost:3000"),
         ] {
             assert_eq!(all(text), [want], "{text}");
         }
@@ -539,6 +645,12 @@ mod tests {
             "https://a.dev/some/lo…",
             "https://a.dev/Michelson–Morley",
             "localhost:3000🚀",
+            "https://a.dev/users/{id}/posts",
+            "https://a.dev/users/${id}/posts",
+            "https://a.dev/v1.{ext}",
+            "https://a.dev:{port}/b",
+            "http://localhost:3000${path}",
+            "localhost:3000${path}",
         ] {
             assert_eq!(all(text), [""; 0], "{text}");
         }
@@ -551,6 +663,11 @@ mod tests {
             "https://a.dev/b│",
             "https://a.dev/b\u{1b}[8m/c",
             "https://a.dev/b\u{e0b0}",
+            "{https://a.dev/b}",
+            "${API:-https://a.dev/b}",
+            "url(https://a.dev/b){",
+            "\"https://a.dev/b\"{",
+            "https://a.dev/b</a>",
         ] {
             assert_eq!(all(text), ["https://a.dev/b"], "{text}");
         }

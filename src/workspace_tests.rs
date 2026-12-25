@@ -2684,6 +2684,664 @@ async fn files_are_made_renamed_and_trashed_from_the_tree(cx: &mut TestAppContex
     });
 }
 
+/// Several rows are selected as in VS Code, and dragged into a folder or
+/// the top, their tabs with them. What can't go says why and stays.
+#[gpui::test]
+async fn files_are_selected_together_and_moved_by_dragging(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::create_dir_all(root.join("lib/deep")).unwrap();
+    fs::create_dir_all(root.join("old")).unwrap();
+    for file in ["a.txt", "b.txt", "c.txt", "lib/deep/x.txt", "old/c.txt"] {
+        fs::write(root.join(file), format!("{file}\n")).unwrap();
+    }
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-qm", "files"]);
+    let feat = git::tests::worktree_path(&root, "feat");
+    git::add_worktree(&root, &feat, "feat", Some("main")).unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    cx.update(|window, _| window.activate_window());
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].worktrees.len() == 2)
+    });
+    let (main, feat) = workspace.read_with(&cx, |w, _| {
+        let worktrees = &w.projects[0].worktrees;
+        (
+            worktrees[0].entry.path.clone(),
+            worktrees[1].entry.path.clone(),
+        )
+    });
+    let tree_of = |path: &Path, cx: &mut VisualTestContext| {
+        let tree = workspace.update_in(cx, |w, window, cx| {
+            w.select(path.to_path_buf(), window, cx);
+            w.show_panel(Panel::Files, window, cx);
+            w.sessions[path].tree.as_ref().unwrap().0.clone()
+        });
+        wait_for(cx, "the tree", |cx| {
+            tree.read_with(cx, |t, _| t.outline().contains(&"README.md".to_string()))
+                && cx.debug_bounds("tree-row-README.md").is_some()
+        });
+        tree
+    };
+    tree_of(&feat, &mut cx);
+    let tree = tree_of(&main, &mut cx);
+    let outline = |cx: &mut VisualTestContext| tree.read_with(cx, |t, _| t.outline());
+    assert_eq!(
+        outline(&mut cx),
+        [
+            "lib",
+            "old",
+            ".gitignore",
+            "a.txt",
+            "b.txt",
+            "c.txt",
+            "README.md"
+        ]
+    );
+    let none = gpui::Modifiers::none();
+    let shift = gpui::Modifiers::shift();
+    let cmd = cx.update(|_, cx| gpui::Modifiers::secondary_key(cx));
+    let row = |selector: &'static str, cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.debug_bounds(selector).expect(selector).center()
+    };
+    let click = |selector, modifiers, cx: &mut VisualTestContext| {
+        let at = row(selector, cx);
+        cx.simulate_click(at, modifiers);
+        cx.run_until_parked();
+    };
+    let selected = |cx: &mut VisualTestContext| -> Vec<String> {
+        let all = tree.read_with(cx, |t, _| t.all_selected());
+        all.iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect()
+    };
+    let start_drag = |selector, cx: &mut VisualTestContext| {
+        let from = row(selector, cx);
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        cx.simulate_mouse_move(from + gpui::point(px(8.), px(0.)), MouseButton::Left, none);
+    };
+    let drag = |from, to: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext| {
+        start_drag(from, cx);
+        cx.simulate_mouse_move(to, MouseButton::Left, none);
+        cx.simulate_mouse_up(to, MouseButton::Left, none);
+        cx.run_until_parked();
+    };
+    let tabs = |cx: &mut VisualTestContext| -> Vec<PathBuf> {
+        workspace.read_with(cx, |w, cx| {
+            let editors = w.sessions[&main].editors();
+            editors.map(|e| e.read(cx).path().to_path_buf()).collect()
+        })
+    };
+
+    // A click selects and opens one. Shift takes the rows to there, Cmd
+    // adds or removes one, and neither opens anything.
+    click("tree-row-a.txt", none, &mut cx);
+    click("tree-row-c.txt", shift, &mut cx);
+    assert_eq!(selected(&mut cx), ["a.txt", "b.txt", "c.txt"]);
+    click("tree-row-b.txt", cmd, &mut cx);
+    click("tree-row-README.md", cmd, &mut cx);
+    assert_eq!(selected(&mut cx), ["README.md", "a.txt", "c.txt"]);
+    assert_eq!(tabs(&mut cx), [main.join("a.txt")]);
+    // A click on one of them lets go of the rest.
+    click("tree-row-a.txt", none, &mut cx);
+    assert_eq!(selected(&mut cx), ["a.txt"]);
+    // From the keyboard, back over where it started too.
+    cx.simulate_keystrokes("shift-down shift-down shift-up");
+    assert_eq!(selected(&mut cx), ["a.txt", "b.txt"]);
+    cx.simulate_keystrokes("shift-up shift-up");
+    assert_eq!(selected(&mut cx), [".gitignore", "a.txt"]);
+    // Rename is for one.
+    cx.simulate_keystrokes("f2");
+    assert!(tree.read_with(&cx, |t, cx| t.editing(cx)).is_none());
+
+    // Copy takes them all.
+    click("tree-row-a.txt", none, &mut cx);
+    click("tree-row-b.txt", shift, &mut cx);
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    let copied = cx.update(|_, cx| cx.read_from_clipboard()).unwrap();
+    assert_eq!(
+        crate::file_tree::clipboard_files(&copied),
+        [main.join("a.txt"), main.join("b.txt")]
+    );
+
+    // Dragged into a folder by one of them, all go, and so does the tab,
+    // with what's typed in it.
+    let editor = workspace.read_with(&cx, |w, _| {
+        w.sessions[&main].editors().next().unwrap().clone()
+    });
+    wait_for(&mut cx, "a.txt to open", |cx| {
+        editor.read_with(cx, |e, _| e.state().is_some())
+    });
+    let state = editor.read_with(&cx, |e, _| e.state().unwrap());
+    cx.update(|window, cx| {
+        state.update(cx, |state, cx| {
+            state.replace_all("typed\n".to_string(), window, cx);
+        })
+    });
+    // While the file is being saved nothing moves.
+    editor.update(&mut cx, |e, cx| e.set_moving(true, cx));
+    let lib = row("tree-row-lib", &mut cx);
+    drag("tree-row-b.txt", lib, &mut cx);
+    assert!(workspace.read_with(&cx, |w, _| said(w).unwrap().contains("being saved")));
+    assert!(main.join("a.txt").exists() && main.join("b.txt").exists());
+    editor.update(&mut cx, |e, cx| e.set_moving(false, cx));
+    assert_eq!(selected(&mut cx), ["a.txt", "b.txt"]);
+    drag("tree-row-b.txt", lib, &mut cx);
+    wait_for(&mut cx, "the files in lib", |cx| {
+        selected(cx) == ["lib/a.txt", "lib/b.txt"]
+    });
+    assert!(!main.join("a.txt").exists() && !main.join("b.txt").exists());
+    assert_eq!(tabs(&mut cx), [main.join("lib/a.txt")]);
+    editor.read_with(&cx, |e, cx| {
+        assert!(e.is_dirty() && e.can_move());
+        assert_eq!(e.text(cx).as_deref(), Some("typed\n"));
+    });
+    assert_eq!(
+        fs::read_to_string(main.join("lib/a.txt")).unwrap(),
+        "a.txt\n"
+    );
+    wait_for(&mut cx, "their old rows to go", |cx| {
+        outline(cx)
+            == [
+                "lib",
+                "  deep",
+                "  a.txt",
+                "  b.txt",
+                "old",
+                ".gitignore",
+                "c.txt",
+                "README.md",
+            ]
+    });
+
+    // A taken name: said, and nothing moves, the free one neither.
+    click("tree-row-c.txt", none, &mut cx);
+    click("tree-row-README.md", shift, &mut cx);
+    let old = row("tree-row-old", &mut cx);
+    drag("tree-row-c.txt", old, &mut cx);
+    wait_for(&mut cx, "the taken name", |cx| {
+        workspace.read_with(cx, |w, _| {
+            said(w).is_some_and(|s| s.contains("old already has c.txt"))
+        })
+    });
+    assert!(main.join("c.txt").exists() && main.join("README.md").exists());
+    assert_eq!(
+        fs::read_to_string(main.join("old/c.txt")).unwrap(),
+        "old/c.txt\n"
+    );
+
+    // Onto a file means its folder; where it is already, nothing happens.
+    // Below the rows is the top. The row isn't one of those selected, so it
+    // goes by itself.
+    let on_file = row("tree-row-lib/a.txt", &mut cx);
+    drag("tree-row-lib/b.txt", on_file, &mut cx);
+    assert!(main.join("lib/b.txt").exists());
+    let below = row("tree-row-README.md", &mut cx) + gpui::point(px(0.), px(60.));
+    start_drag("tree-row-lib/b.txt", &mut cx);
+    cx.simulate_mouse_move(below, MouseButton::Left, none);
+    assert_eq!(
+        tree.read_with(&cx, |t, _| t.drop_folder().map(Path::to_path_buf)),
+        Some(PathBuf::new())
+    );
+    cx.simulate_mouse_up(below, MouseButton::Left, none);
+    wait_for(&mut cx, "b.txt at the top", |cx| {
+        selected(cx) == ["b.txt"] && !outline(cx).contains(&"  b.txt".to_string())
+    });
+
+    // A folder isn't taken by itself or what's in it. A closed one that's
+    // held over opens.
+    let deep = row("tree-row-lib/deep", &mut cx);
+    start_drag("tree-row-lib", &mut cx);
+    cx.simulate_mouse_move(deep, MouseButton::Left, none);
+    assert!(tree.read_with(&cx, |t, _| t.drop_folder().is_none()));
+    cx.simulate_mouse_up(deep, MouseButton::Left, none);
+    start_drag("tree-row-b.txt", &mut cx);
+    cx.simulate_mouse_move(deep, MouseButton::Left, none);
+    wait_for(&mut cx, "deep to open", |cx| {
+        outline(cx).contains(&"    x.txt".to_string())
+    });
+
+    // Another worktree shown meanwhile doesn't get them.
+    let other = tree_of(&feat, &mut cx);
+    let folder = row("tree-row-lib", &mut cx);
+    cx.simulate_mouse_move(folder, MouseButton::Left, none);
+    assert!(other.read_with(&cx, |t, _| t.drop_folder().is_none()));
+    cx.simulate_mouse_up(folder, MouseButton::Left, none);
+    cx.run_until_parked();
+    assert!(main.join("b.txt").exists() && !feat.join("lib/b.txt").exists());
+
+    // Delete asks once for them all, and a folder takes what's in it.
+    tree_of(&main, &mut cx);
+    click("tree-row-b.txt", none, &mut cx);
+    click("tree-row-lib/deep/x.txt", cmd, &mut cx);
+    click("tree-row-lib/deep", cmd, &mut cx);
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-backspace"
+    } else {
+        "delete"
+    });
+    let (title, detail) = cx.pending_prompt().unwrap();
+    assert!(title.starts_with("Move 2 items to the "), "{title}");
+    assert!(
+        detail.contains("b.txt\n") && !detail.contains("x.txt"),
+        "{detail}"
+    );
+    cx.simulate_prompt_answer(&format!("Move to {}", crate::file_ops::TRASH));
+    wait_for(&mut cx, "them to go", |_| {
+        !main.join("b.txt").exists() && !main.join("lib/deep").exists()
+    });
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    // The clean tab of a deleted file closed; the one with edits is there.
+    assert!(tabs(&mut cx).contains(&main.join("lib/a.txt")));
+    assert!(!tabs(&mut cx).contains(&main.join("b.txt")));
+}
+
+/// A project of `files`, with its FILES panel shown.
+fn files_panel(
+    cx: &mut TestAppContext,
+    files: &[String],
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    Entity<Workspace>,
+    Entity<FileTree>,
+    VisualTestContext,
+) {
+    let (dir, root) = repo();
+    for file in files {
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "text\n").unwrap();
+    }
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    let tree = workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(main.clone(), window, cx);
+        w.show_panel(Panel::Files, window, cx);
+        w.sessions[&main].tree.as_ref().unwrap().0.clone()
+    });
+    wait_for(&mut cx, "the tree", |cx| {
+        tree.read_with(cx, |t, _| t.outline().contains(&"README.md".to_string()))
+    });
+    cx.run_until_parked();
+    (dir, main, workspace, tree, cx)
+}
+
+/// Files go to the folder under the mouse when it's let go, however the
+/// rows moved under it, and it's the row pressed that's dragged.
+#[gpui::test]
+async fn a_drop_goes_where_the_mouse_is(cx: &mut TestAppContext) {
+    let files: Vec<String> = (0..100).map(|n| format!("d{n:02}/file")).collect();
+    let (_dir, main, _workspace, tree, mut cx) = files_panel(cx, &files);
+    let none = gpui::Modifiers::none();
+    let row = |name: &str, cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        let selector: &'static str = Box::leak(format!("tree-row-{name}").into_boxed_str());
+        cx.debug_bounds(selector)
+    };
+    let center = |name: &str, cx: &mut VisualTestContext| row(name, cx).expect(name).center();
+    let nudge = gpui::point(px(8.), px(0.));
+    let over = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        tree.read_with(cx, |t, _| t.drop_folder().map(Path::to_path_buf))
+    };
+
+    // Let go over another row than the last the mouse was seen on.
+    let (from, near, far) = (
+        center("d00", &mut cx),
+        center("d02", &mut cx),
+        center("d03", &mut cx),
+    );
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(from + nudge, MouseButton::Left, none);
+    cx.simulate_mouse_move(near, MouseButton::Left, none);
+    assert_eq!(over(&mut cx), Some("d02".into()));
+    cx.simulate_mouse_up(far, MouseButton::Left, none);
+    wait_for(&mut cx, "d00 to move", |cx| {
+        !main.join("d00").exists()
+            && tree.read_with(cx, |t, _| {
+                t.selected() == Some(Path::new("d03/d00")) && !t.outline().contains(&"d00".into())
+            })
+    });
+    assert!(main.join("d03/d00/file").exists() && !main.join("d02/d00").exists());
+
+    // Scrolled under a still mouse: the tint follows, and so do the files.
+    let (from, at) = (center("d01", &mut cx), center("d06", &mut cx));
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(from + nudge, MouseButton::Left, none);
+    cx.simulate_mouse_move(at, MouseButton::Left, none);
+    assert_eq!(over(&mut cx), Some("d06".into()));
+    cx.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-110.))),
+        ..Default::default()
+    });
+    assert_eq!(row("d11", &mut cx).map(|row| row.contains(&at)), Some(true));
+    assert_eq!(over(&mut cx), Some("d11".into()));
+    cx.simulate_mouse_up(at, MouseButton::Left, none);
+    wait_for(&mut cx, "d01 to move", |_| !main.join("d01").exists());
+    assert!(main.join("d11/d01/file").exists() && !main.join("d06/d01").exists());
+    wait_for(&mut cx, "its row to go", |cx| {
+        tree.read_with(cx, |t, _| {
+            t.selected() == Some(Path::new("d11/d01")) && !t.outline().contains(&"d01".into())
+        })
+    });
+
+    // A row that comes in above, between the press and the drag, isn't
+    // dragged instead.
+    let from = center("d13", &mut cx);
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    fs::create_dir(main.join("d12b")).unwrap();
+    tree.update(&mut cx, |t, cx| t.files_changed(&["d12b".into()], cx));
+    wait_for(&mut cx, "the new row", |cx| {
+        tree.read_with(cx, |t, _| t.outline().contains(&"d12b".into()))
+    });
+    cx.run_until_parked();
+    cx.simulate_mouse_move(from + nudge, MouseButton::Left, none);
+    let into = center("d16", &mut cx);
+    cx.simulate_mouse_move(into, MouseButton::Left, none);
+    cx.simulate_mouse_up(into, MouseButton::Left, none);
+    wait_for(&mut cx, "a move", |_| {
+        fs::read_dir(main.join("d16")).unwrap().count() == 2
+    });
+    assert!(main.join("d16/d13/file").exists());
+    assert!(main.join("d12b").exists());
+}
+
+/// A click that slips onto the next row moves nothing, held there or not,
+/// until the mouse has been far enough for a drag to be meant.
+#[gpui::test]
+async fn a_click_that_slips_moves_nothing(cx: &mut TestAppContext) {
+    let files = ["one/file", "two/file", "a.txt"].map(String::from);
+    let (_dir, main, _workspace, tree, mut cx) = files_panel(cx, &files);
+    let none = gpui::Modifiers::none();
+    let outline = |cx: &mut VisualTestContext| tree.read_with(cx, |t, _| t.outline());
+    let up = |by: f32| gpui::point(px(0.), px(-by));
+    // The middle of a row, and just inside its top edge.
+    let row = |selector: &'static str, cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        let edge = gpui::point(bounds.center().x, bounds.top() + px(1.));
+        (bounds.center(), edge)
+    };
+    // A press, a move and a release with no frame drawn between them.
+    let flick = |from, to, cx: &mut VisualTestContext| {
+        let button = MouseButton::Left;
+        let events = [
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                position: from,
+                button,
+                click_count: 1,
+                ..Default::default()
+            }),
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: to,
+                pressed_button: Some(button),
+                ..Default::default()
+            }),
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                position: to,
+                button,
+                click_count: 1,
+                ..Default::default()
+            }),
+        ];
+        cx.update(|window, cx| {
+            for event in events {
+                window.dispatch_event(event, cx);
+            }
+        });
+        cx.run_until_parked();
+    };
+    let before = outline(&mut cx);
+    assert_eq!(before[..4], ["one", "two", ".gitignore", "a.txt"]);
+
+    let (middle, edge) = row("tree-row-.gitignore", &mut cx);
+    flick(edge, edge + up(3.), &mut cx);
+    assert!(main.join(".gitignore").exists(), "a quick slip moved it");
+    cx.simulate_mouse_down(edge, MouseButton::Left, none);
+    cx.simulate_mouse_move(edge + up(3.), MouseButton::Left, none);
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| cx.has_active_drag()));
+    assert!(tree.read_with(&cx, |t, _| t.drop_folder().is_none()));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(outline(&mut cx), before);
+    cx.simulate_mouse_up(edge + up(3.), MouseButton::Left, none);
+    cx.run_until_parked();
+    assert!(main.join(".gitignore").exists(), "a slip moved the file");
+
+    // From the middle of a row to just inside the next is meant, however
+    // quick it is.
+    flick(middle, middle + up(12.), &mut cx);
+    wait_for(&mut cx, "it to move", |cx| {
+        outline(cx)[..5] == ["one", "two", "  .gitignore", "  file", "a.txt"]
+    });
+    assert!(main.join("two/.gitignore").exists());
+
+    // So is coming back to the next row from further away.
+    let (_, edge) = row("tree-row-a.txt", &mut cx);
+    cx.simulate_mouse_down(edge, MouseButton::Left, none);
+    cx.simulate_mouse_move(edge + up(-4.), MouseButton::Left, none);
+    cx.simulate_mouse_move(edge + up(-40.), MouseButton::Left, none);
+    cx.simulate_mouse_move(edge + up(3.), MouseButton::Left, none);
+    cx.simulate_mouse_up(edge + up(3.), MouseButton::Left, none);
+    wait_for(&mut cx, "a.txt to move", |_| {
+        main.join("two/a.txt").exists()
+    });
+}
+
+/// Escape ends a drag of files wherever the keyboard is. Nothing moves when
+/// the button is let go, and that's no click.
+#[gpui::test]
+async fn escape_ends_a_drag_of_files(cx: &mut TestAppContext) {
+    let files = ["one/file", "two/file", "a.txt"].map(String::from);
+    let (_dir, main, workspace, tree, mut cx) = files_panel(cx, &files);
+    let none = gpui::Modifiers::none();
+    let left = MouseButton::Left;
+    let nudge = gpui::point(px(0.), px(4.));
+    let outline = |cx: &mut VisualTestContext| tree.read_with(cx, |t, _| t.outline());
+    let before = outline(&mut cx);
+    cx.run_until_parked();
+    let [from, folder] = ["tree-row-a.txt", "tree-row-two"]
+        .map(|selector| cx.debug_bounds(selector).expect(selector).center());
+    let drag = |cx: &mut VisualTestContext| {
+        cx.simulate_mouse_down(from, left, none);
+        cx.simulate_mouse_move(from + nudge, left, none);
+        cx.simulate_mouse_move(folder, left, none);
+        cx.run_until_parked();
+    };
+    let over = |cx: &mut VisualTestContext| {
+        tree.read_with(cx, |t, _| t.drop_folder().map(Path::to_path_buf))
+    };
+    for elsewhere in [false, true] {
+        drag(&mut cx);
+        assert_eq!(over(&mut cx), Some("two".into()));
+        if elsewhere {
+            cx.update(|window, cx| window.blur(cx));
+        }
+        cx.simulate_keystrokes("escape");
+        assert!(!cx.update(|_, cx| cx.has_active_drag()), "still dragging");
+        assert_eq!(over(&mut cx), None);
+        // Still held, it isn't dragged again, and the folder stays closed.
+        for at in [from, from + nudge, folder] {
+            cx.simulate_mouse_move(at, left, none);
+        }
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.simulate_mouse_up(folder, left, none);
+        cx.run_until_parked();
+        assert!(main.join("a.txt").exists());
+        assert_eq!(outline(&mut cx), before);
+    }
+    // Let go on the row it began on, which would open it if it was a click.
+    drag(&mut cx);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(from, left, none);
+    cx.run_until_parked();
+    workspace.read_with(&cx, |w, _| {
+        assert_eq!(w.sessions[&main].editors().count(), 0)
+    });
+
+    // Nor does a click on the way move anything: of another button, or of
+    // the same one, if the system never said it was let go.
+    for button in [MouseButton::Middle, left] {
+        drag(&mut cx);
+        cx.simulate_mouse_down(folder, button, none);
+        cx.simulate_mouse_up(folder, button, none);
+        cx.simulate_mouse_up(folder, left, none);
+        cx.run_until_parked();
+        assert!(main.join("a.txt").exists(), "{button:?} moved it");
+    }
+
+    // With nothing dragged, Escape is the name field's again.
+    tree.update_in(&mut cx, |t, window, cx| {
+        t.select(Some("a.txt"));
+        t.start_rename(window, cx)
+    });
+    cx.run_until_parked();
+    assert!(tree.read_with(&cx, |t, cx| t.editing(cx)).is_some());
+    cx.simulate_keystrokes("escape");
+    assert!(tree.read_with(&cx, |t, cx| t.editing(cx)).is_none());
+}
+
+/// A right click on one of the folders selected keeps them all, and is
+/// where the menu's New File and Paste put things.
+#[gpui::test]
+async fn a_right_click_picks_the_folder_among_those_selected(cx: &mut TestAppContext) {
+    let files: Vec<String> = (1..=5).map(|n| format!("f{n}/file")).collect();
+    let (_dir, _main, _workspace, tree, mut cx) = files_panel(cx, &files);
+    let none = gpui::Modifiers::none();
+    let cmd = cx.update(|_, cx| gpui::Modifiers::secondary_key(cx));
+    let click = |selector, button, modifiers, cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        let at = cx.debug_bounds(selector).expect(selector).center();
+        cx.simulate_mouse_down(at, button, modifiers);
+        cx.simulate_mouse_up(at, button, modifiers);
+        cx.run_until_parked();
+    };
+    let state = |cx: &mut VisualTestContext| {
+        tree.read_with(cx, |t, _| {
+            let all = t.all_selected();
+            let all: Vec<String> = all.iter().map(|p| p.display().to_string()).collect();
+            (all.join(" "), t.target_folder().display().to_string())
+        })
+    };
+    let is = |all: &str, target: &str| (all.to_string(), target.to_string());
+    click("tree-row-f1", MouseButton::Left, cmd, &mut cx);
+    click("tree-row-f3", MouseButton::Left, cmd, &mut cx);
+    assert_eq!(state(&mut cx), is("f1 f3", "f3"));
+    click("tree-row-f1", MouseButton::Right, none, &mut cx);
+    assert_eq!(state(&mut cx), is("f1 f3", "f1"));
+    // A range still starts where it would have without the menu.
+    cx.simulate_keystrokes("escape");
+    click(
+        "tree-row-f4",
+        MouseButton::Left,
+        gpui::Modifiers::shift(),
+        &mut cx,
+    );
+    assert_eq!(state(&mut cx), is("f3 f4", "f4"));
+    // One that isn't selected is selected by itself.
+    click("tree-row-f2", MouseButton::Right, none, &mut cx);
+    assert_eq!(state(&mut cx), is("f2", "f2"));
+}
+
+/// A tab opened through a linked folder goes along when its file moves or
+/// is renamed by its real path, so saving doesn't bring the old one back.
+/// Moving the link itself leaves tabs of what it points to alone.
+#[cfg(unix)]
+#[gpui::test]
+async fn tabs_opened_through_a_link_follow_their_file(cx: &mut TestAppContext) {
+    let files = ["src/a.txt", "src/b.txt", "dest/x"].map(String::from);
+    let (_dir, main, workspace, _tree, mut cx) = files_panel(cx, &files);
+    std::os::unix::fs::symlink(main.join("src"), main.join("alias")).unwrap();
+    let open_dirty = |file: &str, cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_file(&main, Path::new(file), window, cx)
+        });
+        let editor = workspace.read_with(cx, |w, _| {
+            w.sessions[&main].editors().last().unwrap().clone()
+        });
+        wait_for(cx, "the text", |cx| {
+            editor.read_with(cx, |e, _| e.state().is_some())
+        });
+        let state = editor.read_with(cx, |e, _| e.state().unwrap());
+        cx.update(|window, cx| {
+            state.update(cx, |state, cx| {
+                state.replace_all("typed\n".to_string(), window, cx);
+            })
+        });
+        editor
+    };
+    let saved = |editor: &Entity<FileEditor>, cx: &mut VisualTestContext| {
+        editor.update(cx, |e, cx| e.save(cx).detach());
+        wait_for(cx, "the save", |cx| {
+            editor.read_with(cx, |e, _| !e.is_dirty())
+        });
+    };
+
+    // Moved.
+    let a = open_dirty("alias/a.txt", &mut cx);
+    workspace.update(&mut cx, |w, cx| {
+        w.move_files(main.clone(), vec!["src/a.txt".into()], "dest".into(), cx)
+    });
+    wait_for(&mut cx, "a.txt to move", |cx| {
+        main.join("dest/a.txt").exists() && a.read_with(cx, |e, _| e.can_move())
+    });
+    assert_eq!(
+        a.read_with(&cx, |e, _| e.path().to_path_buf()),
+        main.join("dest/a.txt")
+    );
+    saved(&a, &mut cx);
+    assert!(!main.join("src/a.txt").exists());
+    assert_eq!(
+        fs::read_to_string(main.join("dest/a.txt")).unwrap(),
+        "typed\n"
+    );
+
+    // Renamed.
+    let b = open_dirty("alias/b.txt", &mut cx);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        let action = NameAction::Rename("src/b.txt".into());
+        w.apply_name(main.clone(), action, "src/c.txt".into(), window, cx)
+    });
+    wait_for(&mut cx, "b.txt to be renamed", |cx| {
+        main.join("src/c.txt").exists() && b.read_with(cx, |e, _| e.can_move())
+    });
+    assert_eq!(
+        b.read_with(&cx, |e, _| e.path().to_path_buf()),
+        main.join("src/c.txt")
+    );
+    saved(&b, &mut cx);
+    assert!(!main.join("src/b.txt").exists());
+
+    // The link moves; what it points to stays, and so does its tab.
+    workspace.update(&mut cx, |w, cx| {
+        w.move_files(main.clone(), vec!["alias".into()], "dest".into(), cx)
+    });
+    wait_for(&mut cx, "the link to move", |_| {
+        fs::symlink_metadata(main.join("dest/alias")).is_ok()
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        b.read_with(&cx, |e, _| e.path().to_path_buf()),
+        main.join("src/c.txt")
+    );
+}
+
 #[gpui::test]
 async fn history_shows_a_page_at_a_time_and_follows_commits(cx: &mut TestAppContext) {
     let (dir, root) = repo();

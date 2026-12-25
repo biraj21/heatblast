@@ -1665,7 +1665,12 @@ impl Workspace {
                         window,
                         cx,
                     ),
-                    TreeEvent::Delete(path) => this.trash_file(&worktree, path.clone(), window, cx),
+                    TreeEvent::Delete(paths) => {
+                        this.trash_files(&worktree, paths.clone(), window, cx)
+                    }
+                    TreeEvent::Move { paths, folder } => {
+                        this.move_files(worktree.clone(), paths.clone(), folder.clone(), cx)
+                    }
                 },
             );
         session.tree = Some((tree, subscription));
@@ -3166,7 +3171,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let moving = if let NameAction::Rename(from) = &action {
-            self.editors_under(&worktree, from, cx)
+            self.editors_of(&worktree, std::slice::from_ref(from), cx)
         } else {
             Vec::new()
         };
@@ -3187,17 +3192,24 @@ impl Workspace {
             let result = cx
                 .background_spawn(async move {
                     match &task_action {
-                        NameAction::New(NewEntry::File) => file_ops::create_file(&root, &target),
-                        NameAction::New(NewEntry::Folder) => {
-                            file_ops::create_folder(&root, &target)
+                        NameAction::New(NewEntry::File) => {
+                            file_ops::create_file(&root, &target).map(|()| None)
                         }
-                        NameAction::Rename(from) => file_ops::rename(&root, from, &target),
+                        NameAction::New(NewEntry::Folder) => {
+                            file_ops::create_folder(&root, &target).map(|()| None)
+                        }
+                        NameAction::Rename(from) => {
+                            file_ops::rename(&root, from, &target).map(Some)
+                        }
                     }
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(()) => this.name_applied(&worktree, &action, &path, window, cx),
+                    Ok(renamed) => {
+                        this.follow_renames(&worktree, renamed.as_slice(), cx);
+                        this.name_applied(&worktree, &action, &path, window, cx)
+                    }
                     Err(failure) => this.name_failed(&worktree, format!("{failure:#}"), window, cx),
                 }
                 for editor in moving {
@@ -3227,10 +3239,10 @@ impl Workspace {
         cx.notify();
     }
 
-    /// After making or renaming `path`: tabs follow a rename, and the tree
-    /// shows it selected. A new file opens in a tab, ready to type in;
-    /// anything else leaves the keyboard with the tree. If another
-    /// worktree is shown by then, a notice says it's done instead.
+    /// After making or renaming `path`: the tree shows it selected. A new
+    /// file opens in a tab, ready to type in; anything else leaves the
+    /// keyboard with the tree. If another worktree is shown by then, a
+    /// notice says it's done instead.
     fn name_applied(
         &mut self,
         worktree: &Path,
@@ -3240,9 +3252,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let current = self.selected.as_deref() == Some(worktree);
-        if let NameAction::Rename(from) = action {
-            self.follow_rename(worktree, from, path, cx);
-        }
         let tree = self.tree_of(worktree);
         let focused = tree
             .as_ref()
@@ -3277,73 +3286,163 @@ impl Workspace {
         cx.notify();
     }
 
-    fn editors_under(&self, worktree: &Path, path: &Path, cx: &App) -> Vec<Entity<FileEditor>> {
-        let full = worktree.join(path);
-        let resolved = full.canonicalize().ok();
-        self.sessions
-            .values()
-            .flat_map(Session::editors)
+    /// The tabs, in any worktree, of `paths` in `worktree` or anything in
+    /// them, those opened through a link to their folder too. A link among
+    /// `paths` is only itself, not what it points to.
+    fn editors_of(&self, worktree: &Path, paths: &[PathBuf], cx: &App) -> Vec<Entity<FileEditor>> {
+        let mut editors = self.sessions.values().flat_map(Session::editors).peekable();
+        if editors.peek().is_none() {
+            return Vec::new();
+        }
+        // Thousands of files are in a few folders, so few are looked up.
+        let mut folders: HashMap<&Path, Option<PathBuf>> = HashMap::new();
+        let mut places: HashSet<PathBuf> = HashSet::new();
+        for path in paths {
+            places.insert(worktree.join(path));
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                && let Some(folder) = folders
+                    .entry(parent)
+                    .or_insert_with(|| crate::paths::worktree_folder(worktree, parent).ok())
+            {
+                places.insert(folder.join(name));
+            }
+        }
+        editors
             .filter(|editor| {
-                editor.read(cx).paths().into_iter().any(|path| {
-                    path.starts_with(&full)
-                        || resolved.as_ref().is_some_and(|root| path.starts_with(root))
-                })
+                let paths = editor.read(cx).paths();
+                let mut above = paths.iter().flat_map(|path| path.ancestors());
+                above.any(|path| places.contains(path))
             })
             .cloned()
             .collect()
     }
 
-    /// Tabs showing `from` or anything in it, in `worktree`, follow it to
-    /// `to`.
-    fn follow_rename(&mut self, worktree: &Path, from: &Path, to: &Path, cx: &mut Context<Self>) {
-        let (from, to) = (worktree.join(from), worktree.join(to));
+    /// Tabs of what was renamed in `worktree`, or of anything in it, follow
+    /// it, those opened through a link to its folder too: saved at the old
+    /// path, they would bring the old file back.
+    fn follow_renames(
+        &mut self,
+        worktree: &Path,
+        renamed: &[file_ops::Renamed],
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.sessions.get(worktree) else {
             return;
         };
-        for item in &session.items {
-            let Item::Editor(editor) = item else {
-                continue;
-            };
-            let moved = match editor.read(cx).path().strip_prefix(&from) {
-                Ok(rest) if rest.as_os_str().is_empty() => to.clone(),
-                Ok(rest) => to.join(rest),
-                Err(_) => continue,
-            };
-            editor.update(cx, |editor, cx| editor.moved_to(moved, cx));
+        let places: HashMap<PathBuf, &Path> = renamed
+            .iter()
+            .flat_map(|done| {
+                let to = done.to.as_path();
+                [
+                    (worktree.join(&done.from), to),
+                    (done.real_from.clone(), to),
+                ]
+            })
+            .collect();
+        for editor in session.editors() {
+            let moved = editor.read(cx).paths().iter().find_map(|path| {
+                let (was, to) = path
+                    .ancestors()
+                    .find_map(|above| Some((above, places.get(above)?)))?;
+                let to = worktree.join(to);
+                match path.strip_prefix(was) {
+                    Ok(rest) if !rest.as_os_str().is_empty() => Some(to.join(rest)),
+                    _ => Some(to),
+                }
+            });
+            if let Some(moved) = moved {
+                editor.update(cx, |editor, cx| editor.moved_to(moved, cx));
+            }
         }
     }
 
-    /// Moves `path` in `worktree` to the Trash, after asking. Tabs showing
-    /// it, or what was in it, close, unless they hold edits: those stay,
-    /// saying the file was deleted, and saving puts it back.
-    fn trash_file(
+    /// Moves `paths` into `folder`, all in `worktree`, off the UI thread.
+    /// Their tabs follow, edits and all; until it's done they aren't saved,
+    /// so a save can't put a file back where it was.
+    fn move_files(
+        &mut self,
+        worktree: PathBuf,
+        paths: Vec<PathBuf>,
+        folder: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let moving = self.editors_of(&worktree, &paths, cx);
+        if moving.iter().any(|editor| !editor.read(cx).can_move()) {
+            self.show_error("A file is being saved. Try the move again when it finishes.");
+            cx.notify();
+            return;
+        }
+        for editor in &moving {
+            editor.update(cx, |editor, cx| editor.set_moving(true, cx));
+        }
+        cx.spawn(async move |this, cx| {
+            let root = worktree.clone();
+            let done = cx
+                .background_spawn(async move { file_ops::move_into(&root, &paths, &folder) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.follow_renames(&worktree, &done.moved, cx);
+                if let Some(tree) = this.tree_of(&worktree) {
+                    tree.update(cx, |tree, cx| tree.moved(&done.moved, cx));
+                }
+                if let Some(error) = done.error {
+                    this.show_error(format!("{error:#}"));
+                }
+                for editor in moving {
+                    editor.update(cx, |editor, cx| editor.set_moving(false, cx));
+                }
+                this.invalidate_file_list(&worktree, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Moves `paths` in `worktree` to the Trash, after asking once. Tabs
+    /// showing them, or what was in them, close, unless they hold edits:
+    /// those stay, saying the file was deleted, and saving puts it back.
+    fn trash_files(
         &mut self,
         worktree: &Path,
-        path: PathBuf,
+        paths: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let full = worktree.join(&path);
-        let is_dir = std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir());
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        /// How many the dialog names.
+        const NAMED: usize = 10;
         let trash = file_ops::TRASH;
-        let (title, detail) = if is_dir {
-            (
-                format!("Move the folder {name} to the {trash}?"),
-                format!(
-                    "{} and everything in it. You can put it back from the {trash}.",
-                    crate::paths::display(&path)
-                ),
-            )
+        let (title, detail) = if let [path] = paths.as_slice() {
+            let is_dir = std::fs::symlink_metadata(worktree.join(path)).is_ok_and(|m| m.is_dir());
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let shown = crate::paths::display(path);
+            if is_dir {
+                (
+                    format!("Move the folder {name} to the {trash}?"),
+                    format!("{shown} and everything in it. You can put it back from the {trash}."),
+                )
+            } else {
+                (
+                    format!("Move {name} to the {trash}?"),
+                    format!("{shown}. You can put it back from the {trash}."),
+                )
+            }
         } else {
+            let mut lines: Vec<String> = paths
+                .iter()
+                .take(NAMED)
+                .map(|path| crate::paths::display(path))
+                .collect();
+            if paths.len() > NAMED {
+                lines.push(format!("and {} more", paths.len() - NAMED));
+            }
             (
-                format!("Move {name} to the {trash}?"),
+                format!("Move {} items to the {trash}?", paths.len()),
                 format!(
-                    "{}. You can put it back from the {trash}.",
-                    crate::paths::display(&path)
+                    "{}\n\nFolders go with everything in them. You can put them back from the {trash}.",
+                    lines.join("\n")
                 ),
             )
         };
@@ -3360,16 +3459,39 @@ impl Workspace {
             if answer.await != Ok(0) {
                 return;
             }
-            let (root, task_path) = (worktree.clone(), path.clone());
-            let result = cx
-                .background_spawn(async move { file_ops::trash(&root, &task_path) })
+            let (root, asked) = (worktree.clone(), paths.len());
+            let (gone, error) = cx
+                .background_spawn(async move {
+                    let mut gone = Vec::new();
+                    for path in paths {
+                        match file_ops::trash(&root, &path) {
+                            Ok(()) => gone.push(path),
+                            Err(error) => return (gone, Some(error)),
+                        }
+                    }
+                    (gone, None)
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if let Err(error) = result {
-                    this.show_error(format!("{error:#}"));
-                    cx.notify();
+                if let Some(error) = error {
+                    this.show_error(if asked == 1 {
+                        format!("{error:#}")
+                    } else {
+                        format!(
+                            "{} of {asked} went to the {trash}, then it stopped: {error:#}",
+                            gone.len()
+                        )
+                    });
+                }
+                cx.notify();
+                if gone.is_empty() {
                     return;
                 }
+                let full: Vec<PathBuf> = gone.iter().map(|path| worktree.join(path)).collect();
+                let was_in = |editor: &Entity<FileEditor>, cx: &App| {
+                    let path = editor.read(cx).path();
+                    full.iter().any(|gone| path.starts_with(gone))
+                };
                 let closing: Vec<Item> = this
                     .sessions
                     .get(&worktree)
@@ -3379,8 +3501,7 @@ impl Workspace {
                             .iter()
                             .filter(|item| {
                                 matches!(item, Item::Editor(editor)
-                                    if editor.read(cx).path().starts_with(&full)
-                                        && !editor.read(cx).is_dirty())
+                                    if was_in(editor, cx) && !editor.read(cx).is_dirty())
                             })
                             .cloned()
                             .collect()
@@ -3391,13 +3512,11 @@ impl Workspace {
                 }
                 if let Some(session) = this.sessions.get(&worktree) {
                     if let Some((tree, _)) = &session.tree {
-                        tree.update(cx, |tree, cx| {
-                            tree.files_changed(std::slice::from_ref(&path), cx)
-                        });
+                        tree.update(cx, |tree, cx| tree.files_changed(&gone, cx));
                     }
                     for editor in session
                         .editors()
-                        .filter(|editor| editor.read(cx).path().starts_with(&full))
+                        .filter(|editor| was_in(editor, cx))
                         .cloned()
                         .collect::<Vec<_>>()
                     {
@@ -3405,7 +3524,6 @@ impl Workspace {
                     }
                 }
                 this.invalidate_file_list(&worktree, cx);
-                cx.notify();
             });
         })
         .detach();

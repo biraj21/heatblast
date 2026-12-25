@@ -2505,7 +2505,7 @@ impl Render for TerminalView {
             // Files dragged from the file tree, or from Finder and the like.
             .drag_over::<DraggedFile>(|style, _, _, _| style.opacity(0.85))
             .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
-                this.drop_paths(std::slice::from_ref(&file.0), window, cx)
+                this.drop_paths(&file.full_paths(), window, cx)
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_paths(paths.paths(), window, cx)

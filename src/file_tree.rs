@@ -47,6 +47,7 @@
 //! status` exactly. Symbolic links are shown and marked but never followed
 //! on their own, so a link loop can't hang the tree.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::ops::Range;
@@ -56,16 +57,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, ClickEvent, ClipboardEntry, ClipboardItem, Context, DragMoveEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, ScrollStrategy, SharedString,
-    Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::*, px,
-    uniform_list,
+    App, Bounds, ClickEvent, ClipboardEntry, ClipboardItem, Context, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, Pixels,
+    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window, actions,
+    div, prelude::*, px, uniform_list,
 };
+use gpui_base::ElementExt as _;
 use gpui_component::menu::ContextMenuExt as _;
 use serde::{Deserialize, Serialize};
 
 use crate::diff::FileStatus;
 use crate::file_icons;
+use crate::file_ops::Renamed;
 use crate::git;
 use crate::icons::Icon;
 use crate::text_input::{TextInput, TextInputEvent};
@@ -170,12 +173,19 @@ pub fn clipboard_files(item: &ClipboardItem) -> Vec<PathBuf> {
 
 /// What's being dragged from a tree: one row, or everything selected.
 /// Terminals type the paths; a folder of the same tree takes the files.
-#[derive(Clone)]
 pub struct DraggedFile {
     /// The worktree they're in.
     root: PathBuf,
-    /// Their full paths, none inside another.
-    pub paths: Rc<[PathBuf]>,
+    /// What's dragged, as [`Selection::paths`] gives it. Set when the drag
+    /// starts, so drawing the rows doesn't list a big selection each time.
+    paths: OnceCell<Rc<[PathBuf]>>,
+}
+
+impl DraggedFile {
+    pub fn full_paths(&self) -> Vec<PathBuf> {
+        let paths = self.paths.get().into_iter().flat_map(|paths| paths.iter());
+        paths.map(|path| self.root.join(path)).collect()
+    }
 }
 
 /// The rows selected.
@@ -220,7 +230,10 @@ impl Selection {
     }
 
     /// All of them, by path, without what's inside a folder that's
-    /// selected too: it goes where the folder goes.
+    /// selected too: it goes where the folder goes. That's so for a linked
+    /// folder as well, though what's in it stays behind when the link goes:
+    /// a range over an open link takes in all it shows, and trashing that
+    /// would empty the folder it points to.
     fn paths(&self) -> Vec<PathBuf> {
         let all: BTreeSet<&PathBuf> = self.others.iter().chain(&self.lead).collect();
         let mut paths: Vec<PathBuf> = Vec::new();
@@ -347,10 +360,12 @@ pub struct FileTree {
     /// The selection as a mouse press found it, for the row pressed to put
     /// back if the press may be the start of dragging it.
     before_press: Option<Selection>,
+    /// What's being dragged out of this tree, while it is.
+    dragging: Option<Rc<[PathBuf]>>,
     /// The folder a drag would drop into, drawn tinted.
     drop_folder: Option<PathBuf>,
-    /// The same while a mouse move is being handled: the tree says the top,
-    /// then the row under the mouse, if there's one, says its folder.
+    /// The same while a frame is laid out: the tree says the top, then the
+    /// row under the mouse, if there's one, says its folder.
     drop_folder_next: Option<PathBuf>,
     /// Opens the folder held over, unless the mouse leaves it first.
     opening: Option<Task<()>>,
@@ -390,6 +405,7 @@ impl FileTree {
             expanded: BTreeSet::from([PathBuf::new()]),
             selection: Selection::default(),
             before_press: None,
+            dragging: None,
             drop_folder: None,
             drop_folder_next: None,
             opening: None,
@@ -736,16 +752,16 @@ impl FileTree {
         cx.notify();
     }
 
-    /// The workspace's answer to [`TreeEvent::Move`]: what moved, from
-    /// where to where. Shown selected in its new place.
-    pub fn moved(&mut self, moved: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
+    /// The workspace's answer to [`TreeEvent::Move`]: what moved, shown
+    /// selected in its new place.
+    pub fn moved(&mut self, moved: &[Renamed], cx: &mut Context<Self>) {
         if moved.is_empty() {
             return;
         }
         // Where they were is read now too, so they aren't seen twice.
-        let left: Vec<PathBuf> = moved.iter().map(|(from, _)| from.clone()).collect();
+        let left: Vec<PathBuf> = moved.iter().map(|done| done.from.clone()).collect();
         self.files_changed(&left, cx);
-        self.reveal_all(moved.iter().map(|(_, to)| to.clone()).collect(), cx);
+        self.reveal_all(moved.iter().map(|done| done.to.clone()).collect(), cx);
     }
 
     /// Whether the keyboard is in the tree, or its name field.
@@ -1145,36 +1161,46 @@ impl FileTree {
         }
     }
 
-    /// What's dragged, relative to the worktree, if `folder` can take it:
-    /// it comes from this worktree, isn't going into itself, and isn't all
-    /// there already.
-    fn droppable(&self, dragged: &DraggedFile, folder: &Path) -> Option<Vec<PathBuf>> {
-        if dragged.root != self.root {
-            return None;
-        }
-        let paths: Vec<PathBuf> = dragged
-            .paths
-            .iter()
-            .map(|path| path.strip_prefix(&self.root).ok().map(Path::to_path_buf))
-            .collect::<Option<_>>()?;
-        let into_itself = paths.iter().any(|path| folder.starts_with(path));
-        let all_there = paths.iter().all(|path| path.parent() == Some(folder));
-        (!into_itself && !all_there).then_some(paths)
+    /// A drag of `path`'s row starts: it takes everything selected if
+    /// that's one of them. Gives what's drawn under the mouse, which names
+    /// what goes, the folder rather than the row in it that was pressed.
+    fn drag_started(&mut self, path: &Path, dragged: &DraggedFile) -> SharedString {
+        let paths = if self.selection.contains(path) {
+            self.selection.paths()
+        } else {
+            vec![path.to_path_buf()]
+        };
+        let label = match paths.as_slice() {
+            [one] => one.file_name().unwrap_or_default().to_string_lossy().into(),
+            several => format!("{} items", several.len()),
+        };
+        let paths = dragged.paths.get_or_init(|| paths.into());
+        self.dragging = Some(paths.clone());
+        self.drop_folder = None;
+        label.into()
     }
 
-    /// The mouse moved with files dragged from a tree. Rows hear of it
-    /// after the tree does, and say their folder; then it's settled.
-    fn drag_moved(&mut self, event: &DragMoveEvent<DraggedFile>, cx: &mut Context<Self>) {
-        let over = event.bounds.contains(&event.event.position);
-        self.drop_folder_next = over.then(PathBuf::new);
-        let dragged = event.drag(cx).clone();
+    /// Whether `folder` can take `paths`: they aren't going into
+    /// themselves, and aren't all there already.
+    fn can_drop(paths: &[PathBuf], folder: &Path) -> bool {
+        !paths.iter().any(|path| folder.starts_with(path))
+            && !paths.iter().all(|path| path.parent() == Some(folder))
+    }
+
+    /// Finds the folder a drag is over, each time the tree is laid out, so
+    /// the tint stays under the mouse when it's the rows that move: by
+    /// scrolling, or as files come and go. The tree is laid out before its
+    /// rows, which then say their folder; it's settled after the frame.
+    fn aim(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        self.drop_folder_next = bounds.contains(&window.mouse_position()).then(PathBuf::new);
         let tree = cx.weak_entity();
         cx.defer(move |cx| {
             let _ = tree.update(cx, |this, cx| {
+                let paths = this.dragging.as_deref().unwrap_or_default();
                 let next = this
                     .drop_folder_next
                     .take()
-                    .filter(|folder| this.droppable(&dragged, folder).is_some());
+                    .filter(|folder| Self::can_drop(paths, folder));
                 if this.drop_folder == next {
                     return;
                 }
@@ -1211,11 +1237,18 @@ impl FileTree {
         }));
     }
 
-    fn dropped(&mut self, dragged: &DraggedFile, cx: &mut Context<Self>) {
-        if let Some(folder) = self.drop_folder.take()
-            && let Some(paths) = self.droppable(dragged, &folder)
+    /// Files were let go over `folder`: the row that was under the mouse
+    /// says so, whatever was tinted a frame before. Those from another
+    /// worktree, whose tree was shown when the drag began, aren't taken.
+    fn dropped(&mut self, dragged: &DraggedFile, folder: &Path, cx: &mut Context<Self>) {
+        if dragged.root == self.root
+            && let Some(paths) = dragged.paths.get()
+            && Self::can_drop(paths, folder)
         {
-            cx.emit(TreeEvent::Move { paths, folder });
+            cx.emit(TreeEvent::Move {
+                paths: paths.to_vec(),
+                folder: folder.to_path_buf(),
+            });
         }
         cx.notify();
     }
@@ -1280,17 +1313,17 @@ impl FileTree {
             EditAction::Rename(path) => Some(path),
             EditAction::New(_) => None,
         });
-        // Dragging any of the rows selected drags them all.
-        let several: Option<Rc<[PathBuf]>> = (!self.selection.others.is_empty()).then(|| {
-            let paths = self.selection.paths();
-            paths.iter().map(|path| self.root.join(path)).collect()
-        });
-        let drop_folder = self.drop_folder.as_ref().filter(|_| cx.has_active_drag());
         range
             .filter_map(|ix| self.rows.get(ix).map(|row| (ix, row)))
             .map(|(ix, row)| {
                 let depth = row_depth(row);
-                let base = tree_row(("tree-row", ix), depth);
+                // A row is known by its path, so a press stays with its file
+                // if rows come or go above it before the click or the drag.
+                let id = match row_path(row) {
+                    Some(path) => ElementId::Path(Arc::from(path.as_path())),
+                    None => ("tree-row", ix).into(),
+                };
+                let base = tree_row(id, depth);
                 match row {
                     Row::Error { message, .. } => base
                         .text_color(theme::red())
@@ -1314,7 +1347,7 @@ impl FileTree {
                     } => {
                         let selected = self.selection.contains(&entry.path);
                         // For the top, the whole tree is tinted instead.
-                        let dropping = drop_folder.is_some_and(|folder| {
+                        let dropping = self.drop_folder.as_ref().is_some_and(|folder| {
                             !folder.as_os_str().is_empty() && entry.path.starts_with(folder)
                         });
                         let status = self.status_of(entry);
@@ -1327,14 +1360,7 @@ impl FileTree {
                         let name: SharedString = entry.name.clone().into();
                         let dragged = DraggedFile {
                             root: self.root.clone(),
-                            paths: match &several {
-                                Some(several) if selected => several.clone(),
-                                _ => Rc::from([self.root.join(&entry.path)]),
-                            },
-                        };
-                        let label: SharedString = match dragged.paths.len() {
-                            1 => name.clone(),
-                            n => format!("{n} items").into(),
+                            paths: OnceCell::new(),
                         };
                         let tree = cx.entity().downgrade();
                         let into = if entry.kind.is_dir() {
@@ -1407,25 +1433,35 @@ impl FileTree {
                                 this.press(&path, false, window, cx);
                             })
                         })
-                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                            this.click(&path, event, cx)
+                        .on_click(cx.listener({
+                            let path = path.clone();
+                            move |this, event: &ClickEvent, _, cx| this.click(&path, event, cx)
                         }))
-                        .on_drag(dragged, move |_, _, _, cx| {
-                            // Where the last drag ended is nothing to this one.
-                            let _ = tree.update(cx, |tree, _| tree.drop_folder = None);
-                            cx.new(|_| DragLabel(label.clone()))
+                        .on_drag(dragged, {
+                            let tree = tree.clone();
+                            move |dragged, _, _, cx| {
+                                let label = tree
+                                    .update(cx, |tree, _| tree.drag_started(&path, dragged))
+                                    .unwrap_or_default();
+                                cx.new(|_| DragLabel(label))
+                            }
                         })
-                        .on_drag_move(cx.listener(
-                            move |this, event: &DragMoveEvent<DraggedFile>, _, _| {
-                                // Unset, the mouse is outside the tree, over
-                                // a part of the row that's scrolled away.
-                                if this.drop_folder_next.is_some()
-                                    && event.bounds.contains(&event.event.position)
-                                {
-                                    this.drop_folder_next = Some(into.clone());
-                                }
-                            },
-                        ))
+                        .when(self.dragging.is_some(), |el| {
+                            let into = into.clone();
+                            el.on_prepaint(move |bounds, window, cx| {
+                                let over = bounds.contains(&window.mouse_position());
+                                let _ = tree.update(cx, |tree, _| {
+                                    // Unset, the mouse is outside the tree, over
+                                    // a part of the row that's scrolled away.
+                                    if over && tree.drop_folder_next.is_some() {
+                                        tree.drop_folder_next = Some(into);
+                                    }
+                                });
+                            })
+                        })
+                        .on_drop(cx.listener(move |this, dragged: &DraggedFile, _, cx| {
+                            this.dropped(dragged, &into, cx)
+                        }))
                         .into_any_element()
                     }
                 }
@@ -1538,6 +1574,10 @@ impl FileTree {
 impl Render for FileTree {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_rows();
+        if !cx.has_active_drag() {
+            self.dragging = None;
+            self.drop_folder = None;
+        }
         div()
             .id("file-tree")
             // While a name is typed, the tree's keys (arrows, F2, Delete)
@@ -1590,18 +1630,20 @@ impl Render for FileTree {
                 this.select_when_shown.clear();
                 cx.notify();
             }))
-            .on_drag_move(
-                cx.listener(|this, event: &DragMoveEvent<DraggedFile>, _, cx| {
-                    this.drag_moved(event, cx)
-                }),
-            )
-            .on_drop(cx.listener(|this, dragged: &DraggedFile, _, cx| this.dropped(dragged, cx)))
+            .when(self.dragging.is_some(), |el| {
+                let tree = cx.weak_entity();
+                el.relative().on_prepaint(move |bounds, window, cx| {
+                    let _ = tree.update(cx, |tree, cx| tree.aim(bounds, window, cx));
+                })
+            })
+            // The rows take what's let go on them; this is the space below.
+            .on_drop(cx.listener(|this, dragged: &DraggedFile, _, cx| {
+                this.dropped(dragged, Path::new(""), cx)
+            }))
             .when(
-                cx.has_active_drag()
-                    && self
-                        .drop_folder
-                        .as_ref()
-                        .is_some_and(|folder| folder.as_os_str().is_empty()),
+                self.drop_folder
+                    .as_ref()
+                    .is_some_and(|folder| folder.as_os_str().is_empty()),
                 |el| el.bg(drop_tint()),
             )
             .child(

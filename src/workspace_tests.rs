@@ -2635,6 +2635,206 @@ async fn files_are_selected_together_and_moved_by_dragging(cx: &mut TestAppConte
     assert!(!tabs(&mut cx).contains(&main.join("b.txt")));
 }
 
+/// A project of `files`, with its FILES panel shown.
+fn files_panel(
+    cx: &mut TestAppContext,
+    files: &[String],
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    Entity<Workspace>,
+    Entity<FileTree>,
+    VisualTestContext,
+) {
+    let (dir, root) = repo();
+    for file in files {
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "text\n").unwrap();
+    }
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    let tree = workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(main.clone(), window, cx);
+        w.show_panel(Panel::Files, window, cx);
+        w.sessions[&main].tree.as_ref().unwrap().0.clone()
+    });
+    wait_for(&mut cx, "the tree", |cx| {
+        tree.read_with(cx, |t, _| t.outline().contains(&"README.md".to_string()))
+    });
+    cx.run_until_parked();
+    (dir, main, workspace, tree, cx)
+}
+
+/// Files go to the folder under the mouse when it's let go, however the
+/// rows moved under it, and it's the row pressed that's dragged.
+#[gpui::test]
+async fn a_drop_goes_where_the_mouse_is(cx: &mut TestAppContext) {
+    let files: Vec<String> = (0..100).map(|n| format!("d{n:02}/file")).collect();
+    let (_dir, main, _workspace, tree, mut cx) = files_panel(cx, &files);
+    let none = gpui::Modifiers::none();
+    let row = |name: &str, cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        let selector: &'static str = Box::leak(format!("tree-row-{name}").into_boxed_str());
+        cx.debug_bounds(selector)
+    };
+    let center = |name: &str, cx: &mut VisualTestContext| row(name, cx).expect(name).center();
+    let nudge = gpui::point(px(8.), px(0.));
+    let over = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        tree.read_with(cx, |t, _| t.drop_folder().map(Path::to_path_buf))
+    };
+
+    // Let go over another row than the last the mouse was seen on.
+    let (from, near, far) = (
+        center("d00", &mut cx),
+        center("d02", &mut cx),
+        center("d03", &mut cx),
+    );
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(from + nudge, MouseButton::Left, none);
+    cx.simulate_mouse_move(near, MouseButton::Left, none);
+    assert_eq!(over(&mut cx), Some("d02".into()));
+    cx.simulate_mouse_up(far, MouseButton::Left, none);
+    wait_for(&mut cx, "d00 to move", |cx| {
+        !main.join("d00").exists()
+            && tree.read_with(cx, |t, _| {
+                t.selected() == Some(Path::new("d03/d00")) && !t.outline().contains(&"d00".into())
+            })
+    });
+    assert!(main.join("d03/d00/file").exists() && !main.join("d02/d00").exists());
+
+    // Scrolled under a still mouse: the tint follows, and so do the files.
+    let (from, at) = (center("d01", &mut cx), center("d06", &mut cx));
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(from + nudge, MouseButton::Left, none);
+    cx.simulate_mouse_move(at, MouseButton::Left, none);
+    assert_eq!(over(&mut cx), Some("d06".into()));
+    cx.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-110.))),
+        ..Default::default()
+    });
+    assert_eq!(row("d11", &mut cx).map(|row| row.contains(&at)), Some(true));
+    assert_eq!(over(&mut cx), Some("d11".into()));
+    cx.simulate_mouse_up(at, MouseButton::Left, none);
+    wait_for(&mut cx, "d01 to move", |_| !main.join("d01").exists());
+    assert!(main.join("d11/d01/file").exists() && !main.join("d06/d01").exists());
+    wait_for(&mut cx, "its row to go", |cx| {
+        tree.read_with(cx, |t, _| {
+            t.selected() == Some(Path::new("d11/d01")) && !t.outline().contains(&"d01".into())
+        })
+    });
+
+    // A row that comes in above, between the press and the drag, isn't
+    // dragged instead.
+    let from = center("d13", &mut cx);
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    fs::create_dir(main.join("d12b")).unwrap();
+    tree.update(&mut cx, |t, cx| t.files_changed(&["d12b".into()], cx));
+    wait_for(&mut cx, "the new row", |cx| {
+        tree.read_with(cx, |t, _| t.outline().contains(&"d12b".into()))
+    });
+    cx.run_until_parked();
+    cx.simulate_mouse_move(from + nudge, MouseButton::Left, none);
+    let into = center("d16", &mut cx);
+    cx.simulate_mouse_move(into, MouseButton::Left, none);
+    cx.simulate_mouse_up(into, MouseButton::Left, none);
+    wait_for(&mut cx, "a move", |_| {
+        fs::read_dir(main.join("d16")).unwrap().count() == 2
+    });
+    assert!(main.join("d16/d13/file").exists());
+    assert!(main.join("d12b").exists());
+}
+
+/// A tab opened through a linked folder goes along when its file moves or
+/// is renamed by its real path, so saving doesn't bring the old one back.
+/// Moving the link itself leaves tabs of what it points to alone.
+#[cfg(unix)]
+#[gpui::test]
+async fn tabs_opened_through_a_link_follow_their_file(cx: &mut TestAppContext) {
+    let files = ["src/a.txt", "src/b.txt", "dest/x"].map(String::from);
+    let (_dir, main, workspace, _tree, mut cx) = files_panel(cx, &files);
+    std::os::unix::fs::symlink(main.join("src"), main.join("alias")).unwrap();
+    let open_dirty = |file: &str, cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_file(&main, Path::new(file), window, cx)
+        });
+        let editor = workspace.read_with(cx, |w, _| {
+            w.sessions[&main].editors().last().unwrap().clone()
+        });
+        wait_for(cx, "the text", |cx| {
+            editor.read_with(cx, |e, _| e.state().is_some())
+        });
+        let state = editor.read_with(cx, |e, _| e.state().unwrap());
+        cx.update(|window, cx| {
+            state.update(cx, |state, cx| {
+                state.replace_all("typed\n".to_string(), window, cx);
+            })
+        });
+        editor
+    };
+    let saved = |editor: &Entity<FileEditor>, cx: &mut VisualTestContext| {
+        editor.update(cx, |e, cx| e.save(cx).detach());
+        wait_for(cx, "the save", |cx| {
+            editor.read_with(cx, |e, _| !e.is_dirty())
+        });
+    };
+
+    // Moved.
+    let a = open_dirty("alias/a.txt", &mut cx);
+    workspace.update(&mut cx, |w, cx| {
+        w.move_files(main.clone(), vec!["src/a.txt".into()], "dest".into(), cx)
+    });
+    wait_for(&mut cx, "a.txt to move", |cx| {
+        main.join("dest/a.txt").exists() && a.read_with(cx, |e, _| e.can_move())
+    });
+    assert_eq!(
+        a.read_with(&cx, |e, _| e.path().to_path_buf()),
+        main.join("dest/a.txt")
+    );
+    saved(&a, &mut cx);
+    assert!(!main.join("src/a.txt").exists());
+    assert_eq!(
+        fs::read_to_string(main.join("dest/a.txt")).unwrap(),
+        "typed\n"
+    );
+
+    // Renamed.
+    let b = open_dirty("alias/b.txt", &mut cx);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        let action = NameAction::Rename("src/b.txt".into());
+        w.apply_name(main.clone(), action, "src/c.txt".into(), window, cx)
+    });
+    wait_for(&mut cx, "b.txt to be renamed", |cx| {
+        main.join("src/c.txt").exists() && b.read_with(cx, |e, _| e.can_move())
+    });
+    assert_eq!(
+        b.read_with(&cx, |e, _| e.path().to_path_buf()),
+        main.join("src/c.txt")
+    );
+    saved(&b, &mut cx);
+    assert!(!main.join("src/b.txt").exists());
+
+    // The link moves; what it points to stays, and so does its tab.
+    workspace.update(&mut cx, |w, cx| {
+        w.move_files(main.clone(), vec!["alias".into()], "dest".into(), cx)
+    });
+    wait_for(&mut cx, "the link to move", |_| {
+        fs::symlink_metadata(main.join("dest/alias")).is_ok()
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        b.read_with(&cx, |e, _| e.path().to_path_buf()),
+        main.join("src/c.txt")
+    );
+}
+
 #[gpui::test]
 async fn history_shows_a_page_at_a_time_and_follows_commits(cx: &mut TestAppContext) {
     let (dir, root) = repo();

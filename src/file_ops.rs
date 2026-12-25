@@ -11,10 +11,11 @@
 //!   macOS's and Windows' do by default.
 //! - Files dragged into a folder are renamed into it one by one
 //!   ([`move_into`]), after a look that every name is free. If one fails
-//!   anyway, those before it go back.
+//!   anyway, those before it go back. The folder is never made for them.
 //! - Delete moves to the Trash (the Recycle Bin on Windows) through the
 //!   `trash` crate, so it can be undone there.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -70,10 +71,31 @@ pub fn create_folder(root: &Path, path: &Path) -> Result<()> {
     fs::create_dir(target).map_err(|error| made(error, path))
 }
 
+/// Something moved within a worktree, for its tabs to follow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Renamed {
+    /// Where it was and is, relative to the worktree.
+    pub from: PathBuf,
+    pub to: PathBuf,
+    /// Where it was, in full, with links in the folders above it resolved.
+    /// If it's a link itself, this is the link, not what it points to.
+    pub real_from: PathBuf,
+}
+
 /// Renames `from` to `to`, both in `root`, making the folders `to` needs.
-pub fn rename(root: &Path, from: &Path, to: &Path) -> Result<()> {
+pub fn rename(root: &Path, from: &Path, to: &Path) -> Result<Renamed> {
+    rename_entry(root, from, to, true)
+}
+
+/// [`rename`], making the folders `to` needs only if asked.
+fn rename_entry(root: &Path, from: &Path, to: &Path, make_folders: bool) -> Result<Renamed> {
+    let renamed = |real_from: PathBuf| Renamed {
+        from: from.to_path_buf(),
+        to: to.to_path_buf(),
+        real_from,
+    };
     if from == to {
-        return Ok(());
+        return Ok(renamed(root.join(from)));
     }
     if to.starts_with(from) {
         bail!("A folder can't go inside itself.");
@@ -85,16 +107,21 @@ pub fn rename(root: &Path, from: &Path, to: &Path) -> Result<()> {
     }
     fs::symlink_metadata(&full_from)
         .with_context(|| format!("{} isn't there anymore", show(from)))?;
-    make_parents(&full_to)?;
-    let renamed = if case_only_rename(&full_from, &full_to) {
+    if make_folders {
+        make_parents(&full_to)?;
+    } else if !full_to.parent().is_some_and(Path::is_dir) {
+        let folder = to.parent().unwrap_or(Path::new(""));
+        bail!("{} isn't there anymore.", show(folder));
+    }
+    let done = if case_only_rename(&full_from, &full_to) {
         // Only the case changes, so to the disk the name is taken, by
         // this very file.
         fs::rename(&full_from, &full_to).map_err(Failure::Io)
     } else {
         crate::copy::rename_new(&full_from, &full_to)
     };
-    match renamed {
-        Ok(()) => Ok(()),
+    match done {
+        Ok(()) => Ok(renamed(full_from)),
         Err(Failure::Taken) => bail!("{} already exists.", show(to)),
         Err(Failure::Io(error)) => {
             Err(error).with_context(|| format!("couldn't rename {}", show(from)))
@@ -105,16 +132,20 @@ pub fn rename(root: &Path, from: &Path, to: &Path) -> Result<()> {
 /// What [`move_into`] did.
 #[derive(Debug, Default)]
 pub struct Moved {
-    /// What's in its new place, from where to where.
-    pub moved: Vec<(PathBuf, PathBuf)>,
+    /// What's in its new place.
+    pub moved: Vec<Renamed>,
     pub error: Option<anyhow::Error>,
 }
 
 /// Moves `paths` into `folder`, which has to be there, all in `root`; an
 /// empty `folder` is `root` itself. It's all of them or none: every name is
 /// looked at before anything is touched, and if one still can't be moved,
-/// those before it are put back. Only if that fails too do some stay moved,
-/// and the error names them.
+/// those before it are put back. One that can't be, or that something else
+/// has replaced or removed since, is left as it is, and the error names it.
+///
+/// Nothing is ever overwritten, whatever other programs do meanwhile. But
+/// no system can check a file and rename it in one step, so one replaced
+/// in the moment between the two is taken back in place of what was moved.
 pub fn move_into(root: &Path, paths: &[PathBuf], folder: &Path) -> Moved {
     let moves = match plan_moves(root, paths, folder) {
         Ok(moves) => moves,
@@ -125,7 +156,7 @@ pub fn move_into(root: &Path, paths: &[PathBuf], folder: &Path) -> Moved {
             };
         }
     };
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut moved: Vec<(Renamed, Option<Identity>)> = Vec::new();
     for (from, to) in moves {
         #[cfg(test)]
         if let Some(meddle) =
@@ -133,17 +164,25 @@ pub fn move_into(root: &Path, paths: &[PathBuf], folder: &Path) -> Moved {
         {
             (meddle.1)();
         }
-        let Err(error) = rename(root, &from, &to) else {
-            moved.push((from, to));
-            continue;
+        // Read before the move: if it's replaced in between, it only looks
+        // like something else's afterwards, and is left alone.
+        let identity = Identity::of(&root.join(&from));
+        let error = match rename_entry(root, &from, &to, false) {
+            Ok(renamed) => {
+                moved.push((renamed, identity));
+                continue;
+            }
+            Err(error) => error,
         };
-        // Back where they were, unless something has taken the name since:
-        // nothing is overwritten on the way back either.
-        moved.retain(|(from, to)| rename(root, to, from).is_err());
+        moved.retain(|(done, identity)| {
+            let ours = identity.is_some() && Identity::of(&root.join(&done.to)) == *identity;
+            !ours || rename_entry(root, &done.to, &done.from, false).is_err()
+        });
+        let moved: Vec<Renamed> = moved.into_iter().map(|(done, _)| done).collect();
         let error = if moved.is_empty() {
             error.context("Nothing was moved")
         } else {
-            let names: Vec<String> = moved.iter().map(|(_, to)| show(to)).collect();
+            let names: Vec<String> = moved.iter().map(|done| show(&done.to)).collect();
             error.context(format!(
                 "Only some were moved, and couldn't be put back ({})",
                 names.join(", ")
@@ -154,7 +193,41 @@ pub fn move_into(root: &Path, paths: &[PathBuf], folder: &Path) -> Moved {
             error: Some(error),
         };
     }
-    Moved { moved, error: None }
+    Moved {
+        moved: moved.into_iter().map(|(done, _)| done).collect(),
+        error: None,
+    }
+}
+
+/// Tells whether what's at a path is still what was moved there. A rename
+/// keeps all of this. Where it can't tell, as on the few disks that number
+/// a file anew when it's moved or even looked at, it says no.
+#[derive(Debug, PartialEq, Eq)]
+struct Identity {
+    #[cfg(unix)]
+    inode: (u64, u64),
+    #[cfg(not(unix))]
+    written: (u64, SystemTime, SystemTime),
+}
+
+impl Identity {
+    /// Of the entry itself, if it's a link.
+    fn of(full: &Path) -> Option<Self> {
+        let info = fs::symlink_metadata(full).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Some(Self {
+                inode: (info.dev(), info.ino()),
+            })
+        }
+        // A file number needs an open handle on Windows. These change if
+        // it's written to as well, which then only leaves it where it is.
+        #[cfg(not(unix))]
+        Some(Self {
+            written: (info.len(), info.modified().ok()?, info.created().ok()?),
+        })
+    }
 }
 
 /// The renames that move `paths` into `folder`, or why not, with nothing
@@ -165,10 +238,12 @@ fn plan_moves(root: &Path, paths: &[PathBuf], folder: &Path) -> Result<Vec<(Path
     if !into.is_dir() {
         bail!("{} isn't there anymore.", show(folder));
     }
+    let all: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
     let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut names = HashSet::new();
     let mut taken = Vec::new();
     for from in paths {
-        if paths.iter().any(|p| p != from && from.starts_with(p)) {
+        if from.ancestors().skip(1).any(|above| all.contains(above)) {
             continue;
         }
         let full = crate::paths::worktree_entry(root, from)?;
@@ -182,14 +257,12 @@ fn plan_moves(root: &Path, paths: &[PathBuf], folder: &Path) -> Result<Vec<(Path
         if folder.starts_with(from) || into.starts_with(&full) {
             bail!("{} can't go inside itself.", show(from));
         }
-        let to = folder.join(name);
-        let two_alike = moves.iter().any(|(_, other)| *other == to);
         // Anything but "not there" counts as taken: it can't be told free.
         let free = matches!(
             fs::symlink_metadata(into.join(name)),
             Err(error) if error.kind() == io::ErrorKind::NotFound
         );
-        if two_alike {
+        if !names.insert(name) {
             bail!(
                 "Nothing was moved: two of them are called {}.",
                 name.to_string_lossy()
@@ -198,7 +271,7 @@ fn plan_moves(root: &Path, paths: &[PathBuf], folder: &Path) -> Result<Vec<(Path
         if !free {
             taken.push(name.to_string_lossy().into_owned());
         }
-        moves.push((from.clone(), to));
+        moves.push((from.clone(), folder.join(name)));
     }
     if !taken.is_empty() {
         let place = if folder.as_os_str().is_empty() {
@@ -707,7 +780,7 @@ mod tests {
     fn moves(root: &Path, paths: &[&str], folder: &str) -> (Vec<String>, String) {
         let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
         let done = move_into(root, &paths, Path::new(folder));
-        let to = done.moved.iter().map(|(_, to)| to.display().to_string());
+        let to = done.moved.iter().map(|done| done.to.display().to_string());
         let error = done.error.map(|e| format!("{e:#}")).unwrap_or_default();
         (to.map(|to| to.replace('\\', "/")).collect(), error)
     }
@@ -815,6 +888,56 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("into/a")).unwrap(), "a");
         assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "agent");
         assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "b");
+    }
+
+    #[test]
+    fn a_move_puts_back_only_what_it_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::create_dir(root.join("into")).unwrap();
+        for file in ["a", "b"] {
+            fs::write(root.join(file), file).unwrap();
+        }
+        // After a has moved, an agent moves it on and writes its own there,
+        // and takes b's name, so b fails.
+        let meddle = root.clone();
+        BEFORE_MOVE.set(Some((
+            "b",
+            Box::new(move || {
+                fs::rename(meddle.join("into/a"), meddle.join("kept")).unwrap();
+                fs::write(meddle.join("into/a"), "agent's own").unwrap();
+                fs::write(meddle.join("into/b"), "agent").unwrap();
+            }),
+        )));
+        let (moved, error) = moves(&root, &["a", "b"], "into");
+        assert_eq!(moved, ["into/a"]);
+        assert!(!error.contains("Nothing was moved"), "{error}");
+        assert!(error.contains("into/a"), "{error}");
+        assert_eq!(names(&root), ["b", "into", "kept"]);
+        let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+        assert_eq!(
+            [read("into/a"), read("kept"), read("b")],
+            ["agent's own", "a", "b"]
+        );
+    }
+
+    #[test]
+    fn a_move_never_makes_the_folder_it_goes_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::create_dir(root.join("into")).unwrap();
+        fs::write(root.join("a"), "a").unwrap();
+        let meddle = root.clone();
+        BEFORE_MOVE.set(Some((
+            "a",
+            Box::new(move || fs::rename(meddle.join("into"), meddle.join("elsewhere")).unwrap()),
+        )));
+        let (moved, error) = moves(&root, &["a"], "into");
+        assert!(moved.is_empty());
+        assert!(error.starts_with("Nothing was moved"), "{error}");
+        assert!(error.contains("into isn't there anymore"), "{error}");
+        assert_eq!(names(&root), ["a", "elsewhere"]);
+        assert!(names(&root.join("elsewhere")).is_empty());
     }
 
     #[cfg(unix)]

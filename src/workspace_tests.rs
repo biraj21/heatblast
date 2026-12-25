@@ -1334,6 +1334,208 @@ async fn pictures_of_any_shape_stay_in_their_tab(cx: &mut TestAppContext) {
     }
 }
 
+/// The rendered view's text is selected with the mouse or Select All and
+/// copied, as on a web page, and only by a drag that starts in it.
+#[gpui::test]
+async fn rendered_markdown_is_selected_and_copied(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::write(
+        root.join("notes.md"),
+        "```py\n    first()\n    second()\n```\n\n# Title\n\nFirst paragraph.\n\n\
+         ```sh\ncargo run\n```\n\nLast one.\n",
+    )
+    .unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(main.clone(), window, cx);
+        w.open_file(&main, Path::new("notes.md"), window, cx);
+    });
+    let notes = workspace.read_with(&cx, |w, _| match w.sessions[&main].active_item() {
+        Some(Item::Editor(editor)) => editor.clone(),
+        _ => panic!("notes.md should open in a tab"),
+    });
+    wait_for(&mut cx, "the text", |cx| {
+        notes.read_with(cx, |e, cx| e.text(cx)).is_some()
+    });
+    notes.update_in(&mut cx, |e, window, cx| {
+        e.toggle_preview(&crate::editor::TogglePreview, window, cx)
+    });
+    wait_for(&mut cx, "the preview", |cx| {
+        cx.debug_bounds("markdown-preview").is_some()
+    });
+
+    let none = gpui::Modifiers::none();
+    let bounds = cx.debug_bounds("markdown-preview").unwrap();
+    let inside = bounds.origin + gpui::point(px(2.), px(2.));
+    let end = bounds.bottom_right() - gpui::point(px(40.), px(4.));
+    let drag = |from, cx: &mut VisualTestContext| {
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        // Over the text on the way, as a hand's drag goes.
+        for y in (0..200).step_by(6) {
+            let over = bounds.origin + gpui::point(px(50.), px(y as f32));
+            cx.simulate_mouse_move(over, MouseButton::Left, none);
+        }
+        cx.simulate_mouse_move(end, MouseButton::Left, none);
+        cx.simulate_mouse_up(end, MouseButton::Left, none);
+        cx.run_until_parked();
+    };
+    let (all, copy) = if cfg!(target_os = "macos") {
+        ("cmd-a", "cmd-c")
+    } else {
+        ("ctrl-a", "ctrl-c")
+    };
+    let copied = |cx: &mut VisualTestContext| {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+    };
+
+    // From the keyboard as soon as it's shown, with nothing clicked, and
+    // again on coming back to its tab or from a dialog. Code keeps its
+    // indentation.
+    let copies_all = |when: &str, cx: &mut VisualTestContext| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("old".into()));
+        cx.simulate_keystrokes(all);
+        cx.simulate_keystrokes(copy);
+        let text = copied(cx);
+        assert!(
+            text.starts_with("    first()\n    second()\n") && text.ends_with("Last one."),
+            "{when}: {text:?}"
+        );
+    };
+    copies_all("opened", &mut cx);
+    cx.dispatch_action(NewTerminal);
+    cx.run_until_parked();
+    cx.dispatch_action(PreviousTab);
+    cx.run_until_parked();
+    copies_all("back to its tab", &mut cx);
+    cx.simulate_click(inside, none);
+    cx.dispatch_action(NewWorktree);
+    cx.run_until_parked();
+    // Nor does a drag in the dialog over it select it.
+    drag(bounds.center(), &mut cx);
+    let selected = |cx: &mut VisualTestContext| cx.update(gpui_base::TextSelection::selected_text);
+    assert_eq!(selected(&mut cx).trim(), "");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    copies_all("back from a dialog", &mut cx);
+
+    // From outside, such as a sidebar's edge, nothing is selected.
+    drag(bounds.origin - gpui::point(px(20.), px(-60.)), &mut cx);
+    assert_eq!(selected(&mut cx).trim(), "");
+
+    // Across a heading, paragraphs and a code block.
+    drag(inside, &mut cx);
+    assert_ne!(selected(&mut cx).trim(), "");
+    cx.simulate_keystrokes(copy);
+    let text = copied(&mut cx);
+    for part in [
+        "    first()",
+        "Title",
+        "First paragraph.",
+        "cargo run",
+        "Last one.",
+    ] {
+        assert!(text.contains(part), "{part:?} isn't in {text:?}");
+    }
+
+    // The Edit menu's Copy, too.
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("old".into()));
+    cx.dispatch_action(gpui_component::input::Copy);
+    assert_eq!(copied(&mut cx), text);
+
+    // A click lets go of it.
+    cx.simulate_click(inside, none);
+    assert_eq!(selected(&mut cx).trim(), "");
+}
+
+/// The keyboard stays with what's shown as previews are left, come back to,
+/// renamed and turned back into text, and Copy takes only what's selected in
+/// the one on screen.
+#[gpui::test]
+async fn markdown_previews_keep_the_keyboard(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::write(root.join("a.md"), "Alpha\n").unwrap();
+    fs::write(root.join("b.md"), "Beta\n").unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    let preview = |name: &str, cx: &mut VisualTestContext| {
+        let editor = workspace.update_in(cx, |w, window, cx| {
+            w.select(main.clone(), window, cx);
+            w.open_file(&main, Path::new(name), window, cx);
+            match w.sessions[&main].active_item() {
+                Some(Item::Editor(editor)) => editor.clone(),
+                _ => panic!("{name} should open in a tab"),
+            }
+        });
+        wait_for(cx, "the text", |cx| {
+            editor.read_with(cx, |e, cx| e.text(cx)).is_some()
+        });
+        cx.dispatch_action(crate::editor::TogglePreview);
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |e, _| e.is_previewing()));
+        editor
+    };
+    let (all, copy) = if cfg!(target_os = "macos") {
+        ("cmd-a", "cmd-c")
+    } else {
+        ("ctrl-a", "ctrl-c")
+    };
+    let copied = |cx: &mut VisualTestContext| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("old".into()));
+        cx.simulate_keystrokes(copy);
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+    };
+
+    let a = preview("a.md", &mut cx);
+    let b = preview("b.md", &mut cx);
+    // One's selection isn't copied from the other.
+    cx.dispatch_action(PreviousTab);
+    cx.run_until_parked();
+    cx.simulate_keystrokes(all);
+    assert_eq!(copied(&mut cx), "Alpha");
+    cx.dispatch_action(NextTab);
+    cx.run_until_parked();
+    assert_eq!(copied(&mut cx), "old");
+    cx.simulate_keystrokes(all);
+    assert_eq!(copied(&mut cx), "Beta");
+
+    // Renamed to the other kind with a preview.
+    b.update(&mut cx, |e, cx| e.moved_to(root.join("b.svg"), cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let focus = b.read(cx).focus_handle(cx);
+        assert!(focus.is_focused(window));
+    });
+    assert_eq!(copied(&mut cx), "old");
+
+    // Its text takes what's typed again, also once there's nothing to
+    // render.
+    cx.dispatch_action(crate::editor::TogglePreview);
+    cx.run_until_parked();
+    cx.simulate_input("x");
+    assert_eq!(b.read_with(&cx, |e, cx| e.text(cx)).unwrap(), "xBeta\n");
+    cx.dispatch_action(PreviousTab);
+    cx.run_until_parked();
+    a.update(&mut cx, |e, cx| e.moved_to(root.join("a.txt"), cx));
+    cx.run_until_parked();
+    cx.simulate_input("y");
+    assert_eq!(a.read_with(&cx, |e, cx| e.text(cx)).unwrap(), "yAlpha\n");
+}
+
 #[gpui::test]
 async fn images_show_and_markdown_previews(cx: &mut TestAppContext) {
     let (dir, root) = repo();

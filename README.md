@@ -4,6 +4,8 @@
 
 # Heatblast
 
+[![Release](https://img.shields.io/github/v/release/biraj21/heatblast)](https://github.com/biraj21/heatblast/releases/latest)
+
 A 🔥 dev environment for modern software engineering: one window for all your projects, Git worktrees and parallel coding agents.
 
 Editors like VS Code show one worktree at a time. Heatblast shows all of them, runs agents in them in parallel, and lets you review what they changed.

@@ -51,7 +51,7 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
         <div id="downloads" popover>
           <a href={download}>Mac (Apple silicon)</a>
         </div>
-        <a class="button secondary" href={repo}>
+        <a class="button secondary" href={repo} target="_blank">
           <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
             <path
               fill="currentColor"
@@ -97,7 +97,10 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
       </section>
     </main>
     <footer>
-      © 2026 <a href="https://biraj.wtf">Biraj</a>
+      © 2026{" "}
+      <a href="https://biraj.wtf" target="_blank">
+        Biraj
+      </a>
     </footer>
   </body>
 </html>

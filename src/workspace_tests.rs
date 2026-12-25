@@ -1348,23 +1348,29 @@ async fn system_shortcuts_are_passed_on_and_never_typed(cx: &mut TestAppContext)
         crate::system_keys::install(cx, move |_| passed.set(passed.get() + 1));
     });
     // As the platform sends a key: what isn't handled, it goes on to type.
-    let handled = |key: &'static str, system: bool, cx: &mut VisualTestContext| {
-        let mut keystroke = gpui::Keystroke::parse(key).unwrap();
+    // macOS and Windows type these keys' characters whatever `key_char` says,
+    // so here they have it too.
+    let press = |key: &'static str, system: bool, cx: &mut VisualTestContext| {
+        let mut keystroke = gpui::Keystroke::parse(key).unwrap().with_simulated_ime();
+        assert!(keystroke.key_char.is_some());
         keystroke.modifiers.function = system && cfg!(target_os = "macos");
         keystroke.modifiers.platform = system && !cfg!(target_os = "macos");
-        cx.update(|window, cx| window.dispatch_keystroke(keystroke, cx))
+        cx.update(|window, cx| window.dispatch_keystroke(keystroke, cx));
     };
-    let expect_passed_on = |what: &str, cx: &mut VisualTestContext| {
-        for key in ["e", "j", "shift-k"] {
+    // Types `qz`, with the system's keys between.
+    let type_around = |what: &str, cx: &mut VisualTestContext| {
+        press("q", false, cx);
+        for key in ["e", "j", "shift-k", "space"] {
             let before = passed.get();
-            assert!(handled(key, true, cx), "{key} in {what}");
+            press(key, true, cx);
             assert_eq!(passed.get(), before + 1, "{key} in {what}");
         }
+        press("z", false, cx);
     };
 
     cx.run_until_parked();
     cx.update(|window, cx| window.blur(cx));
-    expect_passed_on("nothing", &mut cx);
+    type_around("nothing", &mut cx);
 
     workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
     wait_for(&mut cx, "load", |cx| {
@@ -1379,9 +1385,20 @@ async fn system_shortcuts_are_passed_on_and_never_typed(cx: &mut TestAppContext)
         let Some(terminal) = selected_terminals(&workspace, cx).pop() else {
             return false;
         };
-        cx.update(|window, cx| terminal.read(cx).focus_handle(cx).is_focused(window))
+        !terminal
+            .read_with(cx, |t, _| t.screen_text())
+            .trim()
+            .is_empty()
+            && cx.update(|window, cx| terminal.read(cx).focus_handle(cx).is_focused(window))
     });
-    expect_passed_on("a terminal", &mut cx);
+    type_around("a terminal", &mut cx);
+    let terminal = selected_terminals(&workspace, &mut cx).pop().unwrap();
+    let mut screen = String::new();
+    wait_for(&mut cx, "the terminal's echo", |cx| {
+        screen = terminal.read_with(cx, |t, _| t.screen_text());
+        screen.contains("qz") || screen.contains("qe")
+    });
+    assert!(screen.contains("qz"), "{screen}");
 
     workspace.update_in(&mut cx, |w, window, cx| {
         w.open_file(&main, Path::new("a.txt"), window, cx);
@@ -1396,10 +1413,13 @@ async fn system_shortcuts_are_passed_on_and_never_typed(cx: &mut TestAppContext)
     let state = editor.read_with(&cx, |e, _| e.state().unwrap());
     cx.update(|window, cx| state.update(cx, |s, cx| s.focus(window, cx)));
     cx.run_until_parked();
-    expect_passed_on("the editor", &mut cx);
-    assert!(!editor.read_with(&cx, |e, _| e.is_dirty()));
+    type_around("the editor", &mut cx);
+    assert_eq!(
+        editor.read_with(&cx, |e, cx| e.text(cx)).as_deref(),
+        Some("qztext\n")
+    );
 
-    // One with a binding is Heatblast's, and plain keys are still typed.
+    // One with a binding is Heatblast's.
     let before = passed.get();
     let keys = if cfg!(target_os = "macos") {
         "fn-y"
@@ -1407,15 +1427,17 @@ async fn system_shortcuts_are_passed_on_and_never_typed(cx: &mut TestAppContext)
         "super-y"
     };
     cx.update(|_, cx| cx.bind_keys([gpui::KeyBinding::new(keys, Refresh, None)]));
-    assert!(handled("y", true, &mut cx));
-    assert!(handled("x", false, &mut cx));
+    press("y", true, &mut cx);
     assert_eq!(passed.get(), before);
 
     // A dialog's text field.
     cx.dispatch_action(NewWorktree);
     cx.run_until_parked();
-    assert!(workspace.read_with(&cx, |w, _| w.modal.is_some()));
-    expect_passed_on("a text field", &mut cx);
+    type_around("a text field", &mut cx);
+    workspace.read_with(&cx, |w, cx| match &w.modal {
+        Some(Modal::NewWorktree { input, .. }) => assert_eq!(input.read(cx).text(), "qz"),
+        _ => panic!("the dialog should be open"),
+    });
 }
 
 #[gpui::test]

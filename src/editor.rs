@@ -1873,6 +1873,59 @@ mod tests {
         }
     }
 
+    /// The editor finds the code inside Astro's markup by itself, apart from
+    /// the review's highlighter, from the same queries. In a Markdown file's
+    /// code fence it goes only as far as the markup.
+    #[gpui::test]
+    fn astro_is_coloured_in_the_editor(cx: &mut gpui::TestAppContext) {
+        cx.update(init);
+        let theme = cx.update(|cx| Theme::global(cx).highlight_theme.clone());
+        let astro = crate::highlight::tests::ASTRO;
+        for (language, text) in [
+            ("astro", astro.to_string()),
+            ("markdown", format!("```astro\n{astro}```\n")),
+        ] {
+            let mut highlighter = gpui_component::highlighter::SyntaxHighlighter::new(language);
+            assert!(highlighter.update(None, &Rope::from(text.as_str()), None));
+            let styles = highlighter.styles(&(0..text.len()), theme.as_ref());
+            let has = |piece: &str, name: &str| {
+                let look = highlight::CAPTURES
+                    .iter()
+                    .find(|capture| capture.name == name)
+                    .unwrap()
+                    .look;
+                let color = look.style().color.unwrap().to_rgb();
+                let at = text.find(piece).unwrap();
+                let (range, style) = styles
+                    .iter()
+                    .find(|(range, _)| range.contains(&at))
+                    .unwrap();
+                let shown = style.color.map(gpui::Hsla::to_rgb);
+                assert!(
+                    shown.is_some_and(|c| (c.r - color.r).abs() < 0.01
+                        && (c.g - color.g).abs() < 0.01
+                        && (c.b - color.b).abs() < 0.01),
+                    "{piece:?} isn't {name} in {language}: {range:?} is {shown:?}"
+                );
+            };
+            has("<!-- a note", "comment");
+            has("Card title", "constructor");
+            has("title=", "attribute");
+            has("li class", "tag");
+            has("br>", "tag");
+            if language == "markdown" {
+                continue;
+            }
+            has("import", "keyword");
+            has("\"wide\"", "string");
+            has("/* a comment */", "comment");
+            has("await", "keyword");
+            has("\"none\"", "string");
+            has("number", "type");
+            has("color", "property");
+        }
+    }
+
     #[test]
     fn files_are_written_back_as_they_were() {
         for bytes in [

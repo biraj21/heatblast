@@ -2780,6 +2780,7 @@ dependencies = [
  "tempfile",
  "trash",
  "tree-sitter",
+ "tree-sitter-astro",
  "tree-sitter-bash",
  "tree-sitter-css",
  "tree-sitter-go",
@@ -6515,6 +6516,14 @@ dependencies = [
  "cc",
  "regex",
  "streaming-iterator",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-astro"
+version = "0.1.1"
+dependencies = [
+ "cc",
  "tree-sitter-language",
 ]
 

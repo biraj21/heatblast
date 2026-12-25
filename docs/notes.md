@@ -298,7 +298,7 @@ where `zcc` is a script running `zig cc -target x86_64-linux-gnu "$@"` without c
 
 ### CI
 
-`.github/workflows/ci.yml` runs on every push to `main` that changes what the app is built from (`src`, `assets`, Cargo's files), so not for docs or scripts: formatting and Clippy in one job, the tests in another, side by side on GitHub's `macos-26-intel` Macs, which are free for public repositories. Its Apple silicon ones are too, but there aren't enough of them: up to 24 December 2026, 5 of 11 runs failed because a job got no Mac within 15 minutes. So the tests run on Intel there, and on Apple silicon only on our own Macs. Clippy checks the Apple silicon build, which is the one released. What keeps it fast:
+`.github/workflows/ci.yml` runs on every push to `main` that changes what the app is built from (`src`, `assets`, Cargo's files), so not for docs or scripts: formatting and Clippy in one job, the tests in another, side by side on GitHub's `macos-26` Macs, which are free for public repositories. There aren't always enough of them: up to 24 December 2026, 5 of 11 runs failed because a job got no Mac within 15 minutes, and had to be run again. Its Intel ones (`macos-26-intel`) are easier to get, but took 7.5 minutes where these take 2, and releases are only for Apple silicon. What keeps it fast:
 
 - **Only Heatblast itself is compiled.** `rust-cache` keeps the compiled dependencies, until `Cargo.lock`, `Cargo.toml` or Rust changes. They're saved even if a test fails. On an M-series Mac with three jobs, that takes the tests' build from about 60 seconds to 12. It has to be 2.9.3 or later: older ones don't know Cargo's new `target` layout and throw away many of the dependencies.
 - **No debug info, no incremental files.** Less to compile, link and cache.

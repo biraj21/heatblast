@@ -27,14 +27,14 @@ env:
   # Only helps when the last build is still there.
   CARGO_INCREMENTAL: "0"
 
-# On Intel, as GitHub is often short of Apple silicon Macs, and cancels a job
-# that hasn't got one in 15 minutes.
+# If GitHub has no Mac free, it cancels the job after 15 minutes, and "Re-run
+# failed jobs" tries again.
 #
 # Side by side, each with a cache of its own: Clippy only checks the
 # dependencies, and the tests need them compiled.
 jobs:
   lint:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,13 +47,10 @@ jobs:
           cache-on-failure: true
       # `runtime_shaders`, so it doesn't need the Metal Toolchain, which
       # GitHub's Macs don't always have.
-      # For Apple silicon, as releases are, though this Mac is Intel.
-      - run: |
-          rustup target add aarch64-apple-darwin
-          cargo clippy --locked --all-targets --features runtime_shaders --target aarch64-apple-darwin -- -D warnings
+      - run: cargo clippy --locked --all-targets --features runtime_shaders -- -D warnings
 
   test:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -71,7 +68,7 @@ jobs:
           # One per core. (`.cargo/config.toml` has two, to spare a Mac
           # that's being used.) Set here, not above, as it would otherwise
           # be part of the cache's key.
-          RUST_TEST_THREADS: "4"
+          RUST_TEST_THREADS: "3"
           # A Mac's usual shell. GitHub's Macs have bash 3.2, which never says
           # when it's ready to be typed in, as some tests wait for.
           SHELL: /bin/zsh

@@ -48,7 +48,7 @@ notarize() {
 if [[ -z ${HEATBLAST_BINARY:-} ]]; then
     # Not left to bundle-macos.sh, which does without the Metal Toolchain: a
     # release fails instead, so it never compiles its shaders as it opens. The
-    # target is named as GitHub builds this on an Intel Mac.
+    # target is named so it's for Apple silicon whatever Mac builds it.
     cargo build --locked --release --target aarch64-apple-darwin
     export HEATBLAST_BINARY=target/aarch64-apple-darwin/release/heatblast
 fi

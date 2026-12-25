@@ -18,8 +18,9 @@ env:
 
 jobs:
   macos:
-    # Intel, as in ci.yml, though what it builds is for Apple silicon.
-    runs-on: macos-26-intel
+    # If GitHub has no Mac free, it cancels the job after 15 minutes, and
+    # "Re-run failed jobs" tries again.
+    runs-on: macos-26
     # The tests, a build with fat LTO, then two waits for Apple.
     timeout-minutes: 120
     permissions:
@@ -63,10 +64,16 @@ jobs:
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
-          RUST_TEST_THREADS: "4"
+          RUST_TEST_THREADS: "3"
           SHELL: /bin/zsh
 
-      # No cache, unlike CI: what's given to others is built from scratch.
+      # The compiled dependencies, about half the build. Only runs on main save
+      # them, as a tag can use main's cache but not another tag's. So a trial
+      # run before a release makes the release quicker too.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       # The signing key only arrives once the build is done.
       - name: Get the Metal Toolchain
         run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain

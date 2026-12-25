@@ -34,6 +34,7 @@ mod safe_write;
 mod saved_terminals;
 mod scm;
 mod shared_files;
+mod system_keys;
 mod terminal;
 mod text;
 mod text_input;
@@ -250,6 +251,7 @@ fn main() {
         .run(|cx: &mut App| {
             init(cx);
             cx.set_menus(menus());
+            system_keys::install(cx, system_keys::to_menu_bar);
             // With no window focused, menu items still need somewhere to go.
             cx.on_action(|_: &Quit, cx| quit_from_anywhere(cx));
             cx.on_action(|_: &Hide, cx| cx.hide());

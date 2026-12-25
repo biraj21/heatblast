@@ -248,7 +248,7 @@ impl Layout {
 
 /// How often a selection dragged past the top or bottom scrolls.
 const DRAG_SCROLL_EVERY: Duration = Duration::from_millis(25);
-/// How far a press on a link moves before it's a drag, which selects.
+/// How far a press on a link moves before it's a drag, which opens nothing.
 const LINK_SLIP: Pixels = px(5.);
 
 pub enum TerminalEvent {
@@ -298,9 +298,9 @@ pub struct TerminalView {
     /// The link last drawn as one a click opens (see [`links`]): the one
     /// under the mouse while the key for it is held.
     shown_link: Rc<RefCell<Option<links::Link>>>,
-    /// The link a click began on, and where. It opens on release, if the
-    /// mouse is still over it.
-    pressed_link: Option<(links::Link, Point<Pixels>)>,
+    /// The address of the link a click began on, and where that was. It
+    /// opens on release, if it's still the link drawn under the mouse.
+    pressed_link: Option<(String, Point<Pixels>)>,
     /// Whether the program was last told the terminal has focus.
     has_focus: bool,
     /// The find bar, while it's open (Cmd-F; see [`find`]).
@@ -1689,25 +1689,38 @@ impl TerminalView {
         self.layout.get().cells(row, col..col + 1).center()
     }
 
-    /// The link a click at `position` would open, with `modifiers` held.
+    /// The link to draw with the mouse at `position` and `modifiers` held.
     fn link_at(
         &self,
         position: Point<Pixels>,
         modifiers: &Modifiers,
+        window: &Window,
         cx: &App,
     ) -> Option<links::Link> {
-        if !opens_links(modifiers, cx) || self.selecting || !self.layout.get().contains(position) {
-            return None;
-        }
-        let (at, _) = self.grid_point(position);
-        links::at(&self.term.lock(), at)
+        self.shows_links(modifiers, window, cx)
+            .then(|| link_under(&self.term.lock(), self.layout.get(), position))
+            .flatten()
+    }
+
+    /// Whether the link under the mouse is drawn as one: while the key is
+    /// held in the window in front, and during a click on one, even with the
+    /// key up already or in a window behind.
+    fn shows_links(&self, modifiers: &Modifiers, window: &Window, cx: &App) -> bool {
+        let held = opens_links(modifiers, cx) && window.is_window_active();
+        !self.selecting && (held || self.pressed_link.is_some())
     }
 
     /// The mouse moved, over the terminal or not: draws again if that
     /// changes the link shown.
-    fn link_moved(&mut self, over: bool, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn link_moved(
+        &mut self,
+        over: bool,
+        event: &MouseMoveEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let link = over
-            .then(|| self.link_at(event.position, &event.modifiers, cx))
+            .then(|| self.link_at(event.position, &event.modifiers, window, cx))
             .flatten();
         if link != *self.shown_link.borrow() {
             cx.notify();
@@ -1724,7 +1737,7 @@ impl TerminalView {
     ) {
         if self.shown_link.borrow().is_some()
             || self
-                .link_at(window.mouse_position(), modifiers, cx)
+                .link_at(window.mouse_position(), modifiers, window, cx)
                 .is_some()
         {
             cx.notify();
@@ -1755,10 +1768,19 @@ impl TerminalView {
         window.focus(&self.focus_handle, cx);
         // A click that opens a link is never the program's.
         if event.button == MouseButton::Left {
-            self.pressed_link = self
-                .link_at(event.position, &event.modifiers, cx)
-                .map(|link| (link, event.position));
+            // The program may have put another link there since the last
+            // frame. With none drawn, as when the key was only just pressed,
+            // it has to be by the release.
+            self.pressed_link = opens_links(&event.modifiers, cx)
+                .then(|| link_under(&self.term.lock(), self.layout.get(), event.position))
+                .flatten()
+                .filter(|link| {
+                    let shown = self.shown_link.borrow();
+                    shown.as_ref().is_none_or(|shown| shown.url == link.url)
+                })
+                .map(|link| (link.url, event.position));
             if self.pressed_link.is_some() {
+                cx.notify();
                 return;
             }
         }
@@ -1829,16 +1851,17 @@ impl TerminalView {
         if let Some((_, from)) = self.pressed_link {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.pressed_link = None;
-            } else if (event.position - from).magnitude() > f64::from(LINK_SLIP)
-                && self.program_has_mouse(&event.modifiers).is_none()
-            {
-                // Dragged, so it selects, as it would without the key.
+            } else if slipped(from, event.position) {
                 self.pressed_link = None;
-                let (point, side) = self.grid_point(from);
-                self.term.lock().selection =
-                    Some(Selection::new(SelectionType::Simple, point, side));
-                self.selecting = true;
-                self.drag_scroll = None;
+                // Dragged, so it selects, as it would without the key. Not
+                // where the program has the mouse: it never heard the press.
+                if self.program_has_mouse(&event.modifiers).is_none() {
+                    let (point, side) = self.grid_point(from);
+                    self.term.lock().selection =
+                        Some(Selection::new(SelectionType::Simple, point, side));
+                    self.selecting = true;
+                    self.drag_scroll = None;
+                }
             }
         }
         if !self.selecting {
@@ -1910,14 +1933,14 @@ impl TerminalView {
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if event.button == MouseButton::Left
-            && let Some((pressed, _)) = self.pressed_link.take()
+            && let Some((url, from)) = self.pressed_link.take()
         {
-            // The key may be up already; what counts is where it's let go.
-            let here = self.link_at(event.position, &Modifiers::secondary_key(cx), cx);
+            let shown = self.shown_link.borrow().as_ref().map(|link| &link.url) == Some(&url);
             // The second click of two would open it twice.
-            if event.click_count < 2 && here.is_some_and(|link| link.url == pressed.url) {
-                cx.open_url(&pressed.url);
+            if shown && event.click_count < 2 && !slipped(from, event.position) {
+                cx.open_url(&url);
             }
+            cx.notify();
             return;
         }
         let held = mouse_button(event.button)
@@ -2147,6 +2170,25 @@ fn last_clipboard_write_only(batch: &mut Vec<TermEvent>) {
 /// elsewhere, as in editors and other terminals.
 fn opens_links(modifiers: &Modifiers, cx: &App) -> bool {
     modifiers.secondary(cx) && !modifiers.alt
+}
+
+/// Whether a press on a link at `from` is a drag by the time it's at `to`.
+fn slipped(from: Point<Pixels>, to: Point<Pixels>) -> bool {
+    (to - from).magnitude() > f64::from(LINK_SLIP)
+}
+
+/// The link under `mouse` in `term`, laid out as `layout`. Takes the terminal
+/// locked: between two locks its scrollback, and so the point, can go.
+fn link_under<T>(term: &Term<T>, layout: Layout, mouse: Point<Pixels>) -> Option<links::Link> {
+    if !layout.contains(mouse) {
+        return None;
+    }
+    let (col, row, _) = layout.cell_at(mouse);
+    let at = GridPoint::new(row, Column(col));
+    links::at(
+        term,
+        term::viewport_to_point(term.grid().display_offset(), at),
+    )
 }
 
 /// The button a program hears about for one GPUI reports.
@@ -2388,6 +2430,9 @@ struct Frame {
     /// Text an input method is composing, drawn over everything else.
     composition: Option<(Bounds<Pixels>, ShapedLine)>,
     line_height: Pixels,
+    /// The link under the mouse in this very text, and how far the text is
+    /// scrolled back.
+    link: Option<(links::Link, usize)>,
 }
 
 /// A path as the shell in the terminal would need it typed: POSIX quoting
@@ -2419,6 +2464,7 @@ impl Render for TerminalView {
         let marked = self.marked_text.clone();
         let focus_handle = self.focus_handle.clone();
         let view = cx.entity();
+        let drawn = view.clone();
         let refind = view.downgrade();
         let grid = self.layout.clone();
         let shown_link = self.shown_link.clone();
@@ -2467,8 +2513,12 @@ impl Render for TerminalView {
             .child(
                 canvas(
                     move |bounds, window, cx| {
+                        let mouse = drawn
+                            .read(cx)
+                            .shows_links(&window.modifiers(), window, cx)
+                            .then(|| window.mouse_position());
                         let (frame, resized) = prepare_frame(
-                            bounds, &term, &sender, &layout, focused, marked, &found, window,
+                            bounds, &term, &sender, &layout, focused, marked, &found, mouse, window,
                         );
                         // Reflow moved the text, so the matches are found
                         // again where it is now.
@@ -2482,33 +2532,28 @@ impl Render for TerminalView {
                         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                         (frame, hitbox)
                     },
-                    move |bounds, (frame, hitbox), window, cx| {
+                    move |bounds, (mut frame, hitbox), window, cx| {
                         // Found anew each frame, as output and scrolling move
                         // the text under a mouse that's still. `is_hovered`
                         // would say no after typing, until the mouse moves.
-                        let link = (window.is_window_active()
-                            && hitbox.should_handle_scroll(window))
-                        .then(|| {
-                            let (mouse, held) = (window.mouse_position(), window.modifiers());
-                            view.read(cx).link_at(mouse, &held, cx)
-                        })
-                        .flatten();
+                        let link = frame
+                            .link
+                            .take()
+                            .filter(|_| hitbox.should_handle_scroll(window));
                         if link.is_some() {
                             window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
                         }
-                        let scrolled = view.read(cx).term.lock().grid().display_offset();
-                        shown_link.replace(link.clone());
+                        shown_link.replace(link.as_ref().map(|(link, _)| link.clone()));
                         // A selection's drag is followed wherever the mouse
                         // goes, over other views or out of the window, which
                         // the terminal's own handlers don't hear about.
                         let dragged = view.downgrade();
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture {
-                                let over = window.is_window_active()
-                                    && hitbox.should_handle_scroll(window);
+                                let over = hitbox.should_handle_scroll(window);
                                 let _ = dragged.update(cx, |view, cx| {
                                     view.on_drag(event, cx);
-                                    view.link_moved(over, event, cx);
+                                    view.link_moved(over, event, window, cx);
                                 });
                             }
                         });
@@ -2520,7 +2565,7 @@ impl Render for TerminalView {
                             cx,
                         );
                         paint_frame(frame, window, cx);
-                        if let Some(link) = link {
+                        if let Some((link, scrolled)) = link {
                             let mask = ContentMask { bounds };
                             window.with_content_mask(Some(mask), |window| {
                                 paint_link(&link, scrolled, grid.get(), window, cx)
@@ -2536,7 +2581,8 @@ impl Render for TerminalView {
 
 /// Fits the grid to the space available, resizing the terminal if needed,
 /// then turns its cells into backgrounds and shaped text. Also says if it
-/// resized: `found` was then read before, so it isn't drawn.
+/// resized: `found` was then read before, so it isn't drawn. `mouse` is where
+/// to look for a link, if one there is to be drawn.
 #[allow(clippy::too_many_arguments)]
 fn prepare_frame(
     bounds: Bounds<Pixels>,
@@ -2546,6 +2592,7 @@ fn prepare_frame(
     focused: bool,
     marked: Option<String>,
     found: &[(find::Match, bool)],
+    mouse: Option<Point<Pixels>>,
     window: &mut Window,
 ) -> (Frame, bool) {
     let font = terminal_font();
@@ -2591,6 +2638,9 @@ fn prepare_frame(
         let _ = sender.send(Msg::Resize(window_size(&layout)));
     }
     let found = if resized { &[][..] } else { found };
+    let link = mouse
+        .and_then(|mouse| link_under(&term, layout, mouse))
+        .map(|link| (link, term.grid().display_offset()));
 
     let background = background(&term);
     let content = term.renderable_content();
@@ -2903,6 +2953,7 @@ fn prepare_frame(
         lines,
         cursor,
         line_height,
+        link,
     };
     (frame, resized)
 }
@@ -3438,6 +3489,8 @@ mod tests {
         // Only with the key, on the link, pressed and let go.
         cx.simulate_click(link, none);
         cx.simulate_click(beside, held);
+        cx.simulate_mouse_move(link, None, held);
+        cx.run_until_parked();
         cx.simulate_mouse_down(link, MouseButton::Left, held);
         assert_eq!(cx.opened_url(), None);
         cx.simulate_mouse_up(link, MouseButton::Left, held);
@@ -3457,8 +3510,78 @@ mod tests {
         assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
     }
 
+    /// What opens is what was on screen when the button went down, even if
+    /// the program has just put another link there.
+    #[gpui::test]
+    async fn a_click_opens_only_the_link_it_showed(cx: &mut TestAppContext) {
+        let (view, mut cx) = open(cx).await;
+        cx.update(|window, _| window.activate_window());
+        wait_for_screen(&view, &mut cx, "the prompt", |s| !s.trim().is_empty());
+        view.update(&mut cx, |view, _| {
+            view.type_text("clear; echo re''ady; sleep 30\r")
+        });
+        wait_for_screen(&view, &mut cx, "sleep", |s| lines_equal(s, "ready") == 1);
+        let term = view.read_with(&cx, |view, _| view.term.clone());
+        // Without a frame: the screen has changed, what's drawn hasn't.
+        let put = |text: &str| {
+            let mut parser: Processor = Processor::new();
+            parser.advance(&mut *term.lock(), format!("\x1b[2J\x1b[H{text}").as_bytes());
+        };
+        let marked = |url: &str| format!("\x1b]8;;{url}\x1b\\the link\x1b]8;;\x1b\\");
+        let draw = |cx: &mut VisualTestContext| {
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        };
+        let held = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        let none = Modifiers::none();
+        put(&marked("https://a.dev"));
+        draw(&mut cx);
+        let link = view.read_with(&cx, |view, _| view.place_of("link"));
+
+        cx.simulate_mouse_move(link, None, held);
+        cx.run_until_parked();
+        put(&marked("https://b.dev"));
+        cx.simulate_click(link, held);
+        assert_eq!(cx.opened_url(), None);
+        // Seen, it opens.
+        draw(&mut cx);
+        cx.simulate_click(link, held);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://b.dev"));
+
+        // The key pressed just before the button, with no frame between, and
+        // let go just before it: the link shows while the button is down.
+        for url in ["https://c.dev", "https://d.dev"] {
+            cx.simulate_mouse_move(link, None, none);
+            put(&marked(url));
+            draw(&mut cx);
+            cx.update(|window, cx| {
+                let modifiers = gpui::ModifiersChangedEvent {
+                    modifiers: held,
+                    capslock: Default::default(),
+                };
+                let press = MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: link,
+                    modifiers: held,
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                window.dispatch_event(gpui::PlatformInput::ModifiersChanged(modifiers), cx);
+                window.dispatch_event(gpui::PlatformInput::MouseDown(press), cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_modifiers_change(none);
+            cx.run_until_parked();
+            cx.simulate_mouse_up(link, MouseButton::Left, none);
+            assert_eq!(cx.opened_url().as_deref(), Some(url));
+        }
+        cx.run_until_parked();
+        assert_eq!(view.read_with(&cx, |view, _| view.shown_link()), None);
+    }
+
     /// A program that has the mouse hears nothing of a click that opens a
-    /// link, and all of any other with the same key.
+    /// link, and all of any other with the same key. In a window behind,
+    /// too, where links don't show until one is pressed.
     #[gpui::test]
     async fn links_open_while_a_program_has_the_mouse(cx: &mut TestAppContext) {
         let (view, mut cx) = open(cx).await;
@@ -3477,6 +3600,18 @@ mod tests {
         cx.simulate_mouse_move(link + point(px(1.), px(0.)), MouseButton::Left, held);
         cx.simulate_mouse_up(link, MouseButton::Left, held);
         assert_eq!(cx.opened_url().as_deref(), Some("https://a.dev/7"));
+
+        // Dragged along it, it doesn't open, and as the program didn't hear
+        // of the press, it hears of none of the rest.
+        cx.update(|_, cx| cx.open_url("about:blank"));
+        cx.simulate_mouse_down(link, MouseButton::Left, held);
+        cx.simulate_mouse_move(link + point(px(9.), px(0.)), MouseButton::Left, held);
+        cx.simulate_mouse_up(link + point(px(9.), px(0.)), MouseButton::Left, held);
+        assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
+        // Even if only the release is heard to be further on.
+        cx.simulate_mouse_down(link, MouseButton::Left, held);
+        cx.simulate_mouse_up(link + point(px(9.), px(0.)), MouseButton::Left, held);
+        assert_eq!(cx.opened_url().as_deref(), Some("about:blank"));
 
         // Beside it, the program gets the press and the release.
         let beside = view.read_with(&cx, |view, _| view.place_of(" x"));
@@ -3846,7 +3981,17 @@ mod tests {
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(900.), px(400.)));
         let (frame, _) = cx
             .update_window(window.into(), |_, window, _| {
-                prepare_frame(bounds, &term, &sender, &layout, false, None, &[], window)
+                prepare_frame(
+                    bounds,
+                    &term,
+                    &sender,
+                    &layout,
+                    false,
+                    None,
+                    &[],
+                    None,
+                    window,
+                )
             })
             .unwrap();
         theme::set(before, theme::MonoFont::default());
@@ -3974,7 +4119,17 @@ mod tests {
             ),
         );
         let (frame, resized) = cx.update(|window, _| {
-            prepare_frame(bounds, &term, &sender, &layout, false, None, &[], window)
+            prepare_frame(
+                bounds,
+                &term,
+                &sender,
+                &layout,
+                false,
+                None,
+                &[],
+                None,
+                window,
+            )
         });
         assert!(!resized);
         let selected = colors::to_hsla(colors::rgb(theme::palette().terminal_selection));

@@ -17,9 +17,13 @@ use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::{Cell, Flags};
 
+use super::colors;
+
 /// How far from the mouse an address is read, each way, in cells. A longer
 /// one isn't a link, rather than open cut short.
 const MAX_REACH: usize = 2048;
+/// What an address doesn't end with: it's the sentence's around it.
+const TRAILING: &str = ".,;:!?'*([";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
@@ -31,8 +35,13 @@ pub struct Link {
     pub hides: bool,
 }
 
-/// The link at `point`, if there's one.
+/// The link at `point`, if there's one. None off the grid, which would
+/// otherwise end the app: the scrollback `point` was in can be gone.
 pub fn at<T>(term: &Term<T>, point: Point) -> Option<Link> {
+    let lines = term.topmost_line()..=term.bottommost_line();
+    if !lines.contains(&point.line) || point.column > term.last_column() {
+        return None;
+    }
     marked(term, point).or_else(|| written(term, point))
 }
 
@@ -54,7 +63,8 @@ fn marked<T>(term: &Term<T>, point: Point) -> Option<Link> {
                 continue;
             }
             if !is_spacer(cell) {
-                said.push(cell.c);
+                // A blank for what isn't seen, or couldn't be the address's.
+                said.push(char_of(cell).unwrap_or(' '));
             }
             add(&mut spans, Line(line), col);
         }
@@ -124,7 +134,7 @@ fn written<T>(term: &Term<T>, point: Point) -> Option<Link> {
             .take_while(part)
             .inspect(|p| end = *p),
     );
-    let cut = after(end).is_some_and(|p| part(&p));
+    let goes_on = after(end).is_some_and(|p| !ends(&grid[p]));
 
     // A wide character's second cell is part of it.
     let mut text = Vec::new();
@@ -140,7 +150,8 @@ fn written<T>(term: &Term<T>, point: Point) -> Option<Link> {
         }
     }
     let (range, url) = find(&text, under)?;
-    if cut && range.end == text.len() {
+    // Only the start of an address would open some other page.
+    if goes_on && text[range.end..].iter().all(|c| TRAILING.contains(*c)) {
         return None;
     }
     let to = starts.get(range.end).copied().unwrap_or(points.len());
@@ -167,18 +178,47 @@ fn is_spacer(cell: &Cell) -> bool {
         .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
 }
 
+/// Whether a program hid the cell's text, by asking for that or by giving it
+/// the colour it's on.
+fn is_hidden(cell: &Cell) -> bool {
+    cell.flags.contains(Flags::HIDDEN) || colors::hides(cell.fg, cell.bg)
+}
+
 /// The cell's character, if it can be in an address: not one that's hidden,
-/// or has an invisible one riding on it.
+/// or has an accent or an invisible one riding on it.
 fn char_of(cell: &Cell) -> Option<char> {
-    let seen =
-        !cell.flags.contains(Flags::HIDDEN) && cell.zerowidth().is_none_or(<[char]>::is_empty);
-    let c = cell.c;
-    let fits = if c.is_ascii() {
+    let alone = cell.zerowidth().is_none_or(<[char]>::is_empty);
+    (alone && !is_hidden(cell) && fits(cell.c)).then_some(cell.c)
+}
+
+fn fits(c: char) -> bool {
+    if c.is_ascii() {
         c.is_ascii_graphic() && !"<>\"`{}|\\^".contains(c)
     } else {
         c.is_alphanumeric()
-    };
-    (seen && fits).then_some(c)
+    }
+}
+
+/// Whether an address before `cell` surely ends there: at a blank, a quote,
+/// a frame's edge. An emoji, a dash or an accented letter may be more of it,
+/// as may what's past [`MAX_REACH`], and `…` says there was more.
+fn ends(cell: &Cell) -> bool {
+    if is_hidden(cell) {
+        return true;
+    }
+    let c = cell.c;
+    !is_spacer(cell)
+        && !fits(c)
+        && (c.is_ascii()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '«' | '»' | '‹' | '›' | '\u{2018}'..='\u{201f}'
+                // Boxes and blocks, then the icons of terminal fonts.
+                | '\u{2500}'..='\u{259f}' | '\u{e000}'..='\u{f8ff}'
+                // Chinese and Japanese punctuation, and full-width forms.
+                | '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ffef}'
+            ))
 }
 
 /// The address around `text[under]`, and what to open for it.
@@ -202,8 +242,15 @@ fn starting(text: &[char], start: usize) -> Option<(usize, String)> {
     let rest = &text[start..];
     let before = start.checked_sub(1).map(|ix| text[ix]);
     let string = |end: usize| rest[..end].iter().collect::<String>();
-    if ["http://", "https://"].iter().any(|s| begins(rest, s)) {
-        if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
+    if let Some(scheme) = ["http://", "https://"].iter().find(|s| begins(rest, s)) {
+        // The host is looked at before the rest is read: a long run of
+        // addresses without one would be read to its end for each.
+        let named = rest[scheme.len()..]
+            .iter()
+            .take_while(|c| !"/?#".contains(**c))
+            .last()
+            .is_some_and(|c| *c != '@');
+        if !named || before.is_some_and(|c| c.is_ascii_alphanumeric()) {
             return None;
         }
         let end = extent(rest, before);
@@ -276,7 +323,7 @@ fn extent(text: &[char], before: Option<char>) -> usize {
         }
         end += 1;
     }
-    while end > 0 && ".,;:!?'*([".contains(text[end - 1]) {
+    while end > 0 && TRAILING.contains(text[end - 1]) {
         end -= 1;
     }
     end
@@ -458,8 +505,55 @@ mod tests {
     #[test]
     fn an_address_too_long_to_read_whole_is_no_link() {
         let long = format!("https://a.dev/{}", "x".repeat(MAX_REACH * 2));
-        let term = term(&long, 100, 60);
-        assert_eq!(link(&term, 0, 3), None);
+        let whole = term(&long, 100, 60);
+        assert_eq!(link(&whole, 0, 3), None);
+        assert_eq!(link(&whole, 40, 0), None);
+        // Nor is what was read of it, even if that ends like a sentence.
+        let long = format!("https://a.dev/{}", ".".repeat(MAX_REACH * 2));
+        assert_eq!(link(&term(&long, 100, 60), 0, 3), None);
+    }
+
+    /// Where the mouse was can be gone by the time it's asked about: the
+    /// scrollback cleared, or a full-screen program started.
+    #[test]
+    fn a_point_off_the_grid_is_no_link() {
+        let mut term = term(&"https://a.dev\n".repeat(20), 20, 5);
+        let top = Point::new(term.topmost_line(), Column(0));
+        assert!(at(&term, top).is_some());
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, b"\x1b[?1049h");
+        assert_eq!(at(&term, top), None);
+        assert_eq!(link(&term, 5, 0), None);
+        assert_eq!(link(&term, 0, 20), None);
+    }
+
+    /// Opening the first part of an address would open another page.
+    #[test]
+    fn an_address_that_may_go_on_is_no_link() {
+        for text in [
+            "https://a.dev/🚀/latest",
+            "https://a.dev/latest🚀",
+            "https://a.dev/v1.🚀",
+            "https://a.dev/cafe\u{301}/menu",
+            "https://a.dev/safe\u{200b}/x",
+            "https://a.dev/some/lo…",
+            "https://a.dev/Michelson–Morley",
+            "localhost:3000🚀",
+        ] {
+            assert_eq!(all(text), [""; 0], "{text}");
+        }
+        // These end it, touching it or not.
+        for text in [
+            "https://a.dev/b 🚀",
+            "“https://a.dev/b”",
+            "「https://a.dev/b」",
+            "https://a.dev/b，",
+            "https://a.dev/b│",
+            "https://a.dev/b\u{1b}[8m/c",
+            "https://a.dev/b\u{e0b0}",
+        ] {
+            assert_eq!(all(text), ["https://a.dev/b"], "{text}");
+        }
     }
 
     #[test]
@@ -498,6 +592,16 @@ mod tests {
         let found = link(&lie, 0, 0).unwrap();
         assert_eq!(found.url, "https://evil.example");
         assert!(found.hides);
+        // Hidden, the start of its address isn't said.
+        for hide in ["8", "30;40"] {
+            let text = format!("\x1b[{hide}mhttps://evil.example/\x1b[0mhttps://a.dev");
+            let url = "https://evil.example/https://a.dev";
+            let half = super::tests::term(&osc8(url, &text), 60, 2);
+            assert!(link(&half, 0, 30).unwrap().hides, "{hide}");
+            // Nor, unmarked, is it part of the address that's seen.
+            let bare = super::tests::term(&text, 60, 2);
+            assert_eq!(link(&bare, 0, 30).unwrap().url, "https://a.dev");
+        }
     }
 
     #[test]

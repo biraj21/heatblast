@@ -455,8 +455,9 @@ fn programs_links() {
     h.type_raw(concat!(
         "clear; printf 'Local: http://localhost:3000/a/path/that/is/long/enough/to/wrap (ready)\\n",
         "\\e]8;;https://github.com/biraj21/heatblast/pull/7\\e\\\\PR 7\\e]8;;\\e\\\\ is open\\n",
-        "some output under it\\n\\n\\n\\n\\n",
-        "       \\e]8;;https://github.com.login.accounts.and.more.of.the.same.evil.example/a\\e\\\\github.com\\e]8;;\\e\\\\ x'; sleep 60\r",
+        "some output under it",
+        // Past the end, so on the last row, however many fit.
+        "\\e[99;8H\\e]8;;https://github.com.login.accounts.and.more.of.the.same.evil.example/a\\e\\\\github.com\\e]8;;\\e\\\\ x'; sleep 60\r",
     ));
     h.wait_for("the links", 10, |s| s.contains("github.com x"));
     for (text, name) in [

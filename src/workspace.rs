@@ -5656,6 +5656,22 @@ impl Render for Workspace {
             .bg(theme::app_bg())
             .text_color(theme::text())
             .text_sm()
+            // The terminal shows its links while Cmd is held, even with the
+            // keyboard in the file tree.
+            .on_modifiers_changed(cx.listener(
+                |this, event: &gpui::ModifiersChangedEvent, window, cx| {
+                    let item = this
+                        .selected
+                        .as_ref()
+                        .and_then(|s| this.sessions.get(s))
+                        .and_then(Session::active_item);
+                    if let Some(Item::Terminal { view, .. }) = item {
+                        view.clone().update(cx, |view, cx| {
+                            view.modifiers_changed(&event.modifiers, window, cx)
+                        });
+                    }
+                },
+            ))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {

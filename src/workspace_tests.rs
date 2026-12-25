@@ -1334,6 +1334,90 @@ async fn pictures_of_any_shape_stay_in_their_tab(cx: &mut TestAppContext) {
     }
 }
 
+/// Fn-E and the like on a Mac, or the Windows key with a letter: whatever
+/// has the keyboard, nothing is typed and the system gets its turn, once.
+#[gpui::test]
+async fn system_shortcuts_are_passed_on_and_never_typed(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::write(root.join("a.txt"), "text\n").unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    let passed = Rc::new(std::cell::Cell::new(0));
+    cx.update(|_, cx| {
+        let passed = passed.clone();
+        crate::system_keys::install(cx, move |_| passed.set(passed.get() + 1));
+    });
+    // As the platform sends a key: what isn't handled, it goes on to type.
+    let handled = |key: &'static str, system: bool, cx: &mut VisualTestContext| {
+        let mut keystroke = gpui::Keystroke::parse(key).unwrap();
+        keystroke.modifiers.function = system && cfg!(target_os = "macos");
+        keystroke.modifiers.platform = system && !cfg!(target_os = "macos");
+        cx.update(|window, cx| window.dispatch_keystroke(keystroke, cx))
+    };
+    let expect_passed_on = |what: &str, cx: &mut VisualTestContext| {
+        for key in ["e", "j", "shift-k"] {
+            let before = passed.get();
+            assert!(handled(key, true, cx), "{key} in {what}");
+            assert_eq!(passed.get(), before + 1, "{key} in {what}");
+        }
+    };
+
+    cx.run_until_parked();
+    cx.update(|window, cx| window.blur(cx));
+    expect_passed_on("nothing", &mut cx);
+
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(main.clone(), window, cx);
+        w.open_terminal(&main, window, cx);
+    });
+    wait_for(&mut cx, "the terminal", |cx| {
+        let Some(terminal) = selected_terminals(&workspace, cx).pop() else {
+            return false;
+        };
+        cx.update(|window, cx| terminal.read(cx).focus_handle(cx).is_focused(window))
+    });
+    expect_passed_on("a terminal", &mut cx);
+
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.open_file(&main, Path::new("a.txt"), window, cx);
+    });
+    let editor = workspace.read_with(&cx, |w, _| match w.sessions[&main].active_item() {
+        Some(Item::Editor(editor)) => editor.clone(),
+        _ => panic!("a.txt should open in a tab"),
+    });
+    wait_for(&mut cx, "a.txt", |cx| {
+        editor.read_with(cx, |e, cx| e.text(cx)).is_some()
+    });
+    let state = editor.read_with(&cx, |e, _| e.state().unwrap());
+    cx.update(|window, cx| state.update(cx, |s, cx| s.focus(window, cx)));
+    cx.run_until_parked();
+    expect_passed_on("the editor", &mut cx);
+    assert!(!editor.read_with(&cx, |e, _| e.is_dirty()));
+
+    // One with a binding is Heatblast's, and plain keys are still typed.
+    let before = passed.get();
+    let keys = if cfg!(target_os = "macos") {
+        "fn-y"
+    } else {
+        "super-y"
+    };
+    cx.update(|_, cx| cx.bind_keys([gpui::KeyBinding::new(keys, Refresh, None)]));
+    assert!(handled("y", true, &mut cx));
+    assert!(handled("x", false, &mut cx));
+    assert_eq!(passed.get(), before);
+
+    // A dialog's text field.
+    cx.dispatch_action(NewWorktree);
+    cx.run_until_parked();
+    assert!(workspace.read_with(&cx, |w, _| w.modal.is_some()));
+    expect_passed_on("a text field", &mut cx);
+}
+
 #[gpui::test]
 async fn images_show_and_markdown_previews(cx: &mut TestAppContext) {
     let (dir, root) = repo();

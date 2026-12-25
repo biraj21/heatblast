@@ -2073,61 +2073,6 @@ async fn tabs_sliding_under_the_mouse_never_crash(cx: &mut TestAppContext) {
     );
 }
 
-/// An Astro file its grammar can't take (`Language::can_parse`) is plain
-/// text, however it comes to be so, and coloured again once it can.
-#[gpui::test]
-async fn astro_the_grammar_cant_take_is_plain_in_the_editor(cx: &mut TestAppContext) {
-    let (dir, root) = repo();
-    // Just past the limit, far from what would overflow.
-    let deep = "`${".repeat(1_001);
-    fs::write(root.join("page.astro"), &deep).unwrap();
-    let (window, mut cx) = open(cx, dir.path().join("config.json"));
-    let workspace = window.root(&mut cx).unwrap();
-    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
-    wait_for(&mut cx, "load", |cx| {
-        workspace.read_with(cx, |w, _| w.projects[0].loaded)
-    });
-    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
-    workspace.update_in(&mut cx, |w, window, cx| {
-        w.select(main.clone(), window, cx);
-        w.open_file(&main, Path::new("page.astro"), window, cx);
-    });
-    let editor = workspace.read_with(&cx, |w, _| match w.sessions[&main].active_item() {
-        Some(Item::Editor(editor)) => editor.clone(),
-        _ => panic!("the file should open in a tab"),
-    });
-    let holds = |text: &str, cx: &mut VisualTestContext| {
-        wait_for(cx, "the text", |cx| {
-            editor.read_with(cx, |e, cx| e.text(cx)).as_deref() == Some(text)
-        });
-        let state = editor.read_with(cx, |e, _| e.state().unwrap());
-        state.read_with(cx, |s, _| s.language_name().to_string())
-    };
-    let astro = crate::highlight::Language::Astro.name();
-
-    // As opened, then as an agent changes it.
-    assert_eq!(holds(&deep, &mut cx), "text");
-    for (text, language) in [("<b>hi</b>\n", astro), (&deep, "text"), ("<i/>\n", astro)] {
-        fs::write(root.join("page.astro"), text).unwrap();
-        editor.update(&mut cx, |e, cx| e.check_disk(cx));
-        assert_eq!(holds(text, &mut cx), language);
-    }
-    // Pasted, and taken out again.
-    let state = editor.read_with(&cx, |e, _| e.state().unwrap());
-    cx.update(|window, cx| {
-        state.update(cx, |s, cx| {
-            s.set_selected_range(0..0, cx);
-            s.focus(window, cx);
-        })
-    });
-    cx.write_to_clipboard(gpui::ClipboardItem::new_string(deep.clone()));
-    cx.dispatch_action(gpui_component::input::Paste);
-    assert_eq!(holds(&format!("{deep}<i/>\n"), &mut cx), "text");
-    cx.dispatch_action(gpui_component::input::SelectAll);
-    cx.simulate_input("x");
-    assert_eq!(holds("x", &mut cx), astro);
-}
-
 #[gpui::test]
 async fn a_close_save_keeps_edits_made_after_the_snapshot(cx: &mut TestAppContext) {
     let (dir, root) = repo();

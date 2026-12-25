@@ -1,0 +1,15 @@
+# A changed copy of tree-sitter-astro-next: README.md says why, and what differs.
+[package]
+name = "tree-sitter-astro"
+version = "0.1.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Heatblast's copy of the tree-sitter-astro-next grammar"
+repository = "https://github.com/PRRPCHT/tree-sitter-astro-next"
+publish = false
+
+[dependencies]
+tree-sitter-language = "0.1.7"
+
+[build-dependencies]
+cc = "1.2.55"

@@ -48,8 +48,8 @@ tempfile = "3.27.0"
 # undone. 5.4.2 is its last release; it's small, and does one thing.
 trash = "5.4.2"
 tree-sitter = "0.27.3"
-# Astro. Only its grammar is used: `highlight.rs` has queries of its own.
-tree-sitter-astro-next = "0.1.1"
+# Astro's grammar, changed so that no file can overflow the stack: see its README.
+tree-sitter-astro = { path = "vendor/tree-sitter-astro" }
 tree-sitter-bash = "0.25.1"
 tree-sitter-css = "0.25.0"
 tree-sitter-go = "0.25.0"

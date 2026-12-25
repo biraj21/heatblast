@@ -224,6 +224,7 @@ Project (repo path, linked files, base branch, stars)   saved to config.json
 | `scripts/update-lucide-icons.py`, `assets/lucide/` | Copying the Lucide icons in use from a release; the icons and ISC licence |
 | `scripts/update-material-icons.py`, `assets/material-icons/` | Importing Material Icon Theme from its published extension; the icons, rules and MIT licence |
 | `assets/fonts/` | The bundled fonts, a folder each with its weights and licence: JetBrains Mono, and the Nerd Font that draws icons |
+| `vendor/tree-sitter-astro/` | Astro's grammar, with one change so that no file can overflow the stack: its README |
 | `scripts/icon_import.py` | What both icon scripts share: checking an SVG, replacing a folder whole |
 
 ## Stack
@@ -247,7 +248,7 @@ Smaller crates, each doing one job that's easy to get subtly wrong:
 | `nucleo-matcher` 0.3 | Fuzzy matching for Go to File: Helix's matcher, tuned for paths (MPL-2.0) |
 | `regex` 1, `globset` 0.4 | Find in Files: the text or pattern, and the files to include and exclude (ripgrep's globs). Both were already built for other crates. |
 | `trash` 5.4 | Delete in the file tree: the Trash on macOS and Linux (freedesktop), the Recycle Bin on Windows. 5.4.2 is its last planned release; it's small and does one thing, so it's pinned rather than replaced |
-| `tree-sitter`, `tree-sitter-highlight` 0.27 and 11 grammar crates | Syntax colours, with each grammar's own highlight queries |
+| `tree-sitter`, `tree-sitter-highlight` 0.27 and 11 grammar crates | Syntax colours, with each grammar's own highlight queries, except Astro's, whose grammar is in `vendor/` |
 | `polling` | The types `alacritty_terminal`'s PTY needs, to look through its output for mode 2031. Already in the build through it. |
 | `alphanumeric-sort` | Sorting `file2` before `file10` in the tree |
 | `shlex` | Quoting a dropped file's path for the shell |
@@ -298,7 +299,7 @@ where `zcc` is a script running `zig cc -target x86_64-linux-gnu "$@"` without c
 
 ### CI
 
-`.github/workflows/ci.yml` runs on every push to `main` that changes what the app is built from (`src`, `assets`, Cargo's files), so not for docs or scripts: formatting and Clippy in one job, the tests in another, side by side on GitHub's `macos-26` Macs, which are free for public repositories. There aren't always enough of them: up to 24 December 2026, 5 of 11 runs failed because a job got no Mac within 15 minutes, and had to be run again. Its Intel ones (`macos-26-intel`) are easier to get, but took 7.5 minutes where these take 2, and releases are only for Apple silicon. What keeps it fast:
+`.github/workflows/ci.yml` runs on every push to `main` that changes what the app is built from (`src`, `assets`, `vendor`, Cargo's files), so not for docs or scripts: formatting and Clippy in one job, the tests in another, side by side on GitHub's `macos-26` Macs, which are free for public repositories. There aren't always enough of them: up to 24 December 2026, 5 of 11 runs failed because a job got no Mac within 15 minutes, and had to be run again. Its Intel ones (`macos-26-intel`) are easier to get, but took 7.5 minutes where these take 2, and releases are only for Apple silicon. What keeps it fast:
 
 - **Only Heatblast itself is compiled.** `rust-cache` keeps the compiled dependencies, until `Cargo.lock`, `Cargo.toml` or Rust changes. They're saved even if a test fails. On an M-series Mac with three jobs, that takes the tests' build from about 60 seconds to 12. It has to be 2.9.3 or later: older ones don't know Cargo's new `target` layout and throw away many of the dependencies.
 - **No debug info, no incremental files.** Less to compile, link and cache.

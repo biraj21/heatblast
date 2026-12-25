@@ -6902,6 +6902,51 @@ async fn a_long_folder_hint_leaves_room_for_the_title_and_close_button(cx: &mut 
     assert!(!tells(&mut cx, alone));
 }
 
+/// Cmd (Ctrl elsewhere) shows the link under the mouse even while the
+/// keyboard is in the file tree, which is what hears the key.
+#[gpui::test]
+async fn a_terminals_link_shows_with_the_keyboard_elsewhere(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    cx.update(|window, _| window.activate_window());
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(main.clone(), window, cx);
+        w.open_terminal(&main, window, cx);
+    });
+    wait_for(&mut cx, "a terminal", |cx| {
+        !selected_terminals(&workspace, cx).is_empty()
+    });
+    let terminal = selected_terminals(&workspace, &mut cx).remove(0);
+    terminal.read_with(&cx, |t, _| t.type_text("clear; echo local''host:3000\r"));
+    wait_for(&mut cx, "the link", |cx| {
+        terminal
+            .read_with(cx, |t, _| t.screen_text())
+            .contains("localhost:3000")
+    });
+    cx.dispatch_action(ShowFiles);
+    cx.run_until_parked();
+    let link = terminal.read_with(&cx, |t, _| t.place_of("localhost:3000"));
+    cx.simulate_mouse_move(link, None, gpui::Modifiers::none());
+    let held = cx.update(|window, cx| {
+        assert!(!terminal.read(cx).focus_handle(cx).is_focused(window));
+        gpui::Modifiers::secondary_key(cx)
+    });
+    let shown = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        terminal.read_with(cx, |t, _| t.shown_link())
+    };
+    cx.simulate_modifiers_change(held);
+    assert_eq!(shown(&mut cx).as_deref(), Some("http://localhost:3000"));
+    cx.simulate_modifiers_change(gpui::Modifiers::none());
+    assert_eq!(shown(&mut cx), None);
+}
+
 /// In the sidebar as across the top, a tab is dragged to a new place and
 /// closed with its × or a middle-click.
 #[gpui::test]

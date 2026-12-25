@@ -68,6 +68,8 @@ impl Harness {
             gpui_platform::current_headless_renderer,
         );
         cx.allow_parking();
+        cx.update(|app| app.text_system().add_fonts(theme::bundled_fonts()))
+            .unwrap();
         let spawned = spawn(cwd, None).unwrap();
         let window = cx
             .open_window(frame, move |window, cx| {
@@ -441,6 +443,43 @@ fn programs_box_drawing() {
             .unwrap()
     });
     h.shoot("composing");
+}
+
+/// Links under the mouse with Cmd held: a wrapped address, one whose text
+/// hides where it leads, on the last row too, and one too long to show.
+#[test]
+#[ignore = "writes screenshots"]
+fn programs_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = shell("links", dir.path(), size(px(420.), px(230.)));
+    h.type_raw(concat!(
+        "clear; printf 'Local: http://localhost:3000/a/path/that/is/long/enough/to/wrap (ready)\\n",
+        "\\e]8;;https://github.com/biraj21/heatblast/pull/7\\e\\\\PR 7\\e]8;;\\e\\\\ is open\\n",
+        "some output under it\\n\\n\\n\\n\\n",
+        "       \\e]8;;https://github.com.login.accounts.and.more.of.the.same.evil.example/a\\e\\\\github.com\\e]8;;\\e\\\\ x'; sleep 60\r",
+    ));
+    h.wait_for("the links", 10, |s| s.contains("github.com x"));
+    for (text, name) in [
+        ("localhost", "wrapped"),
+        ("PR 7", "marked"),
+        ("github.com x", "last-row"),
+    ] {
+        let position = h.cx.update(|app| h.terminal.read(app).place_of(text));
+        let event = gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: gpui::Modifiers::command(),
+        });
+        h.cx.update_window(h.window.into(), |_, window, cx| {
+            window.dispatch_event(event, cx);
+        })
+        .unwrap();
+        h.settle(30);
+        let link = h.cx.update(|app| h.terminal.read(app).shown_link());
+        assert!(link.is_some(), "{name}");
+        h.shoot(name);
+    }
+    h.press("ctrl-c");
 }
 
 #[test]

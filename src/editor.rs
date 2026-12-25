@@ -29,6 +29,7 @@ use gpui::{
     Focusable, ImageSource, KeyBinding, ObjectFit, PromptLevel, SharedString, Subscription, Task,
     WeakEntity, Window, actions, div, img, prelude::*, px,
 };
+use gpui_base::ElementExt as _;
 use gpui_component::highlighter::{GrammarConfig, LanguageRegistry};
 use gpui_component::input::{
     Editor, EditorState, InputEditsEvent, InputEvent, Point, RangeDecoration,
@@ -594,6 +595,10 @@ impl FileEditor {
                 div()
                     .size_full()
                     .track_focus(&self.focus_handle)
+                    .debug_selector(|| "markdown-preview".into())
+                    // What turns the mouse's presses and drags into a
+                    // selection. It belongs before the text it selects.
+                    .child(gpui_base::TextSelectionLayer)
                     .child(
                         gpui_component::text::TextView::markdown("markdown-preview", text)
                             .selectable(true)
@@ -603,6 +608,9 @@ impl FileEditor {
                             .px_8()
                             .py_6(),
                     )
+                    // The layer hears the whole window's mouse: a drag from
+                    // elsewhere, such as a sidebar's edge, selects nothing.
+                    .contain_text_selection("markdown-selection")
                     .into_any_element()
             }
             preview::Kind::Svg => {

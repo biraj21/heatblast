@@ -6,4 +6,4 @@ It's here for one change to `src/scanner.c`. The scanner calls itself for each t
 
 `src/parser.c`, `src/tag.h` and `src/tree_sitter/` are exactly as published. The Rust side is only what loads the grammar: the queries aren't copied, as `src/highlight.rs` has Heatblast's own.
 
-If upstream gets a limit of its own, use its crate again and delete this folder.
+The overflow is [reported](https://github.com/virchau13/tree-sitter-astro/issues/42) on the original grammar, whose `src/scanner.c` is the same as this one's was. If the published crate gets a limit of its own, use it again and delete this folder. How this was found, and what was tried first, is in [the notes](../../docs/notes.md), under Design.

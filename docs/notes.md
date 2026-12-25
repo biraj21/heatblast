@@ -372,7 +372,7 @@ The release profile (fat LTO, one codegen unit, `panic = "abort"`) gave a 16.4 M
 - **Agents stop when the app quits, on purpose.**
 - **Linux and Windows have only been compiled, not run.**
 - **The app isn't signed or notarized**, so other Macs will refuse it until it is. [release.md](release.md) has the steps. The icon is a placeholder.
-- **Syntax colours cover 12 languages:** Rust, TypeScript, TSX, JavaScript, Python, Go, JSON, TOML, YAML, Markdown, CSS and shell scripts. Other files, such as C or Swift, show plain text. Files over 1 MB aren't coloured.
+- **Syntax colours cover 13 languages:** Rust, TypeScript, TSX, JavaScript, Astro, Python, Go, JSON, TOML, YAML, Markdown, CSS and shell scripts. Other files, such as C or Swift, show plain text. Files over 1 MB aren't coloured.
 - **Collapsed files show up to 50,000 lines when opened.** Past that, the diff says how many lines it left out.
 - **Editor tabs and the diff tabs aren't restored after a restart**, only terminals.
 - **Binary files, Git LFS files, symlinks, submodules and type changes go a whole file at a time**, as in every Git client: a hunk of them means nothing on its own. A file too big to show gets hunk buttons once it's shown.

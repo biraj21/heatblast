@@ -120,7 +120,8 @@ pub fn init(cx: &mut App) {
             "",
         );
         registry.register(language.name(), &config);
-        for alias in language.aliases() {
+        // What code fences call it, in the editor and in rendered Markdown.
+        for alias in language.aliases().filter(|_| language.is_embedded()) {
             registry.register(alias, &config);
         }
     }
@@ -639,8 +640,8 @@ impl FileEditor {
     }
 
     fn show(&mut self, file: OnDisk, window: &mut Window, cx: &mut Context<Self>) {
-        let language = language_of(&self.path);
         let text = file.contents.text.clone();
+        let language = language_of(&self.path, text.bytes());
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(language)
@@ -695,6 +696,11 @@ impl FileEditor {
                     if let Some(marks) = &mut this.marks {
                         marks.edited(state, cx);
                     }
+                    // Before the background parse, which waits its turn.
+                    state.update(cx, |state, cx| {
+                        let language = language_of(&this.path, state.text().bytes());
+                        set_language(state, language, cx);
+                    });
                     let brought_crlf = event.edits().iter().any(|(edit, text)| {
                         let start = text.floor_char_boundary(edit.start_byte.saturating_sub(1));
                         let end = text.ceil_char_boundary((edit.new_end_byte + 1).min(text.len()));
@@ -747,6 +753,7 @@ impl FileEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let path = self.path.clone();
         state.update(cx, |state, cx| {
             let old = state.text();
             let selections: Vec<_> = state
@@ -761,6 +768,9 @@ impl FileEditor {
                 })
                 .collect();
             let scroll = state.scroll_offset();
+            // The edit parses the new text, so its language is set first.
+            let language = language_of(&path, file.contents.text.bytes());
+            set_language(state, language, cx);
             state.replace_all(file.contents.text.clone(), window, cx);
             let new = state.text();
             let selections = selections
@@ -995,10 +1005,10 @@ impl FileEditor {
             preview::release(cx.entity_id().as_u64(), cx);
         }
         if let View::Ready(state) = &self.view {
-            let language = language_of(&self.path);
-            if state.read(cx).language_name() != language {
-                state.update(cx, |state, cx| state.set_highlighter(language, cx));
-            }
+            state.update(cx, |state, cx| {
+                let language = language_of(&self.path, state.text().bytes());
+                set_language(state, language, cx);
+            });
         }
         // A read of the old name may be under way; this one comes after.
         self.check_disk(cx);
@@ -1007,11 +1017,19 @@ impl FileEditor {
     }
 }
 
-/// The editor's name for the language `path` is in.
-fn language_of(path: &Path) -> &'static str {
+/// The editor's name for the language `path` is in, or plain text's if
+/// `text` can't be parsed as it.
+fn language_of(path: &Path, text: impl Iterator<Item = u8>) -> &'static str {
     Language::for_path(path)
+        .filter(|language| language.can_parse(text))
         .map(Language::name)
         .unwrap_or("text")
+}
+
+fn set_language(state: &mut EditorState, language: &'static str, cx: &mut Context<EditorState>) {
+    if state.language_name() != language {
+        state.set_highlighter(language, cx);
+    }
 }
 
 /// Whether `bytes` hold a Windows line break.
@@ -1838,6 +1856,54 @@ mod tests {
             tree_sitter::Query::new(&grammar, &rename_captures(&highlights))
                 .unwrap_or_else(|e| panic!("{}: {e}", language.name()));
         }
+    }
+
+    /// The editor finds the code inside Astro's markup by itself, apart from
+    /// the review's highlighter, from the same queries.
+    #[gpui::test]
+    fn astro_is_coloured_in_the_editor(cx: &mut gpui::TestAppContext) {
+        cx.update(init);
+        let text = crate::highlight::tests::ASTRO;
+        let mut highlighter =
+            gpui_component::highlighter::SyntaxHighlighter::new(Language::Astro.name());
+        assert!(highlighter.update(None, &Rope::from(text), None));
+        // Code fences can't ask for it: see `Language::is_embedded`.
+        let registry = LanguageRegistry::singleton();
+        assert!(registry.language("astro").is_none());
+        assert!(registry.language("rs").is_some());
+        let theme = cx.update(|cx| Theme::global(cx).highlight_theme.clone());
+        let styles = highlighter.styles(&(0..text.len()), theme.as_ref());
+        let has = |piece: &str, name: &str| {
+            let look = highlight::CAPTURES
+                .iter()
+                .find(|capture| capture.name == name)
+                .unwrap()
+                .look;
+            let color = look.style().color.unwrap().to_rgb();
+            let at = text.find(piece).unwrap();
+            let (range, style) = styles
+                .iter()
+                .find(|(range, _)| range.contains(&at))
+                .unwrap();
+            let shown = style.color.map(gpui::Hsla::to_rgb);
+            assert!(
+                shown.is_some_and(|c| (c.r - color.r).abs() < 0.01
+                    && (c.g - color.g).abs() < 0.01
+                    && (c.b - color.b).abs() < 0.01),
+                "{piece:?} isn't {name}: {range:?} is {shown:?}"
+            );
+        };
+        has("import", "keyword");
+        has("Card title", "constructor");
+        has("title=", "attribute");
+        has("\"wide\"", "string");
+        has("/* a comment */", "comment");
+        has("await", "keyword");
+        has("li class", "tag");
+        has("\"none\"", "string");
+        has("br>", "tag");
+        has("number", "type");
+        has("color", "property");
     }
 
     #[test]

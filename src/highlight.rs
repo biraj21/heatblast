@@ -29,9 +29,10 @@ pub enum Language {
     MarkdownInline,
     Shell,
     Css,
+    Astro,
 }
 
-const LANGUAGES: usize = 13;
+const LANGUAGES: usize = 14;
 
 /// File extensions, and the names code fences and injections use.
 const NAMES_BY_LANGUAGE: &[(&str, Language)] = &[
@@ -66,7 +67,48 @@ const NAMES_BY_LANGUAGE: &[(&str, Language)] = &[
     ("shell", Language::Shell),
     ("console", Language::Shell),
     ("css", Language::Css),
+    ("astro", Language::Astro),
 ];
+
+/// Astro's markup, coloured as TSX's is: tags and attributes, with
+/// components told from elements by their capital. The grammar's own query
+/// colours brackets and gives attributes and doctypes other names.
+const ASTRO_HIGHLIGHTS: &str = r#"
+((tag_name) @tag (#match? @tag "^[^A-Z]"))
+((tag_name) @constructor (#match? @constructor "^[A-Z]"))
+(erroneous_end_tag_name) @tag
+(doctype) @tag
+(attribute_name) @attribute
+(attribute "=" @operator)
+(attribute (attribute_value) @string)
+(quoted_attribute_value) @string
+(attribute_backtick_string) @string
+(comment) @comment
+"#;
+
+/// The code inside Astro's markup, each piece by itself. Markup splits an
+/// expression in pieces, `{items.map((item) => (` and `))}`, and the
+/// grammar's own query joins all of a file's into one text. That runs
+/// neighbours together, so `{a}{await b}` has no `await`, and one slip spoils
+/// the rest. A piece alone still has its strings, keywords and names.
+///
+/// `frontmatter_js_block` isn't looked for in a `frontmatter`, as there's
+/// none until its closing `---` is typed.
+const ASTRO_INJECTIONS: &str = r#"
+([(frontmatter_js_block) (attribute_js_expr) (permissible_text)] @injection.content
+  (#set! injection.language "typescript"))
+(script_element (raw_text) @injection.content
+  (#set! injection.language "typescript"))
+(style_element (raw_text) @injection.content
+  (#set! injection.language "css"))
+"#;
+
+/// The most `${` an Astro file is coloured with. Its grammar's scanner calls
+/// itself for each template string inside another's `${}`, and on the 512 KB
+/// stack macOS gives background threads, 8,000 deep overflowed it, which
+/// takes the whole app down. Counting them all is more than the depth, but
+/// needs no parsing.
+const MAX_ASTRO_TEMPLATES: usize = 1_000;
 
 impl Language {
     /// By file name, as editors do.
@@ -98,6 +140,25 @@ impl Language {
             .map(|(_, language)| *language)
     }
 
+    /// Whether it's safe to parse `text`, of which this reads no more than it
+    /// must: see [`MAX_ASTRO_TEMPLATES`].
+    pub fn can_parse(self, text: impl Iterator<Item = u8>) -> bool {
+        if self != Language::Astro {
+            return true;
+        }
+        let mut previous = 0;
+        text.filter(|&byte| std::mem::replace(&mut previous, byte) == b'$' && byte == b'{')
+            .nth(MAX_ASTRO_TEMPLATES)
+            .is_none()
+    }
+
+    /// Whether other files can name it for code inside them, as a Markdown
+    /// fence does. Not Astro: such code is parsed where
+    /// [`Language::can_parse`] can't be asked first.
+    pub fn is_embedded(self) -> bool {
+        self != Language::Astro
+    }
+
     /// Every name and file extension the language goes by.
     pub fn aliases(self) -> impl Iterator<Item = &'static str> {
         NAMES_BY_LANGUAGE
@@ -121,6 +182,7 @@ impl Language {
         Language::MarkdownInline,
         Language::Shell,
         Language::Css,
+        Language::Astro,
     ];
 
     /// The name the editor knows the language by. Injections, such as a
@@ -140,6 +202,9 @@ impl Language {
             Language::MarkdownInline => "markdown_inline",
             Language::Shell => "bash",
             Language::Css => "css",
+            // No file can hold this name, so none can ask for it: see
+            // `is_embedded`.
+            Language::Astro => "astro\0",
         }
     }
 
@@ -226,6 +291,11 @@ impl Language {
                 tree_sitter_css::LANGUAGE.into(),
                 tree_sitter_css::HIGHLIGHTS_QUERY.into(),
                 "",
+            ),
+            Language::Astro => (
+                tree_sitter_astro_next::LANGUAGE.into(),
+                ASTRO_HIGHLIGHTS.into(),
+                ASTRO_INJECTIONS,
             ),
         }
     }
@@ -396,13 +466,18 @@ fn hash(line: &str) -> u64 {
 }
 
 /// Highlights a whole file. `None` for a language that couldn't be set up
-/// or text the parser gave up on.
+/// or text the parser gave up on, or can't be given.
 pub fn highlight(language: Language, text: &str) -> Option<FileColors> {
+    if !language.can_parse(text.bytes()) {
+        return None;
+    }
     let config = language.config()?;
     let mut highlighter = Highlighter::new();
     let events = highlighter
         .highlight(config, text.as_bytes(), None, None, |name| {
-            Language::for_name(name).and_then(Language::config)
+            Language::for_name(name)
+                .filter(|language| language.is_embedded())
+                .and_then(Language::config)
         })
         .ok()?;
 
@@ -461,7 +536,7 @@ pub fn highlight(language: Language, text: &str) -> Option<FileColors> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn names(colors: &FileColors, number: u32, text: &str) -> Vec<(String, &'static str)> {
@@ -494,6 +569,7 @@ mod tests {
             Language::MarkdownInline,
             Language::Shell,
             Language::Css,
+            Language::Astro,
         ] {
             assert!(language.config().is_some(), "{language:?}");
         }
@@ -521,6 +597,10 @@ mod tests {
         assert_eq!(Language::for_path("web/App.TSX"), Some(Language::Tsx));
         assert_eq!(Language::for_path("Cargo.lock"), Some(Language::Toml));
         assert_eq!(Language::for_path("ci/deploy.yml"), Some(Language::Yaml));
+        assert_eq!(
+            Language::for_path("src/pages/index.astro"),
+            Some(Language::Astro)
+        );
         assert_eq!(Language::for_path("Makefile"), None);
         assert_eq!(Language::for_path("notes.txt"), None);
     }
@@ -532,4 +612,98 @@ mod tests {
         assert!(names(&colors, 1, "# Title").contains(&("Title".into(), "text.title")));
         assert!(names(&colors, 4, "let x = 1;").contains(&("let".into(), "keyword")));
     }
+
+    #[test]
+    fn astro_colours_its_markup_and_the_code_in_it() {
+        let colors = highlight(Language::Astro, ASTRO).unwrap();
+        let has = |line: &str, piece: &str, name: &str| {
+            let number = ASTRO.lines().position(|l| l == line).unwrap() as u32 + 1;
+            let names = names(&colors, number, line);
+            assert!(
+                names.contains(&(piece.into(), name)),
+                "{piece:?} isn't {name} in {names:?}"
+            );
+        };
+        has("import Card from \"./Card.astro\";", "import", "keyword");
+        has("<!-- a note -->", "<!-- a note -->", "comment");
+        let card = "<Card title={`Hi ${items.length}`} open class=\"wide\">";
+        has(card, "Card", "constructor");
+        has(card, "title", "attribute");
+        has(card, "length", "property");
+        has(card, "\"wide\"", "string");
+        has("  {/* a comment */}", "/* a comment */", "comment");
+        // Neighbours aren't run together.
+        has("  {items.length}{await load(1)}", "length", "property");
+        has("  {items.length}{await load(1)}", "await", "keyword");
+        // Code and markup inside each other, however deep.
+        has("  {items.map((item) => (", "=>", "operator");
+        let item = "    <li class=\"q\">Don't {item.name ?? \"none\"}</li>";
+        has(item, "li", "tag");
+        has(item, "\"none\"", "string");
+        has("  {items.length > 0 && <br>}", "0", "number");
+        has("  {items.length > 0 && <br>}", "br", "tag");
+        has("  const n: number = 1;", "const", "keyword");
+        has("  .q { color: red; }", "color", "property");
+    }
+
+    #[test]
+    fn astro_with_a_mistake_keeps_the_colours_it_can() {
+        // A tag and an expression left open, as while typing.
+        let text = "---\nconst a = 1;\n---\n<div class=\"x\n<p>{a</p>\n<style>\n.q { color: red; }\n</style>\n";
+        let colors = highlight(Language::Astro, text).unwrap();
+        assert!(names(&colors, 2, "const a = 1;").contains(&("const".into(), "keyword")));
+        // The closing `---` isn't typed yet.
+        let text = "---\nconst a = 1;\n";
+        let colors = highlight(Language::Astro, text).unwrap();
+        assert!(names(&colors, 2, "const a = 1;").contains(&("const".into(), "keyword")));
+        // Cut off at every so many characters.
+        for cut in (0..ASTRO.len()).step_by(3) {
+            assert!(highlight(Language::Astro, &ASTRO[..cut]).is_some(), "{cut}");
+        }
+    }
+
+    #[test]
+    fn astro_that_would_overflow_the_stack_is_not_parsed() {
+        let nested = |depth: usize| format!("---\n{}", "`${".repeat(depth));
+        let parses = |text: &str| Language::Astro.can_parse(text.bytes());
+        assert!(parses(ASTRO));
+        assert!(parses(&nested(MAX_ASTRO_TEMPLATES)));
+        assert!(highlight(Language::Astro, &nested(MAX_ASTRO_TEMPLATES)).is_some());
+        assert!(!parses(&nested(MAX_ASTRO_TEMPLATES + 1)));
+        // Parsed, this one ends the process, so ask first.
+        let deep = nested(100_000);
+        assert!(!parses(&deep));
+        assert!(highlight(Language::Astro, &deep).is_none());
+        // Only `${` counts, and only for Astro.
+        assert!(parses(&"$ {".repeat(5_000)));
+        assert!(Language::TypeScript.can_parse(deep.bytes()));
+
+        // Markdown can't hand it over: a fence that names Astro is plain.
+        let colors = highlight(Language::Markdown, "```astro\n<b>hi</b>\n```\n").unwrap();
+        assert_eq!(
+            names(&colors, 2, "<b>hi</b>"),
+            [("<b>hi</b>".into(), "text.literal")]
+        );
+    }
+
+    pub const ASTRO: &str = r#"---
+import Card from "./Card.astro";
+const { items } = Astro.props;
+---
+<!-- a note -->
+<Card title={`Hi ${items.length}`} open class="wide">
+  {/* a comment */}
+  {items.length}{await load(1)}
+  {items.map((item) => (
+    <li class="q">Don't {item.name ?? "none"}</li>
+  ))}
+  {items.length > 0 && <br>}
+</Card>
+<script>
+  const n: number = 1;
+</script>
+<style>
+  .q { color: red; }
+</style>
+"#;
 }

@@ -1,7 +1,8 @@
-# Pushing a tag such as v0.2.0 runs the tests, builds Heatblast.dmg, signed and
-# notarized, and publishes it as a GitHub release. Run by hand (Actions → Release → Run
-# workflow), it does everything but publish, and keeps the disk image with the
-# run. The secrets it needs are in docs/release.md.
+# Pushing a tag such as v0.2.0 builds Heatblast.dmg, signed and notarized, and
+# publishes it as a GitHub release. The tests run first, unless CI already
+# passed for the same code. Run by hand (Actions → Release → Run workflow), it
+# does everything but publish, and keeps the disk image with the run. The
+# secrets it needs are in docs/release.md.
 name: Release
 
 on:
@@ -23,6 +24,7 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: write # To publish the release.
+      actions: read # To see whether CI passed.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,9 +39,26 @@ jobs:
             exit 1
           fi
 
-      # As in ci.yml. In this job rather than one before it, so there's only one
-      # wait for a Mac, and nothing is released unless they pass.
+      # Nothing is released untested. If nothing CI looks at has changed since
+      # it last passed, that's enough. If not, the tests run here, as in ci.yml:
+      # in this job rather than one before it, so there's only one wait for a Mac.
+      # The paths are the ones in ci.yml.
+      - name: See if CI passed for this code
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
+            --status success --limit 1 --json headSha --jq '.[0].headSha // ""') || last=
+          passed=false
+          if [[ -n $last ]] && git fetch --quiet --depth 1 origin "$last" &&
+            git diff --quiet "$last" HEAD -- src assets 'Cargo.*' .cargo clippy.toml .github/workflows/ci.yml; then
+            passed=true
+          fi
+          echo "CI last passed at ${last:-no commit}. The same code: $passed"
+          echo "passed=$passed" >> "$GITHUB_OUTPUT"
       - name: Run the tests
+        if: steps.ci.outputs.passed != 'true'
         run: cargo test --locked --features runtime_shaders
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"

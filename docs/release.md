@@ -8,15 +8,16 @@
 ## Release a version
 
 Set the version in `Cargo.toml`, run `cargo check` so `Cargo.lock` has it
-too, then commit, and once CI passes, tag it:
+too, then commit and push. Once CI passes, tag that commit:
 
 ```sh
 git tag v0.2.0
-git push origin main v0.2.0
+git push origin v0.2.0
 ```
 
-`.github/workflows/release.yml` then runs the tests, builds `Heatblast.dmg` for
-Apple silicon, signs and notarizes it, and publishes it as a GitHub release.
+`.github/workflows/release.yml` then builds `Heatblast.dmg` for Apple silicon,
+signs and notarizes it, and publishes it as a GitHub release. It runs the tests
+first, unless CI already passed for the same code, so waiting for CI is quicker.
 Nothing is published if a test fails, or if the tag isn't the version in
 `Cargo.toml`.
 

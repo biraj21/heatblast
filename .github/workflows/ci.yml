@@ -6,7 +6,8 @@ name: CI
 on:
   push:
     branches: [main]
-    # What the app is built from, and what checks it.
+    # What the app is built from, and what checks it. release.yml has the same
+    # list, to tell whether CI passed for what it's releasing.
     paths:
       - "src/**"
       - "assets/**" # Icons and fonts, built into the app.

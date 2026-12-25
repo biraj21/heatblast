@@ -2752,6 +2752,205 @@ async fn a_drop_goes_where_the_mouse_is(cx: &mut TestAppContext) {
     assert!(main.join("d12b").exists());
 }
 
+/// A click that slips onto the next row moves nothing, held there or not,
+/// until the mouse has been far enough for a drag to be meant.
+#[gpui::test]
+async fn a_click_that_slips_moves_nothing(cx: &mut TestAppContext) {
+    let files = ["one/file", "two/file", "a.txt"].map(String::from);
+    let (_dir, main, _workspace, tree, mut cx) = files_panel(cx, &files);
+    let none = gpui::Modifiers::none();
+    let outline = |cx: &mut VisualTestContext| tree.read_with(cx, |t, _| t.outline());
+    let up = |by: f32| gpui::point(px(0.), px(-by));
+    // The middle of a row, and just inside its top edge.
+    let row = |selector: &'static str, cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        let edge = gpui::point(bounds.center().x, bounds.top() + px(1.));
+        (bounds.center(), edge)
+    };
+    // A press, a move and a release with no frame drawn between them.
+    let flick = |from, to, cx: &mut VisualTestContext| {
+        let button = MouseButton::Left;
+        let events = [
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                position: from,
+                button,
+                click_count: 1,
+                ..Default::default()
+            }),
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: to,
+                pressed_button: Some(button),
+                ..Default::default()
+            }),
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                position: to,
+                button,
+                click_count: 1,
+                ..Default::default()
+            }),
+        ];
+        cx.update(|window, cx| {
+            for event in events {
+                window.dispatch_event(event, cx);
+            }
+        });
+        cx.run_until_parked();
+    };
+    let before = outline(&mut cx);
+    assert_eq!(before[..4], ["one", "two", ".gitignore", "a.txt"]);
+
+    let (middle, edge) = row("tree-row-.gitignore", &mut cx);
+    flick(edge, edge + up(3.), &mut cx);
+    assert!(main.join(".gitignore").exists(), "a quick slip moved it");
+    cx.simulate_mouse_down(edge, MouseButton::Left, none);
+    cx.simulate_mouse_move(edge + up(3.), MouseButton::Left, none);
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| cx.has_active_drag()));
+    assert!(tree.read_with(&cx, |t, _| t.drop_folder().is_none()));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(outline(&mut cx), before);
+    cx.simulate_mouse_up(edge + up(3.), MouseButton::Left, none);
+    cx.run_until_parked();
+    assert!(main.join(".gitignore").exists(), "a slip moved the file");
+
+    // From the middle of a row to just inside the next is meant, however
+    // quick it is.
+    flick(middle, middle + up(12.), &mut cx);
+    wait_for(&mut cx, "it to move", |cx| {
+        outline(cx)[..5] == ["one", "two", "  .gitignore", "  file", "a.txt"]
+    });
+    assert!(main.join("two/.gitignore").exists());
+
+    // So is coming back to the next row from further away.
+    let (_, edge) = row("tree-row-a.txt", &mut cx);
+    cx.simulate_mouse_down(edge, MouseButton::Left, none);
+    cx.simulate_mouse_move(edge + up(-4.), MouseButton::Left, none);
+    cx.simulate_mouse_move(edge + up(-40.), MouseButton::Left, none);
+    cx.simulate_mouse_move(edge + up(3.), MouseButton::Left, none);
+    cx.simulate_mouse_up(edge + up(3.), MouseButton::Left, none);
+    wait_for(&mut cx, "a.txt to move", |_| {
+        main.join("two/a.txt").exists()
+    });
+}
+
+/// Escape ends a drag of files wherever the keyboard is. Nothing moves when
+/// the button is let go, and that's no click.
+#[gpui::test]
+async fn escape_ends_a_drag_of_files(cx: &mut TestAppContext) {
+    let files = ["one/file", "two/file", "a.txt"].map(String::from);
+    let (_dir, main, workspace, tree, mut cx) = files_panel(cx, &files);
+    let none = gpui::Modifiers::none();
+    let left = MouseButton::Left;
+    let nudge = gpui::point(px(0.), px(4.));
+    let outline = |cx: &mut VisualTestContext| tree.read_with(cx, |t, _| t.outline());
+    let before = outline(&mut cx);
+    cx.run_until_parked();
+    let [from, folder] = ["tree-row-a.txt", "tree-row-two"]
+        .map(|selector| cx.debug_bounds(selector).expect(selector).center());
+    let drag = |cx: &mut VisualTestContext| {
+        cx.simulate_mouse_down(from, left, none);
+        cx.simulate_mouse_move(from + nudge, left, none);
+        cx.simulate_mouse_move(folder, left, none);
+        cx.run_until_parked();
+    };
+    let over = |cx: &mut VisualTestContext| {
+        tree.read_with(cx, |t, _| t.drop_folder().map(Path::to_path_buf))
+    };
+    for elsewhere in [false, true] {
+        drag(&mut cx);
+        assert_eq!(over(&mut cx), Some("two".into()));
+        if elsewhere {
+            cx.update(|window, cx| window.blur(cx));
+        }
+        cx.simulate_keystrokes("escape");
+        assert!(!cx.update(|_, cx| cx.has_active_drag()), "still dragging");
+        assert_eq!(over(&mut cx), None);
+        // Still held, it isn't dragged again, and the folder stays closed.
+        for at in [from, from + nudge, folder] {
+            cx.simulate_mouse_move(at, left, none);
+        }
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.simulate_mouse_up(folder, left, none);
+        cx.run_until_parked();
+        assert!(main.join("a.txt").exists());
+        assert_eq!(outline(&mut cx), before);
+    }
+    // Let go on the row it began on, which would open it if it was a click.
+    drag(&mut cx);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(from, left, none);
+    cx.run_until_parked();
+    workspace.read_with(&cx, |w, _| {
+        assert_eq!(w.sessions[&main].editors().count(), 0)
+    });
+
+    // Nor does a click on the way move anything: of another button, or of
+    // the same one, if the system never said it was let go.
+    for button in [MouseButton::Middle, left] {
+        drag(&mut cx);
+        cx.simulate_mouse_down(folder, button, none);
+        cx.simulate_mouse_up(folder, button, none);
+        cx.simulate_mouse_up(folder, left, none);
+        cx.run_until_parked();
+        assert!(main.join("a.txt").exists(), "{button:?} moved it");
+    }
+
+    // With nothing dragged, Escape is the name field's again.
+    tree.update_in(&mut cx, |t, window, cx| {
+        t.select(Some("a.txt"));
+        t.start_rename(window, cx)
+    });
+    cx.run_until_parked();
+    assert!(tree.read_with(&cx, |t, cx| t.editing(cx)).is_some());
+    cx.simulate_keystrokes("escape");
+    assert!(tree.read_with(&cx, |t, cx| t.editing(cx)).is_none());
+}
+
+/// A right click on one of the folders selected keeps them all, and is
+/// where the menu's New File and Paste put things.
+#[gpui::test]
+async fn a_right_click_picks_the_folder_among_those_selected(cx: &mut TestAppContext) {
+    let files: Vec<String> = (1..=5).map(|n| format!("f{n}/file")).collect();
+    let (_dir, _main, _workspace, tree, mut cx) = files_panel(cx, &files);
+    let none = gpui::Modifiers::none();
+    let cmd = cx.update(|_, cx| gpui::Modifiers::secondary_key(cx));
+    let click = |selector, button, modifiers, cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        let at = cx.debug_bounds(selector).expect(selector).center();
+        cx.simulate_mouse_down(at, button, modifiers);
+        cx.simulate_mouse_up(at, button, modifiers);
+        cx.run_until_parked();
+    };
+    let state = |cx: &mut VisualTestContext| {
+        tree.read_with(cx, |t, _| {
+            let all = t.all_selected();
+            let all: Vec<String> = all.iter().map(|p| p.display().to_string()).collect();
+            (all.join(" "), t.target_folder().display().to_string())
+        })
+    };
+    let is = |all: &str, target: &str| (all.to_string(), target.to_string());
+    click("tree-row-f1", MouseButton::Left, cmd, &mut cx);
+    click("tree-row-f3", MouseButton::Left, cmd, &mut cx);
+    assert_eq!(state(&mut cx), is("f1 f3", "f3"));
+    click("tree-row-f1", MouseButton::Right, none, &mut cx);
+    assert_eq!(state(&mut cx), is("f1 f3", "f1"));
+    // A range still starts where it would have without the menu.
+    cx.simulate_keystrokes("escape");
+    click(
+        "tree-row-f4",
+        MouseButton::Left,
+        gpui::Modifiers::shift(),
+        &mut cx,
+    );
+    assert_eq!(state(&mut cx), is("f3 f4", "f4"));
+    // One that isn't selected is selected by itself.
+    click("tree-row-f2", MouseButton::Right, none, &mut cx);
+    assert_eq!(state(&mut cx), is("f2", "f2"));
+}
+
 /// A tab opened through a linked folder goes along when its file moves or
 /// is renamed by its real path, so saving doesn't bring the old one back.
 /// Moving the link itself leaves tabs of what it points to alone.

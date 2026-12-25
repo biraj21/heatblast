@@ -27,7 +27,8 @@
 //! Rows dragged onto a folder, a file in it, or the empty space below for
 //! the top, are moved there. The folder they'd go in is tinted, contents
 //! and all, and a closed one held over opens. Only this worktree's own
-//! files are taken.
+//! files are taken. Escape ends the drag, and a click that slips onto the
+//! next row isn't one ([`DRAG_MEANT`]).
 //!
 //! New File, New Folder and Rename are typed in place, as in VS Code and
 //! Zed: a row with a name field opens at the top of the folder, or the
@@ -58,7 +59,7 @@ use std::time::Duration;
 
 use gpui::{
     App, Bounds, ClickEvent, ClipboardEntry, ClipboardItem, Context, ElementId, Entity,
-    EventEmitter, FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, Pixels,
+    EventEmitter, FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, Pixels, Point,
     ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window, actions,
     div, prelude::*, px, uniform_list,
 };
@@ -179,6 +180,9 @@ pub struct DraggedFile {
     /// What's dragged, as [`Selection::paths`] gives it. Set when the drag
     /// starts, so drawing the rows doesn't list a big selection each time.
     paths: OnceCell<Rc<[PathBuf]>>,
+    /// Ends the drag on Escape. Dropped with the drag, so Escape is only
+    /// taken while there's one.
+    escape: OnceCell<Subscription>,
 }
 
 impl DraggedFile {
@@ -226,6 +230,16 @@ impl Selection {
         self.others.retain(&keep);
         if self.lead.as_ref().is_some_and(|lead| !keep(lead)) {
             self.lead = self.others.pop_last();
+        }
+    }
+
+    /// Makes `path` the one picked last, if it's one of them. A range still
+    /// starts where it would have.
+    fn pick(&mut self, path: &Path) {
+        if let Some(path) = self.others.take(path) {
+            let lead = self.lead.replace(path);
+            self.anchor = self.anchor.take().or_else(|| lead.clone());
+            self.others.extend(lead);
         }
     }
 
@@ -360,6 +374,8 @@ pub struct FileTree {
     /// The selection as a mouse press found it, for the row pressed to put
     /// back if the press may be the start of dragging it.
     before_press: Option<Selection>,
+    /// Where the mouse was pressed, until it has been [`DRAG_MEANT`] away.
+    pressed_at: Option<Point<Pixels>>,
     /// What's being dragged out of this tree, while it is.
     dragging: Option<Rc<[PathBuf]>>,
     /// The folder a drag would drop into, drawn tinted.
@@ -405,6 +421,7 @@ impl FileTree {
             expanded: BTreeSet::from([PathBuf::new()]),
             selection: Selection::default(),
             before_press: None,
+            pressed_at: None,
             dragging: None,
             drop_folder: None,
             drop_folder_next: None,
@@ -1180,6 +1197,20 @@ impl FileTree {
         label.into()
     }
 
+    /// Whether the drag is meant, rather than a click that slipped. Until it
+    /// is, nothing is tinted, opened or moved. It's the mouse that has to
+    /// move, not rows scrolling under it.
+    fn drag_meant(&mut self, window: &Window) -> bool {
+        let mouse = window.mouse_position();
+        if self
+            .pressed_at
+            .is_some_and(|at| (mouse - at).magnitude() >= DRAG_MEANT)
+        {
+            self.pressed_at = None;
+        }
+        self.pressed_at.is_none()
+    }
+
     /// Whether `folder` can take `paths`: they aren't going into
     /// themselves, and aren't all there already.
     fn can_drop(paths: &[PathBuf], folder: &Path) -> bool {
@@ -1192,7 +1223,8 @@ impl FileTree {
     /// scrolling, or as files come and go. The tree is laid out before its
     /// rows, which then say their folder; it's settled after the frame.
     fn aim(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
-        self.drop_folder_next = bounds.contains(&window.mouse_position()).then(PathBuf::new);
+        let over = self.drag_meant(window) && bounds.contains(&window.mouse_position());
+        self.drop_folder_next = over.then(PathBuf::new);
         let tree = cx.weak_entity();
         cx.defer(move |cx| {
             let _ = tree.update(cx, |this, cx| {
@@ -1240,8 +1272,15 @@ impl FileTree {
     /// Files were let go over `folder`: the row that was under the mouse
     /// says so, whatever was tinted a frame before. Those from another
     /// worktree, whose tree was shown when the drag began, aren't taken.
-    fn dropped(&mut self, dragged: &DraggedFile, folder: &Path, cx: &mut Context<Self>) {
+    fn dropped(
+        &mut self,
+        dragged: &DraggedFile,
+        folder: &Path,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if dragged.root == self.root
+            && self.drag_meant(window)
             && let Some(paths) = dragged.paths.get()
             && Self::can_drop(paths, folder)
         {
@@ -1361,6 +1400,7 @@ impl FileTree {
                         let dragged = DraggedFile {
                             root: self.root.clone(),
                             paths: OnceCell::new(),
+                            escape: OnceCell::new(),
                         };
                         let tree = cx.entity().downgrade();
                         let into = if entry.kind.is_dir() {
@@ -1426,11 +1466,13 @@ impl FileTree {
                             })
                         })
                         // A right click picks the row the menu acts on, or
-                        // keeps all that's selected if it's one of them.
+                        // keeps all that's selected if it's one of them: New
+                        // File and Paste then go by the row clicked.
                         .on_mouse_down(MouseButton::Right, {
                             let path = entry.path.clone();
                             cx.listener(move |this, _, window, cx| {
                                 this.press(&path, false, window, cx);
+                                this.selection.pick(&path);
                             })
                         })
                         .on_click(cx.listener({
@@ -1440,6 +1482,15 @@ impl FileTree {
                         .on_drag(dragged, {
                             let tree = tree.clone();
                             move |dragged, _, _, cx| {
+                                // Before any key binding, wherever the keyboard is.
+                                dragged.escape.get_or_init(|| {
+                                    cx.intercept_keystrokes(|event, window, cx| {
+                                        if event.keystroke.key == "escape" {
+                                            cx.stop_active_drag(window);
+                                            cx.stop_propagation();
+                                        }
+                                    })
+                                });
                                 let label = tree
                                     .update(cx, |tree, _| tree.drag_started(&path, dragged))
                                     .unwrap_or_default();
@@ -1451,16 +1502,17 @@ impl FileTree {
                             el.on_prepaint(move |bounds, window, cx| {
                                 let over = bounds.contains(&window.mouse_position());
                                 let _ = tree.update(cx, |tree, _| {
-                                    // Unset, the mouse is outside the tree, over
-                                    // a part of the row that's scrolled away.
+                                    // Unset, the drag isn't meant yet, or the mouse
+                                    // is outside the tree, over a part of the row
+                                    // that's scrolled away.
                                     if over && tree.drop_folder_next.is_some() {
                                         tree.drop_folder_next = Some(into);
                                     }
                                 });
                             })
                         })
-                        .on_drop(cx.listener(move |this, dragged: &DraggedFile, _, cx| {
-                            this.dropped(dragged, &into, cx)
+                        .on_drop(cx.listener(move |this, dragged: &DraggedFile, window, cx| {
+                            this.dropped(dragged, &into, window, cx)
                         }))
                         .into_any_element()
                     }
@@ -1577,6 +1629,7 @@ impl Render for FileTree {
         if !cx.has_active_drag() {
             self.dragging = None;
             self.drop_folder = None;
+            self.opening = None;
         }
         div()
             .id("file-tree")
@@ -1621,7 +1674,10 @@ impl Render for FileTree {
             // New File goes at the top.
             // While a name is typed, a click away from it makes it, and
             // the selection is left for when that's done.
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                // Any button, as GPUI drops what's dragged when any is let
+                // go: a click on the way isn't meant to.
+                this.pressed_at = Some(event.position);
                 if this.edit.is_some() {
                     this.before_press = None;
                     return;
@@ -1637,8 +1693,8 @@ impl Render for FileTree {
                 })
             })
             // The rows take what's let go on them; this is the space below.
-            .on_drop(cx.listener(|this, dragged: &DraggedFile, _, cx| {
-                this.dropped(dragged, Path::new(""), cx)
+            .on_drop(cx.listener(|this, dragged: &DraggedFile, window, cx| {
+                this.dropped(dragged, Path::new(""), window, cx)
             }))
             .when(
                 self.drop_folder
@@ -1687,6 +1743,11 @@ impl Render for FileTree {
             })
     }
 }
+
+/// How far the mouse has to have been from where it was pressed for a drag
+/// to be meant. GPUI starts one after 2px, which a click easily slips by. It's
+/// under half a row, so from the middle of one the next can still be reached.
+const DRAG_MEANT: f64 = 10.;
 
 /// How long files are held over a closed folder before it opens.
 const OPEN_WHEN_HELD: Duration = Duration::from_millis(600);

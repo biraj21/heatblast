@@ -16,6 +16,7 @@ use anyhow::Context as _;
 use gpui::{SharedString, UniformListScrollHandle};
 
 use crate::git::{self, Commit, Divided};
+use crate::refresh::Load;
 
 /// How many commits each page reads.
 pub const PAGE: usize = 10;
@@ -48,14 +49,12 @@ pub struct History {
     /// Pages read ahead from the same snapshot. Growing the read size as
     /// pagination advances avoids running Git once for every small page.
     buffered: VecDeque<Commit>,
+    /// Older commits are left to read past those.
     beyond_buffer: bool,
-    /// Older commits are left to read.
-    pub more: bool,
     /// The read under way, by number, so one overtaken by a newer read is
     /// dropped when it finishes.
     pub reading: Option<u64>,
-    pub loaded: bool,
-    pub error: Option<SharedString>,
+    pub load: Load,
     pub scroll: UniformListScrollHandle,
 }
 
@@ -83,11 +82,15 @@ impl History {
     /// Whether the list is out of date for a worktree whose HEAD is `head`
     /// and whose base is `base`: never read, failed, or either moved since.
     pub fn stale(&self, head: Option<&str>, base: Option<&Base>) -> bool {
-        let settled = self.reading.is_none() && (!self.loaded || self.error.is_some());
-        settled
+        (self.reading.is_none() && self.load != Load::Done)
             || self.invalidated
             || self.asked.as_deref() != head
             || self.asked_base.as_ref() != base
+    }
+
+    /// Whether older commits than those shown are left.
+    pub fn more(&self) -> bool {
+        self.beyond_buffer || !self.buffered.is_empty()
     }
 
     pub fn invalidate(&mut self) {
@@ -103,19 +106,18 @@ impl History {
         self.asked = head.map(String::from);
         self.asked_base.clone_from(&base);
         self.invalidated = false;
-        self.error = None;
         if head.is_none() {
             self.commits.clear();
             self.divided = None;
             self.buffered.clear();
             self.beyond_buffer = false;
-            self.more = false;
-            self.loaded = true;
+            self.load = Load::Done;
             self.reading = None;
             return None;
         }
         let id = NEXT_READ.fetch_add(1, Ordering::Relaxed);
         self.reading = Some(id);
+        self.load = Load::Never;
         Some(Read {
             id,
             skip: 0,
@@ -128,13 +130,12 @@ impl History {
     /// The next page of older commits, unless a read is under way or
     /// there are none.
     pub fn next_page(&mut self) -> Option<Read> {
-        if self.reading.is_some() || !self.more {
+        if self.reading.is_some() || !self.more() {
             return None;
         }
         if !self.buffered.is_empty() {
             self.commits
                 .extend(self.buffered.drain(..PAGE.min(self.buffered.len())));
-            self.more = self.beyond_buffer || !self.buffered.is_empty();
             return None;
         }
         let divided = self.divided.clone()?;
@@ -156,8 +157,7 @@ impl History {
             return false;
         }
         self.reading = None;
-        self.loaded = true;
-        match result {
+        self.load = match result {
             Ok(Page {
                 commits,
                 more,
@@ -174,11 +174,10 @@ impl History {
                     self.base.clone_from(&read.base);
                 }
                 self.beyond_buffer = more;
-                self.more = more || !self.buffered.is_empty();
-                self.error = None;
+                Load::Done
             }
-            Err(error) => self.error = Some(format!("{error:#}").into()),
-        }
+            Err(error) => Load::Failed(format!("{error:#}").into()),
+        };
         true
     }
 
@@ -187,7 +186,7 @@ impl History {
     /// in the list yet.
     pub fn line(&self) -> Option<(usize, SharedString)> {
         let new = self.divided.as_ref()?.new.len();
-        let rows = self.commits.len() + usize::from(self.more);
+        let rows = self.commits.len() + usize::from(self.more());
         let base = self.base.as_ref()?;
         (new > 0 && new < rows).then(|| (new, base.name.clone()))
     }
@@ -344,7 +343,7 @@ mod tests {
         assert!(!history.finish(&next, page(0..10, false)));
         assert_eq!(history.commits.len(), 10);
         assert!(history.finish(&again, page(1..11, true)));
-        assert!(history.more);
+        assert!(history.more());
     }
 
     #[test]
@@ -374,11 +373,11 @@ mod tests {
         let mut history = History::default();
         let read = history.reread(Some("a"), None).unwrap();
         history.finish(&read, Err(anyhow::anyhow!("git failed")));
-        assert!(history.error.is_some());
+        assert!(history.load.error().is_some());
         assert!(history.stale(Some("a"), None));
 
         assert!(history.reread(None, None).is_none());
-        assert!(history.loaded && history.commits.is_empty() && history.error.is_none());
+        assert!(history.load == Load::Done && history.commits.is_empty());
         assert!(!history.stale(None, None));
     }
 
@@ -413,7 +412,7 @@ mod tests {
                 assert!(history.finish(&next, run(repo, &next)));
             }
         }
-        assert!(history.error.is_none(), "{:?}", history.error);
+        assert_eq!(history.load, Load::Done);
         history
     }
 
@@ -441,7 +440,7 @@ mod tests {
             ["feat 2", "feat 1", "main 3", "main 2", "first"]
         );
         assert_eq!(history.line(), Some((2, "main".into())));
-        assert!(!history.more);
+        assert!(!history.more());
 
         // Without a base, or with one that's gone, there's only the list.
         let gone = Base {
@@ -477,7 +476,7 @@ mod tests {
         add(&repo, "feat 11");
         add(&repo, "feat 12");
         let history = read(&repo, Some(base(&repo)), 0);
-        assert!(history.more);
+        assert!(history.more());
         assert_eq!((history.commits.len(), line(&history)), (PAGE, None));
         let history = read(&repo, Some(base(&repo)), 1);
         assert_eq!((history.commits.len(), line(&history)), (20, Some(12)));
@@ -487,7 +486,7 @@ mod tests {
         let all = git::run(&repo, &["log", "--format=%s"]).unwrap();
         assert_eq!(subjects(&history), all.lines().collect::<Vec<_>>());
         assert_eq!(line(&history), Some(12));
-        assert!(!history.more);
+        assert!(!history.more());
     }
 
     #[test]
@@ -515,7 +514,7 @@ mod tests {
         add(&repo, "apart");
         let history = read(&repo, Some(base(&repo)), 0);
         assert_eq!(subjects(&history), ["apart"]);
-        assert_eq!((line(&history), history.more), (None, false));
+        assert_eq!((line(&history), history.more()), (None, false));
     }
 
     #[test]

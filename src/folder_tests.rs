@@ -68,7 +68,7 @@ fn wait_for_projects(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) 
     wait_for(cx, "the projects and the config", |cx| {
         workspace.read_with(cx, |w, _| {
             let loaded = |p: &Project| p.loaded && !p.worktrees.is_empty();
-            w.projects.iter().all(loaded) && !w.config_saving
+            w.projects.iter().all(loaded) && w.config_save.is_idle()
         })
     });
 }
@@ -138,17 +138,7 @@ async fn a_folder_is_added_with_its_repositories(cx: &mut TestAppContext) {
         w.toggle_star(&folder, cx);
         w.set_folder_owner(&folder, None, cx);
         // One that began before it was moved doesn't put it back.
-        w.apply_project(
-            &folder,
-            super::super::folders::load(
-                &folder,
-                Origin {
-                    owner: acme.clone(),
-                    ..Origin::default()
-                },
-            ),
-            cx,
-        );
+        w.apply_project(&folder, super::super::folders::load(&folder), cx);
         assert_eq!(w.sidebar_roots().last(), Some(&folder));
     });
     wait_for_projects(&workspace, &mut cx);
@@ -164,7 +154,7 @@ async fn a_folder_is_added_with_its_repositories(cx: &mut TestAppContext) {
     again.read_with(&second, |w, _| {
         assert_eq!(w.sidebar_roots().last(), Some(&folder));
         let project = w.project(&folder).unwrap();
-        assert!(project.is_folder && w.is_starred(project, &folder));
+        assert!(project.is_folder() && w.is_starred(project, &folder));
     });
     assert!(second.debug_bounds("folder-work").is_some());
 }
@@ -311,10 +301,10 @@ async fn a_folder_made_a_repository_keeps_its_tabs(cx: &mut TestAppContext) {
     pick(&mut cx, &[&folder]);
     let is_project = |w: &Workspace| {
         let project = w.project(&folder).unwrap();
-        !project.is_folder && project.loaded && w.is_starred(project, &folder)
+        !project.is_folder() && project.loaded && w.is_starred(project, &folder)
     };
     wait_for(&mut cx, "the project", |cx| {
-        workspace.read_with(cx, |w, _| is_project(w) && !w.config_saving)
+        workspace.read_with(cx, |w, _| is_project(w) && w.config_save.is_idle())
     });
     workspace.read_with(&cx, |w, _| {
         assert_eq!(w.projects.len(), 1);
@@ -329,6 +319,28 @@ async fn a_folder_made_a_repository_keeps_its_tabs(cx: &mut TestAppContext) {
             w.projects.len() == 1 && w.config.folders.is_empty() && is_project(w)
         })
     });
+}
+
+/// A read that began while it was a folder says nothing about the
+/// repository it is now, whether it worked or not.
+#[gpui::test]
+async fn a_late_read_of_a_folder_leaves_the_repository_alone(cx: &mut TestAppContext) {
+    let (dir, folder) = folder_of(&[]);
+    fs::create_dir(&folder).unwrap();
+    run_git(&folder, &["init", "-q"]);
+    run_git(&folder, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| {
+        w.insert_project(folder.clone(), cx);
+        for read in [&folder, &folder.join("gone")] {
+            w.apply_project(&folder, super::super::folders::load(read), cx);
+            let project = w.project(&folder).unwrap();
+            assert_eq!(project.error, None);
+            assert!(!project.loaded && project.worktrees.is_empty());
+        }
+    });
+    wait_for_projects(&workspace, &mut cx);
 }
 
 /// A folder made a worktree of a repository elsewhere is only listed as
@@ -391,7 +403,7 @@ async fn a_folder_made_a_worktree_has_one_row(cx: &mut TestAppContext) {
         copy.update(cx, |w, cx| w.save_config(cx));
         wait_for(cx, "one row in each copy", |cx| {
             copy.read_with(cx, |w, _| {
-                let idle = w.queue.is_idle() && !w.config_saving;
+                let idle = w.queue.is_idle() && w.config_save.is_idle();
                 idle && w.projects.len() == 1 && w.projects[0].worktrees.len() == 2
             })
         });
@@ -415,7 +427,7 @@ async fn a_folder_made_a_worktree_has_one_row(cx: &mut TestAppContext) {
             w.refresh_all(cx);
         });
         wait_for(&mut cx, "Git's list", |cx| {
-            workspace.read_with(cx, |w, _| w.queue.is_idle() && !w.config_saving)
+            workspace.read_with(cx, |w, _| w.queue.is_idle() && w.config_save.is_idle())
         });
         workspace.read_with(&cx, |w, _| {
             assert_eq!(w.visible_worktrees(), [feat.clone(), app.clone()]);
@@ -451,7 +463,7 @@ async fn a_path_another_repository_has_now_is_only_its(cx: &mut TestAppContext) 
         let refresh = |cx: &mut VisualTestContext| {
             workspace.update(cx, |w, cx| w.refresh_all(cx));
             wait_for(cx, "Git's lists", |cx| {
-                workspace.read_with(cx, |w, _| w.queue.is_idle() && !w.config_saving)
+                workspace.read_with(cx, |w, _| w.queue.is_idle() && w.config_save.is_idle())
             });
         };
         if was_folder {

@@ -81,7 +81,7 @@ impl Workspace {
             .config
             .project(project)
             .and_then(|p| p.base_branch.clone());
-        let detected = self.project(project).and_then(|p| p.base.as_ref());
+        let detected = self.project(project).and_then(|p| p.base());
         let detect = picked.is_some().then(|| {
             let root = project.clone();
             outlined_button("detect-base", "Use Detected")

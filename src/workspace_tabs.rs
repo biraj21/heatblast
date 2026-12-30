@@ -114,7 +114,7 @@ impl Workspace {
                     title: name.into(),
                     detail,
                     whole: Some(paths::display(within).into()),
-                    faded: editor.disk() == Disk::Deleted,
+                    faded: *editor.disk() == Disk::Deleted,
                     dirty: editor.is_dirty(),
                 }
             }

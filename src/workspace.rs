@@ -51,7 +51,7 @@ use crate::git::{self, WorktreeEntry};
 use crate::highlight;
 use crate::history::{self, History};
 use crate::icons::Icon;
-use crate::refresh::{self, Job};
+use crate::refresh::{self, Job, Load, Turn};
 use crate::scm;
 use crate::shared_files::{self, ShareMode, SharedFile};
 use crate::terminal::{self, TerminalEvent, TerminalView};
@@ -113,25 +113,36 @@ const SETTLE: Duration = Duration::from_millis(200);
 const SETTLE_AT_MOST: Duration = Duration::from_secs(1);
 
 struct Project {
-    /// A plain folder, not a repository: it's here for its terminals and
-    /// files, and has no changes or history. Its one worktree is itself.
-    is_folder: bool,
-    reflogs: Arc<Mutex<git::Reflogs>>,
+    kind: ProjectKind,
     root: PathBuf,
     name: SharedString,
     expanded: bool,
+    worktrees: Vec<Worktree>,
+    error: Option<SharedString>,
+    loaded: bool,
+}
+
+enum ProjectKind {
+    /// A plain folder, not a repository: it's here for its terminals and
+    /// files, and has no changes or history. Its one worktree is itself.
+    Folder {
+        /// The GitHub user or organisation it was put under.
+        owner: Option<String>,
+    },
+    Repo(Repo),
+}
+
+/// What only a repository has.
+#[derive(Default)]
+struct Repo {
+    reflogs: Arc<Mutex<git::Reflogs>>,
     base: Option<String>,
-    /// The commit `base` pointed at, to notice it moving.
-    base_commit: Option<String>,
     /// The shared `.git` folder, watched for Git's own changes.
     git_dir: Option<PathBuf>,
     origin: Origin,
-    worktrees: Vec<Worktree>,
     /// Worktrees made here that Git may not list yet, already open in a
     /// tab: removing the project closes them too.
     made: Vec<PathBuf>,
-    error: Option<SharedString>,
-    loaded: bool,
 }
 
 /// Whose a project is, from its remote `origin`.
@@ -407,11 +418,10 @@ impl DiffState {
     /// What to show instead of the files when there are none to show, and
     /// whether it's an error.
     fn placeholder(&self, review: Review) -> Option<(SharedString, bool)> {
-        if let Some(error) = &self.error {
-            return Some((error.clone(), true));
-        }
-        if !self.loaded {
-            return Some(("Loading changes…".into(), false));
+        match &self.load {
+            Load::Failed(error) => return Some((error.clone(), true)),
+            Load::Never => return Some(("Loading changes…".into(), false)),
+            Load::Done => {}
         }
         if !self.files.is_empty() {
             return None;
@@ -430,7 +440,7 @@ impl DiffState {
     /// for a worktree no longer shown, whose diff can hold up to 100,000
     /// lines. Showing it again reads it again, as it does anyway.
     fn unload(&mut self) {
-        if !self.loaded {
+        if self.load == Load::Never {
             return;
         }
         self.parked = scroll_anchor(self).or(self.parked.take());
@@ -441,7 +451,7 @@ impl DiffState {
         self.rows = Rc::default();
         self.file_rows = Vec::new();
         self.scroll.reset(0);
-        self.loaded = false;
+        self.load = Load::Never;
         // Colours on their way are for what was let go.
         self.generation += 1;
     }
@@ -468,15 +478,14 @@ struct DiffState {
     rows: Rc<Vec<Row>>,
     /// The row where each file starts, for jumping to it.
     file_rows: Vec<usize>,
-    loaded: bool,
-    loading: bool,
-    error: Option<SharedString>,
+    load: Load,
+    /// The read under way. The review since the base has it for both, as
+    /// they're read together.
+    reading: Turn,
     scroll: DiffScroll,
     base: Option<String>,
     /// Why the changes aren't since the base, when they can't be.
     problem: Option<String>,
-    /// Something changed while loading, so load again when done.
-    stale: bool,
     /// Big files the person asked to see.
     expanded: HashSet<PathBuf>,
     /// In the Changes tab, how many of `files` are staged: they come first.
@@ -487,9 +496,7 @@ struct DiffState {
     /// The file last picked in the panel, as in `reveal`: its header is
     /// marked, since one near the end can't be scrolled to the top.
     picked_file: Option<(PathBuf, bool)>,
-    /// A colour job is running, and another was asked for meanwhile.
-    coloring: bool,
-    color_again: bool,
+    coloring: Turn,
     /// Where it was scrolled to when it was put away, to go back to once
     /// it's read again.
     parked: Option<ScrollAnchor>,
@@ -615,13 +622,9 @@ enum Modal {
         input: Entity<TextInput>,
         /// The branch a new branch starts from, picked from a dropdown.
         start: Entity<BranchSelect>,
-        /// The project's branches and remotes, to tell a new branch from an
-        /// existing one; empty until loaded.
-        branches: Vec<git::Branch>,
-        remotes: Vec<String>,
-        /// Whether `branches` and `remotes` have loaded: until then, empty
-        /// says nothing, not "no remotes".
-        loaded: bool,
+        /// To tell a new branch from an existing one. `None` until loaded,
+        /// which says nothing, not "no remotes".
+        refs: Option<Refs>,
         /// Where the worktree would go, worked out when the name changes
         /// rather than on every frame: finding a free folder looks at disk.
         target: Option<PathBuf>,
@@ -710,9 +713,7 @@ pub struct Workspace {
     config_broken: bool,
     /// The config as last read or saved, to merge with another copy's.
     config_base: Config,
-    /// A save is running, and the config changed again since it started.
-    config_saving: bool,
-    config_save_again: bool,
+    config_save: Turn,
     config_written: Arc<Mutex<Written>>,
     /// When quitting stops waiting for the config, once it's begun.
     quit_by: Option<Instant>,
@@ -939,8 +940,7 @@ impl Workspace {
         let mut workspace = Self {
             config_path,
             config_base: config.clone(),
-            config_saving: false,
-            config_save_again: false,
+            config_save: Turn::Idle,
             config_written: Default::default(),
             quit_by: None,
             config_waiters: Vec::new(),
@@ -1046,19 +1046,14 @@ impl Workspace {
     /// of Heatblast that's saving too, and a slow disk mustn't stall the
     /// window. Saves take turns; a change made during one is saved after.
     fn save_config(&mut self, cx: &mut Context<Self>) {
-        if self.config_broken {
+        if self.config_broken || !self.config_save.start() {
             return;
         }
-        if self.config_saving {
-            self.config_save_again = true;
-            return;
-        }
-        self.config_saving = true;
         cx.spawn(async move |this, cx| {
             // Read once whatever asked for this is done, so several changes
             // made together are one save.
             let Ok((sent, base, path, slot, turn)) = this.update(cx, |this, _| {
-                this.config_save_again = false;
+                this.config_save = Turn::Running;
                 let slot = this.config_written.clone();
                 // No other save is going on, so this doesn't wait.
                 let turn = slot.lock().unwrap_or_else(PoisonError::into_inner).turn;
@@ -1079,11 +1074,10 @@ impl Workspace {
                 )
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.config_saving = false;
+                let mut again = this.config_save.finish();
                 if let Ok(mut written) = this.config_written.try_lock() {
                     written.done = None;
                 }
-                let mut again = std::mem::take(&mut this.config_save_again);
                 let saved = result.is_ok();
                 match result {
                     Ok(None) => {}
@@ -1122,7 +1116,7 @@ impl Workspace {
     /// Another copy of Heatblast that's stuck, or a slow repository, can't
     /// hold up a quit, or a logout, for long.
     fn save_config_now(&mut self) -> anyhow::Result<()> {
-        if !self.config_saving || self.config_broken {
+        if self.config_save.is_idle() || self.config_broken {
             return Ok(());
         }
         // One deadline, however many times quitting saves.
@@ -1175,7 +1169,7 @@ impl Workspace {
 
     /// Sharing uses saved settings, including any changes the user just made.
     fn config_ready(&mut self) -> impl Future<Output = bool> + use<> {
-        let pending = self.config_saving.then(|| {
+        let pending = (!self.config_save.is_idle()).then(|| {
             let (sender, receiver) = oneshot::channel();
             self.config_waiters.push(sender);
             receiver
@@ -1220,14 +1214,14 @@ impl Workspace {
         // its tabs kept: only what it's listed as changes.
         let config = &self.config;
         self.projects
-            .retain(|p| !p.is_folder || config.project(&p.root).is_none());
+            .retain(|p| !p.is_folder() || config.project(&p.root).is_none());
         // Those first, so one that's a repository now is added below.
         let removed: Vec<PathBuf> = self
             .projects
             .iter()
-            .filter(|p| match p.is_folder {
-                true => self.config.folder(&p.root).is_none(),
-                false => self.config.project(&p.root).is_none(),
+            .filter(|p| match p.kind {
+                ProjectKind::Folder { .. } => self.config.folder(&p.root).is_none(),
+                ProjectKind::Repo(_) => self.config.project(&p.root).is_none(),
             })
             .map(|p| p.root.clone())
             .collect();
@@ -1265,7 +1259,7 @@ impl Workspace {
             .into_iter()
             .map(|project| {
                 let root = project.root.clone();
-                if project.is_folder {
+                if project.is_folder() {
                     self.make_way_for_folder(&root, cx);
                 }
                 self.projects.push(project);
@@ -1276,8 +1270,8 @@ impl Workspace {
         // One moved to another owner there is moved here.
         for folder in &self.config.folders {
             let listed = self.projects.iter_mut().find(|p| p.root == folder.path);
-            if let Some(project) = listed.filter(|p| p.is_folder) {
-                project.origin.owner.clone_from(&folder.owner);
+            if let Some(ProjectKind::Folder { owner }) = listed.map(|p| &mut p.kind) {
+                owner.clone_from(&folder.owner);
             }
         }
         if !added.is_empty() || !removed.is_empty() {
@@ -1317,7 +1311,8 @@ impl Workspace {
         // on where nothing can reach them.
         let made = self
             .project(root)
-            .map(|p| p.made.clone())
+            .and_then(Project::repo)
+            .map(|repo| repo.made.clone())
             .unwrap_or_default();
         for path in worktrees.iter().chain(&made).chain([&root.to_path_buf()]) {
             self.forget_worktree_state(path, cx);
@@ -1798,7 +1793,7 @@ impl Workspace {
         else {
             return;
         };
-        if !diff.loaded {
+        if diff.load == Load::Never {
             return;
         }
         let Some((file, staged)) = diff.reveal.take() else {
@@ -1834,7 +1829,7 @@ impl Workspace {
     fn refresh_all(&mut self, cx: &mut Context<Self>) {
         for project in &self.projects {
             self.queue.request(Job::Project(project.root.clone()));
-            if project.is_folder {
+            if project.is_folder() {
                 continue;
             }
             for worktree in project.worktrees.iter().filter(|w| w.is_live()) {
@@ -1889,32 +1884,27 @@ impl Workspace {
     }
 
     fn start_project_job(&mut self, root: PathBuf, job: Job, cx: &mut Context<Self>) {
-        let reflogs = self
-            .project(&root)
-            .map(|p| p.reflogs.clone())
-            .unwrap_or_default();
-        let origin = self
-            .project(&root)
-            .map(|p| p.origin.clone())
-            .unwrap_or_default();
+        let Some(project) = self.project(&root) else {
+            self.queue.finished(&job);
+            return;
+        };
+        let known = project
+            .repo()
+            .map(|repo| (repo.reflogs.clone(), repo.origin.clone()));
         let base_override = self
             .config
             .project(&root)
             .and_then(|p| p.base_branch.clone());
-        let is_folder = self.is_folder(&root);
         cx.spawn(async move |this, cx| {
             let task_root = root.clone();
             let result = cx
                 .background_spawn(async move {
-                    if is_folder {
-                        return folders::load(&task_root, origin);
-                    }
-                    load_project(
-                        &task_root,
-                        base_override,
-                        origin,
-                        &mut reflogs.lock().unwrap_or_else(|e| e.into_inner()),
-                    )
+                    let Some((reflogs, origin)) = known else {
+                        return folders::load(&task_root);
+                    };
+                    let mut reflogs = reflogs.lock().unwrap_or_else(|e| e.into_inner());
+                    let read = load_project(&task_root, base_override, origin, &mut reflogs);
+                    ProjectState::Repo(read)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -1953,18 +1943,28 @@ impl Workspace {
         .detach();
     }
 
-    fn apply_project(
-        &mut self,
-        root: &Path,
-        result: anyhow::Result<ProjectState>,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_project(&mut self, root: &Path, state: ProjectState, cx: &mut Context<Self>) {
         let Some(project) = self.projects.iter_mut().find(|p| p.root == root) else {
             return;
         };
+        let read = match (&mut project.kind, state) {
+            (ProjectKind::Folder { .. }, ProjectState::Folder(read)) => {
+                read.map(|()| (vec![folders::entry(root)], HashMap::new()))
+            }
+            (ProjectKind::Repo(repo), ProjectState::Repo(read)) => read.map(|state| {
+                repo.base = state.base;
+                repo.git_dir = state.git_dir;
+                repo.origin = state.origin;
+                (state.worktrees, state.bases)
+            }),
+            // It was the other kind when this read began. Another was asked
+            // for when that changed.
+            (ProjectKind::Folder { .. }, ProjectState::Repo(_))
+            | (ProjectKind::Repo(_), ProjectState::Folder(_)) => return,
+        };
         project.loaded = true;
-        let state = match result {
-            Ok(state) => state,
+        let (entries, mut bases) = match read {
+            Ok(read) => read,
             Err(error) => {
                 project.error = Some(format!("{error:#}").into());
                 return;
@@ -1972,14 +1972,13 @@ impl Workspace {
         };
         project.error = None;
         let first_list = project.worktrees.is_empty();
-        let mut bases = state.bases;
         let mut old: HashMap<PathBuf, Worktree> = project
             .worktrees
             .drain(..)
             .map(|w| (w.entry.path.clone(), w))
             .collect();
         let mut stale = Vec::new();
-        for entry in state.worktrees {
+        for entry in entries {
             let previous = old.remove(&entry.path);
             let base = bases.remove(&entry.path).unwrap_or_default();
             // Only worktrees whose commit, branch or base moved need Git
@@ -2000,20 +1999,15 @@ impl Workspace {
                 gone: false,
             });
         }
-        project.base = state.base;
-        project.base_commit = state.base_commit;
-        project.git_dir = state.git_dir;
-        // Whose a folder is was picked, maybe since this job began.
-        if !project.is_folder {
-            project.origin = state.origin;
-        }
-        let owner = project.origin.owner.clone();
+        let owner = project.owner().map(str::to_string);
         let listed: HashSet<PathBuf> = project
             .worktrees
             .iter()
             .map(|w| w.entry.path.clone())
             .collect();
-        project.made.retain(|path| !listed.contains(path));
+        if let Some(repo) = project.repo_mut() {
+            repo.made.retain(|path| !listed.contains(path));
+        }
         let mut forget = Vec::new();
         for (gone, previous) in old {
             self.queue.cancel(&Job::Worktree(gone.clone()));
@@ -2146,7 +2140,7 @@ impl Workspace {
         for project in &self.projects {
             // Something in the home folder changes all the time, so a folder
             // that has it all isn't watched: Refresh reads its files again.
-            if project.is_folder && home.as_ref().is_some_and(|h| h.starts_with(&project.root)) {
+            if project.is_folder() && home.as_ref().is_some_and(|h| h.starts_with(&project.root)) {
                 continue;
             }
             for worktree in &project.worktrees {
@@ -2155,7 +2149,7 @@ impl Workspace {
                     folders.insert(worktree.entry.path.clone());
                 }
             }
-            if let Some(git_dir) = &project.git_dir {
+            if let Some(git_dir) = project.repo().and_then(|repo| repo.git_dir.as_ref()) {
                 places.add_git_dir(git_dir, &project.root);
                 if !folders.iter().any(|folder| git_dir.starts_with(folder)) {
                     folders.insert(git_dir.clone());
@@ -2442,16 +2436,14 @@ impl Workspace {
         window.focus(&focus, cx);
 
         // The project's base branch is the usual start, so it's chosen.
-        let base = self.project(&project).and_then(|p| p.base.clone());
+        let base = self.project(&project).and_then(Project::base).cloned();
         let root = project.clone();
         let field = start.clone();
         let id = self.open_modal(Modal::NewWorktree {
             project,
             input,
             start,
-            branches: Vec::new(),
-            remotes: Vec::new(),
-            loaded: false,
+            refs: None,
             target: None,
             fetch: true,
             open: Arc::new(()),
@@ -2459,16 +2451,11 @@ impl Workspace {
             busy: false,
         });
         let loaded = move |this: &mut Self, list: &[git::Branch], names, cx: &mut Context<Self>| {
-            if let Some(Modal::NewWorktree {
-                branches,
-                remotes,
-                loaded,
-                ..
-            }) = this.modal_for(id)
-            {
-                *branches = list.to_vec();
-                *remotes = names;
-                *loaded = true;
+            if let Some(Modal::NewWorktree { refs, .. }) = this.modal_for(id) {
+                *refs = Some(Refs {
+                    branches: list.to_vec(),
+                    remotes: names,
+                });
                 this.new_worktree_changed(cx);
             }
         };
@@ -2520,8 +2507,7 @@ impl Workspace {
         let Some(Modal::NewWorktree {
             project,
             input,
-            branches,
-            remotes,
+            refs,
             target,
             error,
             ..
@@ -2531,6 +2517,7 @@ impl Workspace {
         };
         *error = None;
         let typed = input.read(cx).text().trim().to_string();
+        let Refs { branches, remotes } = refs.as_ref().unwrap_or(&NO_REFS);
         let checkout = git::checkout(branches, remotes, &typed);
         *target = (!typed.is_empty() && checkout.problem(&typed).is_none())
             .then(|| git::default_worktree_path(&home, project, checkout.branch(&typed)));
@@ -2543,8 +2530,7 @@ impl Workspace {
             start,
             fetch,
             open,
-            remotes,
-            loaded,
+            refs,
             busy,
             error,
             ..
@@ -2554,7 +2540,7 @@ impl Workspace {
         };
         // As the checkbox shows it: off, and disabled, only when it's known
         // there's no remote. Before the list loads, fetching finds out.
-        let fetch = *fetch && (!*loaded || !remotes.is_empty());
+        let fetch = *fetch && refs.as_ref().is_none_or(|refs| !refs.remotes.is_empty());
         let still_open = Arc::downgrade(open);
         if *busy {
             return;
@@ -2572,7 +2558,7 @@ impl Workspace {
         *error = None;
         let root = project.clone();
         let home = self.worktrees_home.clone();
-        let start = start.or_else(|| self.project(&root).and_then(|p| p.base.clone()));
+        let start = start.or_else(|| self.project(&root).and_then(Project::base).cloned());
         let config_path = self.config_path.clone();
         let config_ready = self.config_ready();
         let id = self.modal_id;
@@ -2633,14 +2619,15 @@ impl Workspace {
                     this.refresh_project(&root, cx);
                     // Its project was removed while it was made: nothing
                     // opens in it, where nothing could reach it.
-                    let Some(project) = this.projects.iter_mut().find(|p| p.root == root) else {
+                    let project = this.projects.iter_mut().find(|p| p.root == root);
+                    let Some(repo) = project.and_then(Project::repo_mut) else {
                         if this.modal_for(id).is_some() {
                             this.modal = None;
                         }
                         cx.notify();
                         return;
                     };
-                    project.made.push(path.clone());
+                    repo.made.push(path.clone());
                     // Its row would be out of sight in a folded project.
                     this.set_expanded(&root, true, cx);
                     if this.modal_for(id).is_some() {
@@ -2733,7 +2720,7 @@ impl Workspace {
         // What its branch may have been merged into: the branch it was made
         // from, and the project's base.
         let Ok(bases) = this.read_with(cx, |this, _| {
-            let project = this.project(root).and_then(|p| p.base.clone());
+            let project = this.project(root).and_then(Project::base).cloned();
             this.base_of(path)
                 .into_iter()
                 .chain(project)
@@ -4218,19 +4205,18 @@ impl Workspace {
         if session.scm.running {
             return;
         }
-        let diff = &mut session.diff;
-        if diff.loading {
-            diff.stale = true;
+        if !session.diff.reading.start() {
             return;
         }
-        diff.loading = true;
-        diff.stale = false;
-        let since_expanded = diff.expanded.clone();
+        let since_expanded = session.diff.expanded.clone();
         let local_expanded = session.local.expanded.clone();
         // The first time, a diff shows as plain text while it's coloured.
         // After that it's coloured before it replaces the one on screen,
         // mostly from the cache, so it doesn't flash plain as agents work.
-        let colour = |d: &DiffState| (d.loaded && !d.colors.is_empty(), d.color_cache.clone());
+        let colour = |d: &DiffState| {
+            let now = d.load != Load::Never && !d.colors.is_empty();
+            (now, d.color_cache.clone())
+        };
         let ((since_now, since_cache), (local_now, local_cache)) =
             (colour(&session.diff), colour(&session.local));
         let actions_done = session.scm.actions_done;
@@ -4262,11 +4248,10 @@ impl Workspace {
                 let Some(session) = this.sessions.get_mut(&path) else {
                     return;
                 };
-                session.diff.loading = false;
+                let again = session.diff.reading.finish();
                 // An action finished, or started, while this read: it may
                 // show files as they were before it, so it's read again.
                 if session.scm.running || session.scm.actions_done != actions_done {
-                    session.diff.stale = false;
                     this.load_diff(&path, cx);
                     return;
                 }
@@ -4284,9 +4269,9 @@ impl Workspace {
                                 }
                             }
                             Err(error) => {
-                                session.diff.loaded = true;
-                                session.diff.error =
-                                    Some(format!("Couldn't compare branches. {error:#}").into());
+                                session.diff.load = Load::Failed(
+                                    format!("Couldn't compare branches. {error:#}").into(),
+                                );
                                 session.diff.problem = None;
                             }
                         }
@@ -4303,22 +4288,19 @@ impl Workspace {
                         session.scm.read_landed(&session.local);
                     }
                     Err(error) => {
-                        let error: SharedString = format!("{error:#}").into();
-                        for diff in [&mut session.diff, &mut session.local] {
-                            diff.loaded = true;
-                            diff.error = Some(error.clone());
-                        }
+                        let failed = Load::Failed(format!("{error:#}").into());
+                        session.diff.load = failed.clone();
+                        session.local.load = failed;
                     }
                 }
                 session.rebuild_panel();
-                let stale = session.diff.stale;
                 if let Some(statuses) = statuses {
                     this.set_files(&path, Some(statuses), cx);
                 }
                 for review in colour_later {
                     this.color_diff(&path, review, cx);
                 }
-                if stale {
+                if again {
                     this.load_diff(&path, cx);
                 }
                 this.reveal_in_diff(&path, Review::Since);
@@ -4337,11 +4319,9 @@ impl Workspace {
         let Some(diff) = self.sessions.get_mut(path).map(|s| s.review_mut(review)) else {
             return;
         };
-        if diff.coloring {
-            diff.color_again = true;
+        if !diff.coloring.start() {
             return;
         }
-        diff.coloring = true;
         let (files, cache, generation) = (
             diff.files.clone(),
             diff.color_cache.clone(),
@@ -4357,8 +4337,7 @@ impl Workspace {
                 let Some(diff) = this.sessions.get_mut(&path).map(|s| s.review_mut(review)) else {
                     return;
                 };
-                diff.coloring = false;
-                let again = std::mem::take(&mut diff.color_again);
+                let again = diff.coloring.finish();
                 if diff.generation == generation {
                     diff.colors = Arc::new(colors);
                     cx.notify();
@@ -4835,7 +4814,8 @@ impl Workspace {
         }
         self.project_of(worktree)
             .and_then(|root| self.project(root))
-            .and_then(|p| p.base.clone())
+            .and_then(Project::base)
+            .cloned()
     }
 
     /// Why `worktree` isn't compared with the branch it was made from.
@@ -4849,7 +4829,8 @@ impl Workspace {
             .find(|p| {
                 p.root == worktree
                     || p.worktrees.iter().any(|w| w.entry.path == worktree)
-                    || p.made.iter().any(|made| made == worktree)
+                    || p.repo()
+                        .is_some_and(|repo| repo.made.iter().any(|made| made == worktree))
             })
             .map(|p| p.root.as_path())
     }
@@ -4876,7 +4857,7 @@ impl Workspace {
     fn worktree_title(&self, path: &Path) -> String {
         let label = self.worktree_label(path);
         match self.project_of(path).and_then(|root| self.project(root)) {
-            Some(project) if !project.is_folder => format!("{} / {label}", project.name),
+            Some(project) if !project.is_folder() => format!("{} / {label}", project.name),
             _ => label,
         }
     }
@@ -4941,30 +4922,78 @@ impl Project {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| crate::paths::display(&root));
+        let origin = Origin {
+            owner,
+            config_changed: None,
+        };
         Self {
-            is_folder: false,
+            kind: ProjectKind::Repo(Repo {
+                origin,
+                ..Repo::default()
+            }),
             root,
             name: name.into(),
             expanded,
-            base: None,
-            base_commit: None,
-            git_dir: None,
-            origin: Origin {
-                owner,
-                config_changed: None,
-            },
-            reflogs: Arc::default(),
             worktrees: Vec::new(),
-            made: Vec::new(),
             error: None,
             loaded: false,
         }
     }
+
+    fn is_folder(&self) -> bool {
+        matches!(self.kind, ProjectKind::Folder { .. })
+    }
+
+    fn repo(&self) -> Option<&Repo> {
+        match &self.kind {
+            ProjectKind::Folder { .. } => None,
+            ProjectKind::Repo(repo) => Some(repo),
+        }
+    }
+
+    fn repo_mut(&mut self) -> Option<&mut Repo> {
+        match &mut self.kind {
+            ProjectKind::Folder { .. } => None,
+            ProjectKind::Repo(repo) => Some(repo),
+        }
+    }
+
+    /// The branch its worktrees are compared with, unless they were made
+    /// from another.
+    fn base(&self) -> Option<&String> {
+        self.repo()?.base.as_ref()
+    }
+
+    /// The GitHub user or organisation it's listed under.
+    fn owner(&self) -> Option<&str> {
+        match &self.kind {
+            ProjectKind::Folder { owner } => owner.as_deref(),
+            ProjectKind::Repo(repo) => repo.origin.owner.as_deref(),
+        }
+    }
 }
 
-struct ProjectState {
+/// A project's branches and the names of its remotes.
+struct Refs {
+    branches: Vec<git::Branch>,
+    remotes: Vec<String>,
+}
+
+static NO_REFS: Refs = Refs {
+    branches: Vec::new(),
+    remotes: Vec::new(),
+};
+
+/// A project as just read, or why it couldn't be: as the kind it was when the
+/// read began, which may have changed since.
+enum ProjectState {
+    /// Whether the folder is there.
+    Folder(anyhow::Result<()>),
+    Repo(anyhow::Result<RepoState>),
+}
+
+struct RepoState {
     base: Option<String>,
-    base_commit: Option<String>,
     git_dir: Option<PathBuf>,
     origin: Origin,
     worktrees: Vec<WorktreeEntry>,
@@ -4978,7 +5007,7 @@ fn load_project(
     base_override: Option<String>,
     origin: Origin,
     reflogs: &mut git::Reflogs,
-) -> anyhow::Result<ProjectState> {
+) -> anyhow::Result<RepoState> {
     if !root.exists() {
         anyhow::bail!("{} no longer exists", crate::paths::display(root));
     }
@@ -4992,7 +5021,6 @@ fn load_project(
         .filter(|entry| !entry.is_bare && is_ours(entry))
         .collect();
     let base = base_override.or_else(|| git::detect_base(root));
-    let base_commit = base.as_deref().and_then(|base| git::resolve(root, base));
     let bases = git::worktree_bases(
         root,
         &worktrees,
@@ -5001,9 +5029,8 @@ fn load_project(
         reflogs,
     );
     let origin = origin.read(root, git_dir.as_deref());
-    Ok(ProjectState {
+    Ok(RepoState {
         base,
-        base_commit,
         git_dir,
         origin,
         worktrees,
@@ -5189,13 +5216,12 @@ fn take_files(
     // Kept on the line being read, wherever it moved, or where it was
     // when it was put away.
     let anchor = scroll_anchor(diff).or(diff.parked.take());
-    diff.loaded = true;
+    diff.load = Load::Done;
     diff.files = Arc::new(files);
     diff.staged = staged;
     diff.rows = Rc::new(rows.rows);
     diff.file_rows = rows.file_rows;
     diff.scroll.reset(diff.rows.len());
-    diff.error = None;
     diff.generation += 1;
     let colour_later = colors.is_none();
     diff.colors = Arc::new(colors.unwrap_or_default());
@@ -6086,7 +6112,7 @@ impl Render for Workspace {
                             .or_else(|| {
                                 let groups = this.projects_by_owner();
                                 let mut all = groups.iter().flat_map(|group| &group.projects);
-                                let (_, first) = all.find(|(_, project)| !project.is_folder)?;
+                                let (_, first) = all.find(|(_, project)| !project.is_folder())?;
                                 Some(first.root.clone())
                             });
                         if let Some(project) = project {
@@ -6554,17 +6580,17 @@ impl Workspace {
             return hint();
         };
         if history.commits.is_empty() {
-            let (text, is_error) = match (&history.error, history.loaded) {
-                (Some(error), _) => (error.clone(), true),
-                (None, false) => ("Reading the history…".into(), false),
-                (None, true) => ("No commits yet.".into(), false),
+            let (text, is_error) = match &history.load {
+                Load::Failed(error) => (error.clone(), true),
+                Load::Never => ("Reading the history…".into(), false),
+                Load::Done => ("No commits yet.".into(), false),
             };
             return sidebar_hint(text)
                 .when(is_error, |el| el.text_color(theme::red()))
                 .into_any_element();
         }
         // The Load More button is the last row, so it follows the commits.
-        let rows = history.commits.len() + usize::from(history.more);
+        let rows = history.commits.len() + usize::from(history.more());
         let list_path = path.clone();
         div()
             .flex_1()
@@ -6584,7 +6610,7 @@ impl Workspace {
                 // Room for the last row, moved down by the line's gap.
                 .pb(px(4. + history.line().map_or(0., |_| BASE_LINE_GAP))),
             )
-            .when_some(history.error.clone(), |el, error| {
+            .when_some(history.load.error().cloned(), |el, error| {
                 el.child(sidebar_hint(error).text_color(theme::red()))
             })
             .into_any_element()
@@ -7150,7 +7176,7 @@ impl Workspace {
         let project = self
             .project_of(&path)
             .and_then(|root| self.project(root))
-            .filter(|p| !p.is_folder)
+            .filter(|p| !p.is_folder())
             .map(|p| p.name.clone());
 
         let header = div()
@@ -7392,7 +7418,7 @@ impl Workspace {
             let conflicts = session.map_or(0, |s| s.scm.status.conflicts.len());
             let text = match conflicts {
                 0 => text,
-                _ if review == Review::Since || is_error || !diff.loaded => text,
+                _ if review == Review::Since || is_error || diff.load == Load::Never => text,
                 1 => "One file has merge conflicts. Resolve it, then stage it from the CHANGES \
                       panel."
                     .into(),
@@ -7843,7 +7869,8 @@ impl Workspace {
             Row::Note(f) => {
                 let file = &diff.files[*f];
                 let expanded = diff.expanded.contains(&file.path);
-                let opening = diff.loading && expanded;
+                let reading = !diff.reading.is_idle();
+                let opening = reading && expanded;
                 let text = if file.binary {
                     "Binary file, not shown".to_string()
                 } else if file.status == FileStatus::Staged {
@@ -7852,7 +7879,7 @@ impl Workspace {
                         .to_string()
                 } else if let Some(diff::Unread::TooLarge(bytes)) = file.unread {
                     format!("New file of {}, too big to show", file_size(bytes))
-                } else if expanded && !diff.loading && file.collapsed {
+                } else if expanded && !reading && file.collapsed {
                     "Expanded diff budget exhausted".to_string()
                 } else if let Some(diff::Unread::Later(bytes)) = file.unread {
                     format!("New file of {}, not read yet", file_size(bytes))
@@ -8098,9 +8125,7 @@ impl Workspace {
                 project,
                 input,
                 start,
-                branches,
-                remotes,
-                loaded,
+                refs,
                 target,
                 fetch,
                 error,
@@ -8109,10 +8134,11 @@ impl Workspace {
             }) => {
                 let project = self.project(project);
                 let name = project.map(|p| p.name.as_str()).unwrap_or_default();
-                let base = project.and_then(|p| p.base.as_deref()).map(git::short_ref);
+                let base = project.and_then(Project::base).map(|b| git::short_ref(b));
                 let branch = input.read(cx).text().trim().to_string();
                 // Decided as creating it decides, so what it says is what
                 // happens.
+                let Refs { branches, remotes } = refs.as_ref().unwrap_or(&NO_REFS);
                 let checkout =
                     (!branch.is_empty()).then(|| git::checkout(branches, remotes, &branch));
                 let existing = checkout.as_ref().is_some_and(git::Checkout::exists);
@@ -8134,7 +8160,7 @@ impl Workspace {
                 // An existing local branch is opened as it is, and there's
                 // nothing to fetch without a remote.
                 let opens_local = matches!(checkout, Some(git::Checkout::Local(_)));
-                let no_remotes = *loaded && remotes.is_empty();
+                let no_remotes = refs.is_some() && remotes.is_empty();
                 let can_fetch = !opens_local && !no_remotes;
                 let fetch_label = if no_remotes {
                     "Fetch first (this repository has no remotes)".to_string()

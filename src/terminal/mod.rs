@@ -276,19 +276,9 @@ pub struct TerminalView {
     reply_budget: ReplyBudget,
     layout: Rc<Cell<Layout>>,
     scroll_remainder: Pixels,
-    /// Whether the left button is down making a selection.
-    selecting: bool,
-    /// Where the mouse was last seen while selecting, which may be outside
-    /// the terminal or the window.
-    drag_at: Point<Pixels>,
-    /// Scrolling while the selection is dragged past the top or bottom.
-    drag_scroll: Option<Task<()>>,
-    /// Text an input method is still composing, such as Japanese before the
-    /// word is chosen or an accent waiting for its letter. It is drawn at the
-    /// cursor but only sent once committed.
-    marked_text: Option<String>,
-    /// The part of `marked_text` the input method has selected, in UTF-16.
-    marked_selection: Option<Range<usize>>,
+    /// The left button is down making a selection.
+    selecting: Option<Drag>,
+    marked: Option<Marked>,
     /// The buttons pressed while the program had the mouse, in the order
     /// pressed, so each one's release, and any drag, go to the program too.
     mouse_buttons: Vec<mouse::Button>,
@@ -329,6 +319,24 @@ pub struct TerminalView {
     hangup: Hangup,
     _events: Task<()>,
     _subscriptions: [Subscription; 3],
+}
+
+/// A selection being made with the mouse.
+struct Drag {
+    /// Where the mouse was last seen, which may be outside the terminal or
+    /// the window.
+    at: Point<Pixels>,
+    /// Scrolling while it's past the top or bottom.
+    scroll: Option<Task<()>>,
+}
+
+/// Text an input method is still composing, such as Japanese before the word
+/// is chosen or an accent waiting for its letter. It is drawn at the cursor
+/// but only sent once committed.
+struct Marked {
+    text: String,
+    /// The part the input method has selected, in UTF-16.
+    selection: Option<Range<usize>>,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -700,11 +708,8 @@ impl TerminalView {
             reply_budget: ReplyBudget::new(),
             layout: Rc::default(),
             scroll_remainder: px(0.),
-            selecting: false,
-            drag_at: Point::default(),
-            drag_scroll: None,
-            marked_text: None,
-            marked_selection: None,
+            selecting: None,
+            marked: None,
             mouse_buttons: Vec::new(),
             mouse_cell: None,
             shown_link: Rc::default(),
@@ -1556,7 +1561,7 @@ impl TerminalView {
             cx.notify();
         } else if cfg!(target_os = "macos")
             && event.is_held
-            && self.marked_text.is_none()
+            && self.marked.is_none()
             && let Some(text) = keys::typed_text(ks)
         {
             // Held down, a key repeats. Left to the input handler, macOS
@@ -1715,7 +1720,7 @@ impl TerminalView {
     /// key up already or in a window behind.
     fn shows_links(&self, modifiers: &Modifiers, window: &Window, cx: &App) -> bool {
         let held = opens_links(modifiers, cx) && window.is_window_active();
-        !self.selecting && (held || self.pressed_link.is_some())
+        self.selecting.is_none() && (held || self.pressed_link.is_some())
     }
 
     /// The mouse moved, over the terminal or not: draws again if that
@@ -1819,9 +1824,10 @@ impl TerminalView {
             _ => SelectionType::Simple,
         };
         self.term.lock().selection = Some(Selection::new(kind, point, side));
-        self.selecting = true;
-        self.drag_at = event.position;
-        self.drag_scroll = None;
+        self.selecting = Some(Drag {
+            at: event.position,
+            scroll: None,
+        });
         cx.notify();
     }
 
@@ -1833,7 +1839,7 @@ impl TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        if self.selecting || self.pressed_link.is_some() {
+        if self.selecting.is_some() || self.pressed_link.is_some() {
             return;
         }
         if let Some(mode) = self.program_has_mouse(&event.modifiers) {
@@ -1867,26 +1873,27 @@ impl TerminalView {
                     let (point, side) = self.grid_point(from);
                     self.term.lock().selection =
                         Some(Selection::new(SelectionType::Simple, point, side));
-                    self.selecting = true;
-                    self.drag_scroll = None;
+                    self.selecting = Some(Drag {
+                        at: event.position,
+                        scroll: None,
+                    });
                 }
             }
         }
-        if !self.selecting {
+        let Some(drag) = &mut self.selecting else {
             return;
-        }
+        };
         // The release went somewhere else, such as a menu that tracked
         // the mouse: the selection ends here rather than stay stuck.
         if event.pressed_button != Some(MouseButton::Left) {
             self.end_selection(cx);
             return;
         }
-        self.drag_at = event.position;
-        self.extend_selection();
-        if self.layout.get().drag_scroll(self.drag_at.y) == 0 {
-            self.drag_scroll = None;
-        } else if self.drag_scroll.is_none() {
-            self.drag_scroll = Some(cx.spawn(async move |this, cx| {
+        drag.at = event.position;
+        if self.layout.get().drag_scroll(drag.at.y) == 0 {
+            drag.scroll = None;
+        } else if drag.scroll.is_none() {
+            drag.scroll = Some(cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(DRAG_SCROLL_EVERY).await;
                     let more = this.update(cx, |this, cx| this.drag_scroll_step(cx));
@@ -1896,6 +1903,7 @@ impl TerminalView {
                 }
             }));
         }
+        self.extend_selection();
         cx.notify();
     }
 
@@ -1904,11 +1912,13 @@ impl TerminalView {
     /// the button is up, the selection was cleared, or the terminal isn't
     /// shown.
     fn drag_scroll_step(&mut self, cx: &mut Context<Self>) -> bool {
-        let lines = self.layout.get().drag_scroll(self.drag_at.y);
+        let Some(drag) = &mut self.selecting else {
+            return false;
+        };
+        let lines = self.layout.get().drag_scroll(drag.at.y);
         let mut term = self.term.lock();
-        if !self.selecting || !self.on_screen || lines == 0 || term.selection.is_none() {
-            drop(term);
-            self.drag_scroll = None;
+        if !self.on_screen || lines == 0 || term.selection.is_none() {
+            drag.scroll = None;
             return false;
         }
         term.scroll_display(Scroll::Delta(lines));
@@ -1921,7 +1931,10 @@ impl TerminalView {
     /// Moves the selection's moving end to the cell under the mouse, or
     /// the nearest one on screen when the mouse is outside.
     fn extend_selection(&mut self) {
-        let (point, side) = self.grid_point(self.drag_at);
+        let Some(drag) = &self.selecting else {
+            return;
+        };
+        let (point, side) = self.grid_point(drag.at);
         if let Some(selection) = self.term.lock().selection.as_mut() {
             selection.update(point, side);
         }
@@ -1930,8 +1943,7 @@ impl TerminalView {
     /// The left button is up: the selection is made, or dropped if it's
     /// empty, as after a plain click.
     fn end_selection(&mut self, cx: &mut Context<Self>) {
-        self.selecting = false;
-        self.drag_scroll = None;
+        self.selecting = None;
         let mut term = self.term.lock();
         if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
             term.selection = None;
@@ -2021,8 +2033,8 @@ impl TerminalView {
             drop(term);
             // Scrolling while selecting takes the selection along, to
             // the cell now under the mouse.
-            if self.selecting {
-                self.drag_at = event.position;
+            if let Some(drag) = &mut self.selecting {
+                drag.at = event.position;
                 self.extend_selection();
             }
         }
@@ -2041,7 +2053,7 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let marked = self.marked_text.as_deref()?;
+        let marked = &self.marked.as_ref()?.text;
         let range = clamp_utf16(marked, range);
         *adjusted_range = Some(range.clone());
         Some(utf16_slice(marked, range).to_string())
@@ -2053,9 +2065,12 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let end = self.marked_text.as_deref().map_or(0, utf16_len);
+        let range = self.marked.as_ref().map_or(0..0, |marked| {
+            let end = utf16_len(&marked.text);
+            marked.selection.clone().unwrap_or(end..end)
+        });
         Some(UTF16Selection {
-            range: self.marked_selection.clone().unwrap_or(end..end),
+            range,
             reversed: false,
         })
     }
@@ -2065,12 +2080,13 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.marked_text.as_deref().map(|text| 0..utf16_len(text))
+        self.marked
+            .as_ref()
+            .map(|marked| 0..utf16_len(&marked.text))
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.marked_text = None;
-        self.marked_selection = None;
+        self.marked = None;
         cx.notify();
     }
 
@@ -2083,8 +2099,7 @@ impl EntityInputHandler for TerminalView {
     ) {
         // Whatever was being composed was never sent, so replacing it means
         // sending only the result.
-        self.marked_text = None;
-        self.marked_selection = None;
+        self.marked = None;
         if !self.exited && !text.is_empty() {
             self.send_input(text.as_bytes().to_vec());
         }
@@ -2099,13 +2114,10 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if new_text.is_empty() {
-            self.marked_text = None;
-            self.marked_selection = None;
-        } else {
-            self.marked_selection = new_selected_range.map(|r| clamp_utf16(new_text, r));
-            self.marked_text = Some(new_text.to_string());
-        }
+        self.marked = (!new_text.is_empty()).then(|| Marked {
+            text: new_text.to_string(),
+            selection: new_selected_range.map(|r| clamp_utf16(new_text, r)),
+        });
         cx.notify();
     }
 
@@ -2127,10 +2139,9 @@ impl EntityInputHandler for TerminalView {
         let grid = term.grid();
         let at = term::point_to_viewport(grid.display_offset(), grid.cursor.point)?;
         drop(term);
-        let before = self
-            .marked_text
-            .as_deref()
-            .map_or(0, |text| utf16_slice(text, 0..range.start).width());
+        let before = self.marked.as_ref().map_or(0, |marked| {
+            utf16_slice(&marked.text, 0..range.start).width()
+        });
         let col = (at.column.0 + before).min(layout.cols - 1);
         Some(Bounds::new(
             point(
@@ -2469,7 +2480,7 @@ impl Render for TerminalView {
         let sender = self.sender.clone();
         let layout = self.layout.clone();
         let focused = crate::focus::has_keyboard(&self.focus_handle, window);
-        let marked = self.marked_text.clone();
+        let marked = self.marked.as_ref().map(|marked| marked.text.clone());
         let focus_handle = self.focus_handle.clone();
         let view = cx.entity();
         let drawn = view.clone();
@@ -4262,7 +4273,7 @@ mod tests {
         // Released out of the window: the selection is made and scrolling
         // stops.
         cx.simulate_mouse_up(above, MouseButton::Left, none);
-        assert!(!view.read_with(&cx, |view, _| view.selecting));
+        assert!(view.read_with(&cx, |view, _| view.selecting.is_none()));
         let released = offset();
         step(&mut cx, 5);
         assert_eq!(offset(), released);
@@ -4295,7 +4306,7 @@ mod tests {
         assert_eq!(start.line.0, 2 - 10);
         assert_eq!(end.line.0, 4);
         cx.simulate_mouse_up(cell(4.5, 2.5), MouseButton::Left, none);
-        assert!(!view.read_with(&cx, |view, _| view.selecting));
+        assert!(view.read_with(&cx, |view, _| view.selecting.is_none()));
     }
 
     #[gpui::test]

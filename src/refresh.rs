@@ -12,6 +12,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+use gpui::SharedString;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Job {
     /// Re-read a project's list of worktrees and its base branch.
@@ -96,6 +98,53 @@ impl Queue {
     }
 }
 
+/// Work done one at a time: asked for again while it runs, it runs once more
+/// afterwards, since what it read may already be stale.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Turn {
+    #[default]
+    Idle,
+    Running,
+    RunAgain,
+}
+
+impl Turn {
+    /// Whether to start now. If it's running already, it's to run again.
+    pub fn start(&mut self) -> bool {
+        let idle = self.is_idle();
+        *self = if idle { Turn::Running } else { Turn::RunAgain };
+        idle
+    }
+
+    /// It's done. Says whether it was asked for again meanwhile.
+    pub fn finish(&mut self) -> bool {
+        std::mem::take(self) == Turn::RunAgain
+    }
+
+    pub fn is_idle(self) -> bool {
+        self == Turn::Idle
+    }
+}
+
+/// How the last read of something went.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Load {
+    #[default]
+    Never,
+    Done,
+    /// Why it couldn't be read. What was read before may still be shown.
+    Failed(SharedString),
+}
+
+impl Load {
+    pub fn error(&self) -> Option<&SharedString> {
+        match self {
+            Load::Failed(error) => Some(error),
+            Load::Never | Load::Done => None,
+        }
+    }
+}
+
 /// How many refreshes run at once. Each runs a few Git processes that are
 /// mostly waiting on the disk, so a handful in parallel is a good use of a
 /// machine, while more would just compete with the agents for it.
@@ -128,6 +177,16 @@ mod tests {
         queue.finished(&w("b"));
         queue.finished(&w("c"));
         assert!(queue.is_idle());
+    }
+
+    #[test]
+    fn what_is_asked_for_while_it_runs_runs_once_more() {
+        let mut turn = Turn::default();
+        assert!(turn.start());
+        assert!(!turn.finish() && turn.is_idle());
+        assert!(turn.start());
+        assert!(!turn.start() && !turn.start());
+        assert!(turn.finish() && turn.is_idle());
     }
 
     #[test]

@@ -350,7 +350,7 @@ pub(super) fn panel_rows(scm: &ScmState, local: &DiffState, since: &DiffState) -
     }
     rows.push(PanelRow::Header(Part::Since));
     if !scm.folded.contains(&Part::Since) {
-        if let Some(error) = &since.error {
+        if let Some(error) = since.load.error() {
             rows.push(PanelRow::Empty(error.clone()));
             return rows;
         }
@@ -548,13 +548,12 @@ impl Workspace {
             return sidebar_hint("Loading changes…").into_any_element();
         };
         let (diff, local) = (&session.diff, &session.local);
-        let error = local.error.clone();
-        if let Some(error) = error {
-            return sidebar_hint(error)
+        if let Some(error) = local.load.error() {
+            return sidebar_hint(error.clone())
                 .text_color(theme::red())
                 .into_any_element();
         }
-        if !diff.loaded || !local.loaded {
+        if diff.load == Load::Never || local.load == Load::Never {
             return sidebar_hint("Loading changes…").into_any_element();
         }
         let list_path = path.clone();
@@ -1678,7 +1677,7 @@ impl Workspace {
             None => session.insert(item),
         };
         session.reveal_tab(ix);
-        let loaded = session.review(review).loaded;
+        let loaded = session.review(review).load != Load::Never;
         window.focus(&self.focus_handle, cx);
         if current && loaded {
             self.reveal_in_diff(worktree, review);

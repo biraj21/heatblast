@@ -78,7 +78,7 @@ impl Workspace {
     /// several, which one a new worktree would be in is a guess, so that's
     /// left to the + beside each.
     fn render_welcome_buttons(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let one = self.projects.iter().filter(|p| !p.is_folder).count() == 1;
+        let one = self.projects.iter().filter(|p| !p.is_folder()).count() == 1;
         div()
             .flex_none()
             .max_w_full()

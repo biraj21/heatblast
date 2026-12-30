@@ -210,23 +210,62 @@ pub enum EditorEvent {
 }
 
 /// How the file on disk compares with what's open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Disk {
     Same,
-    /// Changed on disk while there are edits here.
-    Changed,
+    /// Changed on disk while there are edits here, to what has this hash.
+    Changed(u64),
     Deleted,
-    /// It can't be read back: it's grown too big, isn't text anymore, or
-    /// can't be opened. Saving asks before replacing it.
-    Unreadable,
+    /// It can't be read back, and why: it's grown too big, isn't text
+    /// anymore, or can't be opened. Saving asks before replacing it.
+    Unreadable(SharedString),
 }
 
 enum View {
     Loading,
     Unsupported(SharedString),
-    Ready(Entity<EditorState>),
+    Ready(Box<Text>),
     /// An image, shown, not edited.
     Image(ImageFile),
+}
+
+/// A file open as text, to edit.
+struct Text {
+    state: Entity<EditorState>,
+    shown: Shown,
+    /// The text as last read or saved, to tell whether it's been edited.
+    saved: Rope,
+    dirty: bool,
+    format: Format,
+    /// The file on disk as last read or saved, or as accepted with "Keep
+    /// mine", by a hash of its bytes. Saving over anything else asks first.
+    known: u64,
+    /// The file's permissions when last read, for making it again if it's
+    /// deleted.
+    permissions: fs::Permissions,
+    /// "Use the file on disk" was asked for: the next good read replaces
+    /// the edits. Until then they're kept, and still count as edits.
+    take_disk: bool,
+    /// Find's matches.
+    marks: FindMarks,
+    /// How many more frames may scroll sideways to the match Find moved to.
+    reveal_tries: u8,
+    /// What Find was set to when its bar was clicked, while the click is
+    /// handled.
+    find_clicked: Option<FindSettings>,
+    _subscriptions: [Subscription; 4],
+}
+
+/// Which side of a file is shown: its text, or what that renders as.
+enum Shown {
+    Source,
+    /// The rendered text, once it's drawn or has the keyboard. It has that
+    /// while it's shown, so Select All works before anything in it is
+    /// clicked.
+    Markdown(Option<Entity<TextViewState>>),
+    /// The picture, once drawn, and a hash of the text it's of, so it's
+    /// decoded again only when the text changes.
+    Svg(Option<(u64, Arc<gpui::Image>)>),
 }
 
 pub struct FileEditor {
@@ -235,29 +274,12 @@ pub struct FileEditor {
     real_path: Option<PathBuf>,
     window: AnyWindowHandle,
     view: View,
-    /// The text as last read or saved, to tell whether it's been edited.
-    saved: Option<Rope>,
-    format: Format,
-    /// The file on disk as last read or saved, or as accepted with "Keep
-    /// mine", by a hash of its bytes. Saving over anything else asks first.
-    known: Option<u64>,
-    /// A newer file on disk that conflicts with the edits here.
-    conflict: Option<u64>,
-    /// The file's permissions when last read, for making it again if it's
-    /// deleted.
-    permissions: Option<fs::Permissions>,
-    dirty: bool,
     disk: Disk,
-    /// Why the file can't be read back, while `disk` is `Unreadable`.
-    unreadable: Option<SharedString>,
     /// A save that failed, shown until the next one.
     error: Option<SharedString>,
     /// A check of the disk is under way; another was asked for meanwhile.
     checking: bool,
     check_again: bool,
-    /// "Use the file on disk" was asked for: the next good read replaces
-    /// the edits. Until then they're kept, and still count as edits.
-    take_disk: bool,
     /// Saves started, so a read that began before one is known to be stale.
     saves: u64,
     /// Saves under way. The disk isn't read meanwhile.
@@ -265,29 +287,13 @@ pub struct FileEditor {
     /// The last save started; the next one waits for it.
     saving: Option<Shared<Task<bool>>>,
     moving: bool,
-    /// The rendered view of Markdown or SVG is shown, not the text.
-    previewing: bool,
-    /// The rendered Markdown, while it's shown. It has the keyboard then, so
-    /// Select All works before anything in it is clicked.
-    markdown: Option<Entity<TextViewState>>,
     /// Opened as an image, by its name then: a tab stays what it opened
     /// as, so renaming `draft.txt` to `draft.png` keeps its text and edits.
     image: Option<gpui::ImageFormat>,
-    /// The SVG preview's picture, and a hash of the text it's of, so it's
-    /// decoded again only when the text changes.
-    svg: Option<(u64, Arc<gpui::Image>)>,
     /// A match to select once the text has loaded: its line, and its bytes
     /// in that line.
     go_to: Option<(usize, std::ops::Range<usize>)>,
     focus_handle: FocusHandle,
-    /// Find's matches, once there's text.
-    marks: Option<FindMarks>,
-    /// How many more frames may scroll sideways to the match Find moved to.
-    reveal_tries: u8,
-    /// What Find was set to when its bar was clicked, while the click is
-    /// handled.
-    find_clicked: Option<FindSettings>,
-    _subscriptions: Vec<Subscription>,
     /// Lets go of the preview's images when the tab closes.
     _release: Option<Subscription>,
 }
@@ -296,10 +302,13 @@ impl EventEmitter<EditorEvent> for FileEditor {}
 
 impl Focusable for FileEditor {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        match (&self.view, &self.markdown) {
-            (View::Ready(state), _) if !self.previewing => state.read(cx).focus_handle(cx),
-            (_, Some(markdown)) => markdown.read(cx).focus_handle().clone(),
-            _ => self.focus_handle.clone(),
+        let View::Ready(text) = &self.view else {
+            return self.focus_handle.clone();
+        };
+        match &text.shown {
+            Shown::Source => text.state.read(cx).focus_handle(cx),
+            Shown::Markdown(Some(markdown)) => markdown.read(cx).focus_handle().clone(),
+            Shown::Markdown(None) | Shown::Svg(_) => self.focus_handle.clone(),
         }
     }
 }
@@ -309,10 +318,10 @@ struct SaveJob {
     path: PathBuf,
     name: String,
     text: Rope,
-    saved: Option<Rope>,
+    saved: Rope,
     format: Format,
-    known: Option<u64>,
-    permissions: Option<fs::Permissions>,
+    known: u64,
+    permissions: fs::Permissions,
     window: AnyWindowHandle,
 }
 
@@ -324,32 +333,17 @@ impl FileEditor {
             path,
             window: window.window_handle(),
             view: View::Loading,
-            saved: None,
-            format: Format::default(),
-            known: None,
-            conflict: None,
-            permissions: None,
-            dirty: false,
             disk: Disk::Same,
-            unreadable: None,
             error: None,
             checking: false,
             check_again: false,
-            take_disk: false,
             saves: 0,
             saving_now: 0,
             saving: None,
             moving: false,
-            previewing: false,
-            markdown: None,
             image,
-            svg: None,
             go_to: None,
             focus_handle: cx.focus_handle(),
-            marks: None,
-            reveal_tries: 0,
-            find_clicked: None,
-            _subscriptions: Vec::new(),
             _release: None,
         };
         let owner = cx.entity_id().as_u64();
@@ -370,27 +364,37 @@ impl FileEditor {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.opened().is_some_and(|text| text.dirty)
     }
 
-    pub fn disk(&self) -> Disk {
-        self.disk
+    pub fn disk(&self) -> &Disk {
+        &self.disk
+    }
+
+    /// The file's text, unless it's an image, still loading or can't be
+    /// shown.
+    fn opened(&self) -> Option<&Text> {
+        match &self.view {
+            View::Ready(text) => Some(text),
+            View::Loading | View::Unsupported(_) | View::Image(_) => None,
+        }
+    }
+
+    fn opened_mut(&mut self) -> Option<&mut Text> {
+        match &mut self.view {
+            View::Ready(text) => Some(text),
+            View::Loading | View::Unsupported(_) | View::Image(_) => None,
+        }
     }
 
     #[cfg(test)]
     pub fn text(&self, cx: &App) -> Option<String> {
-        match &self.view {
-            View::Ready(state) => Some(state.read(cx).text().to_string()),
-            _ => None,
-        }
+        Some(self.opened()?.state.read(cx).text().to_string())
     }
 
     #[cfg(test)]
     pub fn state(&self) -> Option<Entity<EditorState>> {
-        match &self.view {
-            View::Ready(state) => Some(state.clone()),
-            _ => None,
-        }
+        Some(self.opened()?.state.clone())
     }
 
     /// What the image viewer says about the image, if one is shown.
@@ -411,9 +415,17 @@ impl FileEditor {
         }
     }
 
+    /// Whether rendering its Markdown has begun.
+    #[cfg(test)]
+    pub fn has_markdown(&self) -> bool {
+        self.opened()
+            .is_some_and(|text| matches!(text.shown, Shown::Markdown(Some(_))))
+    }
+
     #[cfg(test)]
     pub fn is_previewing(&self) -> bool {
-        self.previewing
+        self.opened()
+            .is_some_and(|text| !matches!(text.shown, Shown::Source))
     }
 
     #[cfg(test)]
@@ -469,7 +481,7 @@ impl FileEditor {
             self.check_disk(cx);
             return;
         }
-        match (&self.view, read) {
+        match (&mut self.view, read) {
             // A file that vanished while opening.
             (View::Loading, Ok(None)) => {
                 self.view = View::Unsupported("It doesn't exist anymore.".into());
@@ -479,34 +491,18 @@ impl FileEditor {
                 self.view = View::Unsupported(reason)
             }
             (View::Unsupported(_), Ok(None)) => {}
-            (View::Ready(_), Ok(None)) => {
+            (View::Ready(text), Ok(None)) => {
                 self.disk = Disk::Deleted;
-                self.take_disk = false;
+                text.take_disk = false;
             }
-            (View::Ready(state), Ok(Some(file))) => {
-                let state = state.clone();
-                let take = std::mem::take(&mut self.take_disk);
-                if self.known == Some(file.hash) && !take {
-                    self.disk = Disk::Same;
-                    self.unreadable = None;
-                } else if take || !self.dirty {
-                    self.reload(&state, file, window, cx);
-                } else if *state.read(cx).text() == file.contents.text {
-                    // Changed on disk to what's here already.
-                    self.saved = Some(state.read(cx).text().clone());
-                    self.dirty = false;
-                    self.accept(&file);
-                } else {
-                    self.disk = Disk::Changed;
-                    self.conflict = Some(file.hash);
-                }
+            (View::Ready(text), Ok(Some(file))) => {
+                self.disk = text.read_again(file, window, cx);
             }
             // It may come back, such as once a write that replaces it is
             // done. Until then, saving asks first.
-            (View::Ready(_), Err(reason)) => {
-                self.disk = Disk::Unreadable;
-                self.unreadable = Some(reason);
-                self.take_disk = false;
+            (View::Ready(text), Err(reason)) => {
+                self.disk = Disk::Unreadable(reason);
+                text.take_disk = false;
             }
             // Images are read by `image_read`.
             (View::Image(_), _) => {}
@@ -535,15 +531,11 @@ impl FileEditor {
                     self.view = View::Image(file);
                 }
                 self.disk = Disk::Same;
-                self.unreadable = None;
             }
             // The last picture stays, with a note, until it's back.
             Ok(None) if shown => self.disk = Disk::Deleted,
             Ok(None) => self.view = View::Unsupported("It doesn't exist anymore.".into()),
-            Err(reason) if shown => {
-                self.disk = Disk::Unreadable;
-                self.unreadable = Some(reason);
-            }
+            Err(reason) if shown => self.disk = Disk::Unreadable(reason),
             Err(reason) => self.view = View::Unsupported(reason),
         }
         cx.emit(EditorEvent::Changed);
@@ -561,110 +553,27 @@ impl FileEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let View::Ready(state) = &self.view else {
-            return;
-        };
         let Some(kind) = preview::Kind::of(&self.path) else {
             return;
         };
-        self.previewing = !self.previewing;
-        self.markdown = None;
-        if !self.previewing {
-            // Its images aren't shown anymore.
-            preview::release(cx.entity_id().as_u64(), cx);
-            self.svg = None;
-        } else if matches!(kind, preview::Kind::Markdown) {
-            let text = state.read(cx).text().to_string();
-            self.markdown = Some(cx.new(|cx| TextViewState::markdown(&text, cx)));
+        let View::Ready(text) = &mut self.view else {
+            return;
+        };
+        match text.shown {
+            Shown::Source => {
+                text.shown = match kind {
+                    preview::Kind::Markdown => {
+                        let text = text.state.read(cx).text().to_string();
+                        Shown::Markdown(Some(cx.new(|cx| TextViewState::markdown(&text, cx))))
+                    }
+                    preview::Kind::Svg => Shown::Svg(None),
+                };
+            }
+            Shown::Markdown(_) | Shown::Svg(_) => text.show_source(cx),
         }
         let focus = self.focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
-    }
-
-    /// The rendered view of the text in `state`.
-    fn render_preview(
-        &mut self,
-        kind: preview::Kind,
-        state: &Entity<EditorState>,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let text = state.read(cx).text().to_string();
-        match kind {
-            preview::Kind::Markdown => {
-                let folder = self
-                    .path
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_default();
-                let owner = cx.entity_id().as_u64();
-                let markdown = self
-                    .markdown
-                    .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown(&text, cx)))
-                    .clone();
-                markdown.update(cx, |markdown, cx| markdown.set_text(&text, cx));
-                div()
-                    .size_full()
-                    .track_focus(&self.focus_handle)
-                    .debug_selector(|| "markdown-preview".into())
-                    // Before the text view does it, which would trim the
-                    // indentation of selected code too.
-                    .capture_action(|_: &Copy, window, cx| {
-                        let text = gpui_base::TextSelection::selected_text(window, cx);
-                        let text = text.trim_start_matches('\n').trim_end();
-                        if !text.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
-                            cx.stop_propagation();
-                        }
-                    })
-                    // What turns the mouse's presses and drags into a
-                    // selection. It belongs before the text it selects.
-                    .child(gpui_base::TextSelectionLayer)
-                    .child(
-                        TextView::new(&markdown)
-                            .selectable(true)
-                            .scrollable(true)
-                            .image_source(move |uri| preview::markdown_image(&folder, owner, uri))
-                            .size_full()
-                            .px_8()
-                            .py_6(),
-                    )
-                    // The layer hears the whole window's mouse: a drag from
-                    // elsewhere, such as a sidebar's edge, selects nothing.
-                    .contain_text_selection("markdown-selection")
-                    .into_any_element()
-            }
-            preview::Kind::Svg => {
-                let key = hash(text.as_bytes());
-                let image = match &self.svg {
-                    Some((hash, image)) if *hash == key => image.clone(),
-                    old => {
-                        // The picture of the text before isn't shown anymore.
-                        if old.is_some() {
-                            preview::release(cx.entity_id().as_u64(), cx);
-                        }
-                        let image = Arc::new(gpui::Image::from_bytes(
-                            gpui::ImageFormat::Svg,
-                            text.into_bytes(),
-                        ));
-                        self.svg = Some((key, image.clone()));
-                        image
-                    }
-                };
-                let owner = cx.entity_id().as_u64();
-                picture(&self.focus_handle, preview::tracked_image(image, owner))
-            }
-        }
-    }
-
-    /// Takes `file` as what's on disk now.
-    fn accept(&mut self, file: &OnDisk) {
-        self.known = Some(file.hash);
-        self.format = file.contents.format.clone();
-        self.permissions = Some(file.permissions.clone());
-        self.conflict = None;
-        self.unreadable = None;
-        self.disk = Disk::Same;
     }
 
     fn show(&mut self, file: OnDisk, window: &mut Window, cx: &mut Context<Self>) {
@@ -682,33 +591,35 @@ impl FileEditor {
             state.set_soft_wrap(false, window, cx);
             state
         });
-        self.marks = Some(FindMarks::new(&state, cx));
-        self._subscriptions = vec![
+        let subscriptions = [
             cx.observe(&state, |this, state, cx| {
+                let Some(text) = this.opened_mut() else {
+                    return;
+                };
                 // Next always changes the editor, even with nowhere to go.
-                let clicked = this.find_clicked.take();
+                let clicked = text.find_clicked.take();
                 if clicked.is_some_and(|was| was == find_settings(state.read(cx))) {
-                    this.find_moved();
+                    text.find_moved();
                     cx.notify();
                 }
-                if let Some(marks) = &mut this.marks {
-                    marks.update(&state, cx);
-                }
+                text.marks.update(&state, cx);
             }),
             // Marks keep the colour they were made in.
             cx.observe_global::<Theme>({
                 let state = state.downgrade();
                 move |this, cx| {
-                    if let (Some(marks), Some(state)) = (&mut this.marks, state.upgrade()) {
-                        marks.edited(&state, cx);
+                    if let (Some(text), Some(state)) = (this.opened_mut(), state.upgrade()) {
+                        text.marks.edited(&state, cx);
                     }
                 }
             }),
             cx.subscribe(&state, |this, state, event, cx| {
-                if let InputEvent::Change = event {
-                    let dirty = this.saved.as_ref() != Some(state.read(cx).text());
-                    if dirty != this.dirty {
-                        this.dirty = dirty;
+                if let InputEvent::Change = event
+                    && let Some(text) = this.opened_mut()
+                {
+                    let dirty = text.saved != *state.read(cx).text();
+                    if dirty != text.dirty {
+                        text.dirty = dirty;
                         cx.emit(EditorEvent::Changed);
                         cx.notify();
                     }
@@ -721,8 +632,8 @@ impl FileEditor {
                 &state,
                 window,
                 |this, state, event: &InputEditsEvent, window, cx| {
-                    if let Some(marks) = &mut this.marks {
-                        marks.edited(state, cx);
+                    if let Some(text) = this.opened_mut() {
+                        text.marks.edited(state, cx);
                     }
                     let brought_crlf = event.edits().iter().any(|(edit, text)| {
                         let start = text.floor_char_boundary(edit.start_byte.saturating_sub(1));
@@ -735,17 +646,27 @@ impl FileEditor {
                 },
             ),
         ];
-        let focused = self.focus_handle.is_focused(window);
-        self.saved = Some(state.read(cx).text().clone());
-        self.dirty = false;
-        self.accept(&file);
-        if focused {
+        if self.focus_handle.is_focused(window) {
             state.read(cx).focus_handle(cx).focus(window, cx);
         }
         if let Some((line, at)) = self.go_to.take() {
             select_in(&state, line, at, window, cx);
         }
-        self.view = View::Ready(state);
+        self.disk = Disk::Same;
+        self.view = View::Ready(Box::new(Text {
+            shown: Shown::Source,
+            saved: state.read(cx).text().clone(),
+            dirty: false,
+            format: file.contents.format,
+            known: file.hash,
+            permissions: file.permissions,
+            take_disk: false,
+            marks: FindMarks::new(&state, cx),
+            reveal_tries: 0,
+            find_clicked: None,
+            _subscriptions: subscriptions,
+            state,
+        }));
     }
 
     /// Selects `at`, bytes in the `line`th line (from 0), scrolled into
@@ -758,53 +679,14 @@ impl FileEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.previewing = false;
-        self.markdown = None;
-        match &self.view {
-            View::Ready(state) => select_in(&state.clone(), line, at, window, cx),
-            _ => self.go_to = Some((line, at)),
+        match self.opened_mut() {
+            Some(text) => {
+                text.show_source(cx);
+                select_in(&text.state, line, at, window, cx);
+            }
+            None => self.go_to = Some((line, at)),
         }
         cx.notify();
-    }
-
-    /// Takes the text on disk, keeping each cursor's line and column and the
-    /// scroll position, as an agent's edit shouldn't throw you elsewhere.
-    /// It's one edit, so Undo brings back what was there.
-    fn reload(
-        &mut self,
-        state: &Entity<EditorState>,
-        file: OnDisk,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        state.update(cx, |state, cx| {
-            let old = state.text();
-            let selections: Vec<_> = state
-                .selections()
-                .into_iter()
-                .map(|(range, reversed)| {
-                    (
-                        old.offset_to_point(range.start),
-                        old.offset_to_point(range.end),
-                        reversed,
-                    )
-                })
-                .collect();
-            let scroll = state.scroll_offset();
-            state.replace_all(file.contents.text.clone(), window, cx);
-            let new = state.text();
-            let selections = selections
-                .into_iter()
-                .map(|(start, end, reversed)| {
-                    (offset_at(new, start)..offset_at(new, end), reversed)
-                })
-                .collect();
-            state.set_selections(selections, cx);
-            state.set_scroll_offset(scroll, cx);
-        });
-        self.saved = Some(state.read(cx).text().clone());
-        self.dirty = false;
-        self.accept(&file);
     }
 
     fn save_action(&mut self, _: &Save, _window: &mut Window, cx: &mut Context<Self>) {
@@ -824,7 +706,7 @@ impl FileEditor {
             cx.notify();
             return Task::ready(false);
         }
-        if !matches!(self.view, View::Ready(_)) {
+        if self.opened().is_none() {
             return Task::ready(true);
         }
         let before = self.saving.take();
@@ -850,21 +732,20 @@ impl FileEditor {
     }
 
     fn start_save(&mut self, cx: &mut Context<Self>) -> Option<SaveJob> {
-        let View::Ready(state) = &self.view else {
-            return None;
+        let text = self.opened()?;
+        let job = SaveJob {
+            path: self.path.clone(),
+            name: self.name(),
+            text: text.state.read(cx).text().clone(),
+            saved: text.saved.clone(),
+            format: text.format.clone(),
+            known: text.known,
+            permissions: text.permissions.clone(),
+            window: self.window,
         };
         self.saves += 1;
         self.saving_now += 1;
-        Some(SaveJob {
-            path: self.path.clone(),
-            name: self.name(),
-            text: state.read(cx).text().clone(),
-            saved: self.saved.clone(),
-            format: self.format.clone(),
-            known: self.known,
-            permissions: self.permissions.clone(),
-            window: self.window,
-        })
+        Some(job)
     }
 
     /// Asks about the actual version written over, then checks it again
@@ -884,7 +765,7 @@ impl FileEditor {
         };
         let problem = match &version {
             DiskVersion::Missing => None,
-            DiskVersion::Contents(hash) if Some(*hash) == job.known => None,
+            DiskVersion::Contents(hash) if *hash == job.known => None,
             DiskVersion::Contents(_) => Some((
                 format!("{} changed on disk", job.name),
                 "Saving replaces what's on disk with your version.".to_string(),
@@ -920,9 +801,9 @@ impl FileEditor {
         );
         Some(cx.background_spawn(async move {
             let text = text.to_string();
-            let saved = format.mixed.as_ref().and_then(|_| saved.map(|text| text.to_string()));
+            let saved = format.mixed.as_ref().map(|_| saved.to_string());
             let (bytes, format) = format.encode_since(&text, saved.as_deref());
-            safe_write::write_checked(&target, &bytes, permissions.as_ref(), || {
+            safe_write::write_checked(&target, &bytes, Some(&permissions), || {
                 anyhow::ensure!(
                     safe_write::resolve_link(&path)? == target && DiskVersion::read(&target) == version,
                     "The file changed again during the save. Save again to review the latest version."
@@ -943,16 +824,13 @@ impl FileEditor {
         let saved = match result {
             None => false,
             Some(Ok((hash, format))) => {
-                // Typing during the save is still an edit.
-                self.dirty = match &self.view {
-                    View::Ready(state) => *state.read(cx).text() != text,
-                    _ => false,
-                };
-                self.saved = Some(text);
-                self.known = Some(hash);
-                self.format = format;
-                self.conflict = None;
-                self.unreadable = None;
+                if let Some(open) = self.opened_mut() {
+                    // Typing during the save is still an edit.
+                    open.dirty = *open.state.read(cx).text() != text;
+                    open.saved = text;
+                    open.known = hash;
+                    open.format = format;
+                }
                 self.disk = Disk::Same;
                 self.error = None;
                 true
@@ -978,14 +856,18 @@ impl FileEditor {
     /// Throws away the edits for what's on disk, once it's read. If it
     /// can't be, the edits stay, and still count as edits.
     pub(crate) fn take_disk_version(&mut self, cx: &mut Context<Self>) {
-        self.take_disk = true;
+        if let Some(text) = self.opened_mut() {
+            text.take_disk = true;
+        }
         self.check_disk(cx);
     }
 
     /// Keeps the edits over the newer file on disk; saving then replaces it
     /// without asking again.
     fn keep_mine(&mut self, cx: &mut Context<Self>) {
-        self.known = self.conflict.take().or(self.known);
+        if let (Disk::Changed(hash), View::Ready(text)) = (&self.disk, &mut self.view) {
+            text.known = *hash;
+        }
         self.disk = Disk::Same;
         cx.emit(EditorEvent::Changed);
         cx.notify();
@@ -1019,24 +901,188 @@ impl FileEditor {
         self.real_path = fs::canonicalize(&path).ok();
         self.path = path;
         self.saves += 1;
-        // Renamed to something with nothing to render: its text again.
-        if preview::Kind::of(&self.path).is_none() && self.previewing {
-            self.previewing = false;
-            preview::release(cx.entity_id().as_u64(), cx);
-        }
-        if !matches!(preview::Kind::of(&self.path), Some(preview::Kind::Markdown)) {
-            self.markdown = None;
-        }
-        if let View::Ready(state) = &self.view {
-            let language = language_of(&self.path);
-            if state.read(cx).language_name() != language {
-                state.update(cx, |state, cx| state.set_highlighter(language, cx));
-            }
+        if let View::Ready(text) = &mut self.view {
+            text.renamed(&self.path, cx);
         }
         // A read of the old name may be under way; this one comes after.
         self.check_disk(cx);
         cx.emit(EditorEvent::Changed);
         cx.notify();
+    }
+}
+
+impl Text {
+    /// The file on disk was read again: takes it, unless that would lose
+    /// edits. Returns how it compares with what's here now.
+    fn read_again(
+        &mut self,
+        file: OnDisk,
+        window: &mut Window,
+        cx: &mut Context<FileEditor>,
+    ) -> Disk {
+        let take = std::mem::take(&mut self.take_disk);
+        if self.known == file.hash && !take {
+            return Disk::Same;
+        }
+        if take || !self.dirty {
+            self.replace(file.contents.text.clone(), window, cx);
+        } else if *self.state.read(cx).text() != file.contents.text {
+            return Disk::Changed(file.hash);
+        }
+        self.saved = self.state.read(cx).text().clone();
+        self.dirty = false;
+        self.known = file.hash;
+        self.format = file.contents.format;
+        self.permissions = file.permissions;
+        Disk::Same
+    }
+
+    /// Takes the text on disk, keeping each cursor's line and column and the
+    /// scroll position, as an agent's edit shouldn't throw you elsewhere.
+    /// It's one edit, so Undo brings back what was there.
+    fn replace(&self, text: String, window: &mut Window, cx: &mut Context<FileEditor>) {
+        self.state.update(cx, |state, cx| {
+            let old = state.text();
+            let selections: Vec<_> = state
+                .selections()
+                .into_iter()
+                .map(|(range, reversed)| {
+                    (
+                        old.offset_to_point(range.start),
+                        old.offset_to_point(range.end),
+                        reversed,
+                    )
+                })
+                .collect();
+            let scroll = state.scroll_offset();
+            state.replace_all(text, window, cx);
+            let new = state.text();
+            let selections = selections
+                .into_iter()
+                .map(|(start, end, reversed)| {
+                    (offset_at(new, start)..offset_at(new, end), reversed)
+                })
+                .collect();
+            state.set_selections(selections, cx);
+            state.set_scroll_offset(scroll, cx);
+        });
+    }
+
+    /// Shows the text, not what it renders as, whose images are let go.
+    fn show_source(&mut self, cx: &mut Context<FileEditor>) {
+        if !matches!(self.shown, Shown::Source) {
+            preview::release(cx.entity_id().as_u64(), cx);
+            self.shown = Shown::Source;
+        }
+    }
+
+    /// The file is called `path` now: colours it for that, and renders it as
+    /// that, once it's next drawn, if it's shown rendered. With nothing to
+    /// render, its text again.
+    fn renamed(&mut self, path: &Path, cx: &mut Context<FileEditor>) {
+        let kind = preview::Kind::of(path);
+        let stays = matches!(
+            (&self.shown, kind),
+            (Shown::Source, _)
+                | (Shown::Markdown(_), Some(preview::Kind::Markdown))
+                | (Shown::Svg(_), Some(preview::Kind::Svg))
+        );
+        if !stays {
+            self.show_source(cx);
+            self.shown = match kind {
+                Some(preview::Kind::Markdown) => Shown::Markdown(None),
+                Some(preview::Kind::Svg) => Shown::Svg(None),
+                None => Shown::Source,
+            };
+        }
+        let language = language_of(path);
+        if self.state.read(cx).language_name() != language {
+            self.state
+                .update(cx, |state, cx| state.set_highlighter(language, cx));
+        }
+    }
+
+    /// What the text renders as, or `None` while the text itself is shown.
+    fn render_preview(
+        &mut self,
+        path: &Path,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<FileEditor>,
+    ) -> Option<gpui::AnyElement> {
+        let text = || self.state.read(cx).text().to_string();
+        let owner = cx.entity_id().as_u64();
+        match &mut self.shown {
+            Shown::Source => None,
+            Shown::Markdown(markdown) => {
+                let text = text();
+                let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                let markdown = match markdown {
+                    Some(markdown) => markdown,
+                    None => {
+                        let drawn = cx.new(|cx| TextViewState::markdown(&text, cx));
+                        // It takes the keyboard from the tab, after this
+                        // frame: a change during it isn't drawn.
+                        if focus.is_focused(window) {
+                            let focus = drawn.read(cx).focus_handle().clone();
+                            window.defer(cx, move |window, cx| window.focus(&focus, cx));
+                        }
+                        markdown.insert(drawn)
+                    }
+                };
+                markdown.update(cx, |markdown, cx| markdown.set_text(&text, cx));
+                let preview = div()
+                    .size_full()
+                    .track_focus(focus)
+                    .debug_selector(|| "markdown-preview".into())
+                    // Before the text view does it, which would trim the
+                    // indentation of selected code too.
+                    .capture_action(|_: &Copy, window, cx| {
+                        let text = gpui_base::TextSelection::selected_text(window, cx);
+                        let text = text.trim_start_matches('\n').trim_end();
+                        if !text.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+                            cx.stop_propagation();
+                        }
+                    })
+                    // What turns the mouse's presses and drags into a
+                    // selection. It belongs before the text it selects.
+                    .child(gpui_base::TextSelectionLayer)
+                    .child(
+                        TextView::new(markdown)
+                            .selectable(true)
+                            .scrollable(true)
+                            .image_source(move |uri| preview::markdown_image(&folder, owner, uri))
+                            .size_full()
+                            .px_8()
+                            .py_6(),
+                    )
+                    // The layer hears the whole window's mouse: a drag from
+                    // elsewhere, such as a sidebar's edge, selects nothing.
+                    .contain_text_selection("markdown-selection");
+                Some(preview.into_any_element())
+            }
+            Shown::Svg(drawn) => {
+                let text = text();
+                let key = hash(text.as_bytes());
+                let image = match drawn {
+                    Some((hash, image)) if *hash == key => image.clone(),
+                    old => {
+                        // The picture of the text before isn't shown anymore.
+                        if old.is_some() {
+                            preview::release(owner, cx);
+                        }
+                        let image = Arc::new(gpui::Image::from_bytes(
+                            gpui::ImageFormat::Svg,
+                            text.into_bytes(),
+                        ));
+                        *old = Some((key, image.clone()));
+                        image
+                    }
+                };
+                Some(picture(focus, preview::tracked_image(image, owner)))
+            }
+        }
     }
 }
 
@@ -1081,7 +1127,7 @@ fn plain_line_breaks(state: &mut EditorState, window: &mut Window, cx: &mut Cont
 }
 
 impl Render for FileEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let banner = |text: SharedString| {
             div()
                 .flex()
@@ -1094,9 +1140,9 @@ impl Render for FileEditor {
                 .bg(theme::panel_bg())
                 .child(div().flex_1().min_w_0().child(text))
         };
-        let disk_banner = match self.disk {
+        let disk_banner = match &self.disk {
             Disk::Same => None,
-            Disk::Changed => Some(
+            Disk::Changed(_) => Some(
                 banner("This file changed on disk, and you have edits here.".into())
                     .text_color(theme::yellow())
                     .child(
@@ -1116,11 +1162,10 @@ impl Render for FileEditor {
                 })
                 .text_color(theme::muted()),
             ),
-            Disk::Unreadable => Some(
+            Disk::Unreadable(reason) => Some(
                 banner(
                     format!(
-                        "This file can't be read back. {} Saving asks before replacing it.",
-                        self.unreadable.as_deref().unwrap_or_default()
+                        "This file can't be read back. {reason} Saving asks before replacing it."
                     )
                     .into(),
                 )
@@ -1132,13 +1177,21 @@ impl Render for FileEditor {
             .clone()
             .map(|error| banner(error).text_color(theme::red()));
 
-        let body = match &self.view {
+        // A file with a rendered view says how to get to it, and back.
+        let toggle = self
+            .opened()
+            .filter(|_| preview::Kind::of(&self.path).is_some())
+            .map(|text| match text.shown {
+                Shown::Source => "Open Preview",
+                Shown::Markdown(_) | Shown::Svg(_) => "Show Source",
+            });
+        let body = match &mut self.view {
             View::Loading => div()
                 .size_full()
                 .track_focus(&self.focus_handle)
                 .into_any_element(),
             View::Unsupported(reason) => {
-                let path = self.path.clone();
+                let (path, reason) = (self.path.clone(), reason.clone());
                 div()
                     .size_full()
                     .track_focus(&self.focus_handle)
@@ -1149,37 +1202,38 @@ impl Render for FileEditor {
                     .gap_2()
                     .text_color(theme::muted())
                     .child(format!("{} can't be opened here.", self.name()))
-                    .child(reason.clone())
+                    .child(reason)
                     .child(
                         link_button("open-elsewhere", "Open in its default app")
                             .on_click(move |_, _, cx| cx.open_with_system(&path)),
                     )
                     .into_any_element()
             }
-            View::Ready(state) => match preview::Kind::of(&self.path) {
-                Some(kind) if self.previewing => {
-                    let state = state.clone();
-                    self.render_preview(kind, &state, cx)
-                }
-                _ => div()
-                    .relative()
-                    .size_full()
-                    .capture_action(cx.listener({
-                        let state = state.clone();
-                        move |this, _: &gpui_component::input::Enter, window, cx| {
-                            // In the text, it's a new line.
-                            if !state.read(cx).focus_handle(cx).is_focused(window) {
-                                this.find_moved();
+            View::Ready(text) => text
+                .render_preview(&self.path, &self.focus_handle, window, cx)
+                .unwrap_or_else(|| {
+                    let state = text.state.clone();
+                    div()
+                        .relative()
+                        .size_full()
+                        .capture_action(cx.listener({
+                            let state = state.clone();
+                            move |this, _: &gpui_component::input::Enter, window, cx| {
+                                // In the text, it's a new line.
+                                if !state.read(cx).focus_handle(cx).is_focused(window)
+                                    && let Some(text) = this.opened_mut()
+                                {
+                                    text.find_moved();
+                                }
                             }
-                        }
-                    }))
-                    .child(Editor::new(state).bordered(false).size_full())
-                    // After the editor, which sets its colours when drawn.
-                    .when(state.read(cx).search_session().is_active(), |el| {
-                        el.child(Self::find_layer(state.clone(), cx))
-                    })
-                    .into_any_element(),
-            },
+                        }))
+                        .child(Editor::new(&state).bordered(false).size_full())
+                        // After the editor, which sets its colours when drawn.
+                        .when(state.read(cx).search_session().is_active(), |el| {
+                            el.child(Self::find_layer(state.clone(), cx))
+                        })
+                        .into_any_element()
+                }),
             View::Image(file) => div()
                 .size_full()
                 .flex()
@@ -1201,15 +1255,8 @@ impl Render for FileEditor {
                 )
                 .into_any_element(),
         };
-        // A file with a rendered view says how to get to it, and back.
-        let toggle = (matches!(self.view, View::Ready(_))
-            && preview::Kind::of(&self.path).is_some())
-        .then(|| {
-            let label = if self.previewing {
-                format!("Show Source  {}", preview_shortcut())
-            } else {
-                format!("Open Preview  {}", preview_shortcut())
-            };
+        let toggle = toggle.map(|label| {
+            let label = format!("{label}  {}", preview_shortcut());
             div()
                 .flex_none()
                 .flex()
@@ -1727,9 +1774,11 @@ fn find_settings(state: &EditorState) -> FindSettings {
 impl FileEditor {
     #[cfg(test)]
     pub(crate) fn matches_set(&self) -> usize {
-        self.marks.as_ref().map_or(0, |marks| marks.matches_set)
+        self.opened().map_or(0, |text| text.marks.matches_set)
     }
+}
 
+impl Text {
     /// Find moved to a match, or was asked to by Enter.
     fn find_moved(&mut self) {
         // Once usually. In a very long line, where the match is may only be
@@ -1761,14 +1810,16 @@ impl FileEditor {
         }
         to
     }
+}
 
+impl FileEditor {
     /// What goes with the editor while Find is open. It draws nothing, and
     /// goes after the editor: it needs the text just laid out, and the
     /// editor sets its colours from the theme each time it's drawn.
     ///
     /// - Stops the editor painting its selection colour, which it also paints
     ///   over Find's matches: [`FindMarks`] has drawn both.
-    /// - Shows all of a match Find moved to, by Enter ([`Self::find_moved`])
+    /// - Shows all of a match Find moved to, by Enter ([`Text::find_moved`])
     ///   or a click in its bar ([`FindSettings`]).
     fn find_layer(state: Entity<EditorState>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let editor = cx.entity().downgrade();
@@ -1791,7 +1842,9 @@ impl FileEditor {
                     ..Default::default()
                 };
                 state.update(cx, |state, _| state.set_editor_style(style));
-                let to = editor.update(cx, |this, cx| this.reveal_match(state.read(cx)));
+                let to = editor.update(cx, |this, cx| {
+                    this.opened_mut()?.reveal_match(state.read(cx))
+                });
                 if let Ok(Some(x)) = to {
                     // After this frame: a change during it isn't drawn.
                     window.defer(cx, move |_, cx| {
@@ -1812,15 +1865,24 @@ impl FileEditor {
                         && event.position.y < bar.read(cx).input_bounds().top();
                     if phase == gpui::DispatchPhase::Capture && in_bar {
                         let settings = find_settings(bar.read(cx));
-                        this.update(cx, |this, _| this.find_clicked = Some(settings))
-                            .ok();
+                        this.update(cx, |this, _| {
+                            if let Some(text) = this.opened_mut() {
+                                text.find_clicked = Some(settings);
+                            }
+                        })
+                        .ok();
                         // Only for what the click itself does, not a later
                         // blink of the cursor. The first runs before the
                         // editor's change is seen, the second after.
                         let this = this.clone();
                         cx.defer(move |cx| {
                             cx.defer(move |cx| {
-                                this.update(cx, |this, _| this.find_clicked = None).ok();
+                                this.update(cx, |this, _| {
+                                    if let Some(text) = this.opened_mut() {
+                                        text.find_clicked = None;
+                                    }
+                                })
+                                .ok();
                             })
                         });
                     }

@@ -269,7 +269,7 @@ impl Workspace {
         };
         let compared = project.worktrees.iter().map(|w| w.base.base.clone());
         Staying {
-            bases: project.base.clone().into_iter().collect(),
+            bases: project.base().cloned().into_iter().collect(),
             compared: compared.flatten().collect(),
         }
     }

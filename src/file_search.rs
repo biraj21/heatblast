@@ -2,7 +2,7 @@
 //! and Zed, among the selected worktree's files.
 //!
 //! The files are Git's list (tracked and new, not ignored), read in the
-//! background and kept until a file in the worktree changes. Matching runs
+//! background and kept while the worktree is selected. Matching runs
 //! in the background too, with Helix's matcher (`nucleo-matcher`), which
 //! scores letters that start a word or follow a `/` higher, so `fs` finds
 //! `file_search.rs` before `offset.rs`. A newer search replaces an older one
@@ -24,7 +24,7 @@ use gpui::{
     UniformListScrollHandle, Window, actions, div, px, uniform_list,
 };
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Config, Matcher, Utf32String};
+use nucleo_matcher::{Config, Matcher, Utf32Str, Utf32String};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::file_icons;
@@ -61,17 +61,27 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 /// A worktree's files, ready to match.
 pub struct FileList {
     paths: Vec<PathBuf>,
-    /// Each path as the matcher reads it.
-    texts: Vec<Utf32String>,
+    /// Only paths that can't be matched directly from their original bytes.
+    texts: Vec<Option<Utf32String>>,
 }
 
 impl FileList {
     pub fn new(paths: Vec<PathBuf>) -> Self {
         let texts = paths
             .iter()
-            .map(|path| Utf32String::from(crate::paths::display(path)))
+            .map(|path| {
+                (!path.as_os_str().as_encoded_bytes().is_ascii() || path.is_absolute())
+                    .then(|| Utf32String::from(crate::paths::display(path)))
+            })
             .collect();
         Self { paths, texts }
+    }
+
+    fn text(&self, ix: usize) -> Utf32Str<'_> {
+        match &self.texts[ix] {
+            Some(text) => text.slice(..),
+            None => Utf32Str::Ascii(self.paths[ix].as_os_str().as_encoded_bytes()),
+        }
     }
 }
 
@@ -112,18 +122,15 @@ fn search(
     }
     let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
     let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
-    let mut scored: Vec<(u32, usize)> = files
-        .texts
-        .iter()
-        .enumerate()
+    let mut scored: Vec<(u32, usize)> = (0..files.paths.len())
         .take_while(|_| !cancelled.load(Ordering::Relaxed))
-        .filter_map(|(ix, text)| Some((pattern.score(text.slice(..), &mut matcher)?, ix)))
+        .filter_map(|ix| Some((pattern.score(files.text(ix), &mut matcher)?, ix)))
         .collect();
     if cancelled.load(Ordering::Relaxed) {
         return Vec::new();
     }
     // Best score first; then the shorter path, then by path.
-    let key = |&(score, ix): &(u32, usize)| (std::cmp::Reverse(score), files.texts[ix].len(), ix);
+    let key = |&(score, ix): &(u32, usize)| (std::cmp::Reverse(score), files.text(ix).len(), ix);
     if scored.len() > MAX_RESULTS {
         scored.select_nth_unstable_by_key(MAX_RESULTS - 1, key);
         scored.truncate(MAX_RESULTS);
@@ -133,7 +140,7 @@ fn search(
         .into_iter()
         .map(|(_, ix)| {
             let mut letters = Vec::new();
-            pattern.indices(files.texts[ix].slice(..), &mut matcher, &mut letters);
+            pattern.indices(files.text(ix), &mut matcher, &mut letters);
             letters.sort_unstable();
             letters.dedup();
             Found { ix, letters }
@@ -504,6 +511,24 @@ mod tests {
             .iter()
             .map(|f| crate::paths::display(&files.paths[f.ix]))
             .collect()
+    }
+
+    #[test]
+    fn matching_uses_the_displayed_path_even_when_its_bytes_cant_be_borrowed() {
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt;
+        let paths = vec![
+            PathBuf::from("src/main.rs"),
+            PathBuf::from("src/日本語.rs"),
+            #[cfg(unix)]
+            std::ffi::OsStr::from_bytes(b"src/\xff.rs").into(),
+        ];
+        let files = FileList::new(paths);
+        assert!(files.texts[0].is_none());
+        for (ix, path) in files.paths.iter().enumerate() {
+            let expected = Utf32String::from(crate::paths::display(path));
+            assert_eq!(files.text(ix), expected.slice(..));
+        }
     }
 
     #[test]

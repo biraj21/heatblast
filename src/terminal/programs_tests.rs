@@ -787,3 +787,78 @@ print("\nredraws %d" % n)
         pressed.elapsed().as_secs_f64() * 1000.
     );
 }
+
+/// Measure the parent process only, with real PTYs and deterministic output.
+#[test]
+#[ignore = "measures heap usage; run alone"]
+fn bench_terminal_memory() {
+    use super::{GridSize, Processor, find, wait_until_gone};
+    use crate::heap_mib;
+    let mut cx = HeadlessAppContext::new(Arc::new(gpui_platform_apple::AppleTextSystem::new()));
+    cx.allow_parking();
+    let window = cx
+        .open_window(size(px(1600.), px(1100.)), |_, cx| cx.new(|_| gpui::Empty))
+        .unwrap();
+    cx.run_until_parked();
+    let before = heap_mib();
+    let report = |stage: &str| println!("{stage}: {:.2} MiB", heap_mib() - before);
+    let mut views = Vec::new();
+    for _ in 0..4 {
+        let spawned = super::spawn_shell(&repo_dir(), "/bin/cat", &[]).unwrap();
+        let view = cx
+            .update_window(window.into(), |_, window, cx| {
+                cx.new(|cx| TerminalView::new(spawned, window, cx))
+            })
+            .unwrap();
+        view.update(&mut cx, |v, _| {
+            v.term.lock().resize(GridSize {
+                cols: 203,
+                rows: 60,
+            })
+        });
+        views.push(view);
+    }
+    report("four empty terminals");
+    let feed = |cx: &mut HeadlessAppContext, count| {
+        let data = "build: compiling dependencies...\r\n".repeat(count);
+        for view in &views {
+            view.update(cx, |v, _| {
+                let mut parser: Processor = Processor::new();
+                parser.advance(&mut *v.term.lock(), data.as_bytes());
+            });
+        }
+    };
+    feed(&mut cx, 100);
+    report("100 lines each");
+    for view in &views {
+        view.update(&mut cx, |v, _| v.set_on_screen(false));
+    }
+    cx.run_until_parked();
+    report("hidden");
+    feed(&mut cx, 10_000);
+    report("10,000 rows of scrollback each");
+    for view in &views {
+        view.update(&mut cx, |v, _| {
+            v.saved_lines(true);
+        });
+    }
+    report("with saved snapshots");
+    let copy = views[0].update(&mut cx, |v, _| find::copy(&v.term.lock()));
+    report("with one background find copy");
+    drop(copy);
+    let gone = views
+        .iter()
+        .filter_map(|v| v.update(&mut cx, |v, _| v.watch_shell()))
+        .collect();
+    let grids: Vec<_> = views
+        .iter()
+        .map(|v| v.read_with(&cx, |v, _| Arc::downgrade(&v.term)))
+        .collect();
+    cx.update_window(window.into(), |_, _, _| drop(views))
+        .unwrap();
+    cx.run_until_parked();
+    wait_until_gone(gone);
+    cx.run_until_parked();
+    report("all closed");
+    assert!(grids.iter().all(|grid| grid.upgrade().is_none()));
+}

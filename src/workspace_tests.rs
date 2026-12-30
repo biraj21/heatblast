@@ -4947,6 +4947,40 @@ fn bench_refresh() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "measures heap usage; run alone"]
+fn bench_worktree_memory() {
+    use crate::heap_mib;
+    let (_dir, root) = repo();
+    for n in 0..100 {
+        let source = format!("pub fn example_{n}() -> usize {{ {n} }}\n").repeat(300);
+        fs::write(root.join(format!("example_{n}.rs")), source).unwrap();
+    }
+    let mut session = Session::new();
+    let before = heap_mib();
+    let report = |stage: &str| println!("{stage}: {:.2} MiB", heap_mib() - before);
+    let paths = (0..100_000)
+        .map(|i| PathBuf::from(format!("src/modules/component_{i}/main.rs")))
+        .collect();
+    session.search_files = Some(Arc::new(FileList::new(paths)));
+    report("100,000 paths");
+    let files = diff::collect(&root, None, &Default::default(), diff::Limits::DEFAULT)
+        .unwrap()
+        .files;
+    let rows = build_rows(&files, None);
+    let colors = diff::syntax_colors(&root, &files, &session.diff.color_cache);
+    let lines: usize = colors.iter().flatten().flatten().map(Vec::len).sum();
+    assert_eq!(lines, 30_000);
+    take_files(&mut session.diff, files, 0, rows, Some(colors));
+    session.rebuild_panel();
+    report("with 30,000 highlighted lines");
+    session.unload();
+    report("after switching worktrees");
+    drop(session);
+    report("after closing");
+}
+
 /// Times the Changes view on a worktree with a huge diff: reading it, laying
 /// it out, and drawing frames while scrolling. Point `HEATBLAST_BENCH_DIFF`
 /// at a worktree with many changes.
@@ -9395,7 +9429,7 @@ async fn a_tab_click_acts_on_that_tab_even_after_the_tabs_change(cx: &mut TestAp
 /// From the review of 21 December: every worktree looked at kept its
 /// diffs, up to 100,000 lines each, for good.
 #[gpui::test]
-async fn a_worktree_left_lets_go_of_its_diff(cx: &mut TestAppContext) {
+async fn a_worktree_left_lets_go_of_its_diff_and_file_index(cx: &mut TestAppContext) {
     let (dir, root) = repo();
     let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "diffs");
     let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
@@ -9409,16 +9443,46 @@ async fn a_worktree_left_lets_go_of_its_diff(cx: &mut TestAppContext) {
     workspace.update_in(&mut cx, |w, window, cx| {
         w.select(wt.clone(), window, cx);
         w.show_panel(Panel::Changes, window, cx);
+        w.read_file_list(&wt, cx);
     });
-    wait_for(&mut cx, "the diff", |cx| loaded(cx) == Some(1));
-    workspace.update_in(&mut cx, |w, window, cx| w.select(main.clone(), window, cx));
+    let indexed = |cx: &VisualTestContext| {
+        workspace.read_with(cx, |w, _| w.sessions[&wt].search_files.is_some())
+    };
+    wait_for(&mut cx, "the diff and index", |cx| {
+        loaded(cx) == Some(1) && indexed(cx)
+    });
+    let (index, cache) = workspace.read_with(&cx, |w, _| {
+        let session = &w.sessions[&wt];
+        (
+            Arc::downgrade(session.search_files.as_ref().unwrap()),
+            Arc::downgrade(&session.diff.color_cache),
+        )
+    });
+    workspace.update_in(&mut cx, |w, window, cx| {
+        // Leave while fresh reads are still in flight.
+        w.load_diff(&wt, cx);
+        w.invalidate_file_list(&wt, cx);
+        w.read_file_list(&wt, cx);
+        w.select(main.clone(), window, cx);
+    });
+    wait_for(&mut cx, "the old reads to finish", |cx| {
+        workspace.read_with(cx, |w, _| w.sessions[&wt].diff.reading.is_idle())
+            && cache.upgrade().is_none()
+    });
+    assert!(index.upgrade().is_none() && !indexed(&cx));
     workspace.read_with(&cx, |w, _| {
         let diff = &w.sessions[&wt].diff;
         assert!(diff.load == Load::Never && diff.files.is_empty() && diff.rows.is_empty());
+        assert!(w.sessions[&wt].scm.rows.is_empty());
     });
     // Shown again, it's read again.
-    workspace.update_in(&mut cx, |w, window, cx| w.select(wt.clone(), window, cx));
-    wait_for(&mut cx, "the diff again", |cx| loaded(cx) == Some(1));
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(wt.clone(), window, cx);
+        w.read_file_list(&wt, cx);
+    });
+    wait_for(&mut cx, "the diff and index again", |cx| {
+        loaded(cx) == Some(1) && indexed(cx)
+    });
 }
 
 /// Agents work on while the delete prompt is up. What one wrote then was

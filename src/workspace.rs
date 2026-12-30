@@ -316,6 +316,17 @@ impl Session {
         }
     }
 
+    /// The reviews and file index can be rebuilt when this worktree is
+    /// shown again. Keep its tabs, scroll positions and edits.
+    fn unload(&mut self) {
+        self.diff.unload();
+        self.local.unload();
+        self.scm.rows = Rc::default();
+        self.search_files = None;
+        // A read already in flight mustn't put the index back.
+        self.search_reading = None;
+    }
+
     fn terminals(&self) -> impl Iterator<Item = &Entity<TerminalView>> {
         self.items.iter().filter_map(|item| match item {
             Item::Terminal { view, .. } => Some(view),
@@ -448,6 +459,9 @@ impl DiffState {
         // It counts files at the start of `files`, so it goes with them.
         self.staged = 0;
         self.colors = Arc::default();
+        // This holds colours for whole files, including unchanged lines.
+        // A highlighter still running can finish with the old cache.
+        self.color_cache = Arc::default();
         self.rows = Rc::default();
         self.file_rows = Vec::new();
         self.scroll.reset(0);
@@ -1594,19 +1608,6 @@ impl Workspace {
         self.config.layout.right.open && self.panel() == Panel::Changes
     }
 
-    /// Lets go of the diffs of worktrees not shown, so each worktree
-    /// looked at doesn't keep its diffs for good. Only on leaving a
-    /// worktree: switching panels within one would just read it again.
-    fn unload_hidden_diffs(&mut self) {
-        let selected = self.selected.clone();
-        for (path, session) in &mut self.sessions {
-            if Some(path) != selected.as_ref() {
-                session.diff.unload();
-                session.local.unload();
-            }
-        }
-    }
-
     /// Whether the worktree's diff is on screen, in the Changes panel or
     /// tab, and so kept current as files change.
     fn diff_on_screen(&self, path: &Path) -> bool {
@@ -2375,8 +2376,12 @@ impl Workspace {
         session.seen_at = Instant::now();
         session.bell = false;
         let focus = session.active_item().and_then(|item| item.focus_handle(cx));
-        self.selected = Some(path.clone());
-        self.unload_hidden_diffs();
+        if let Some(previous) = self.selected.replace(path.clone())
+            && previous != path
+            && let Some(session) = self.sessions.get_mut(&previous)
+        {
+            session.unload();
+        }
         self.ensure_tree(&path, window, cx);
         window.focus(&focus.unwrap_or_else(|| self.focus_handle.clone()), cx);
         if self.diff_on_screen(&path) {
@@ -4293,7 +4298,14 @@ impl Workspace {
                         session.local.load = failed;
                     }
                 }
-                session.rebuild_panel();
+                // A read may finish after switching worktrees. Keep the
+                // sidebar counts up to date without retaining a hidden diff.
+                if this.selected.as_ref() != Some(&path) {
+                    session.unload();
+                    colour_later.clear();
+                } else {
+                    session.rebuild_panel();
+                }
                 if let Some(statuses) = statuses {
                     this.set_files(&path, Some(statuses), cx);
                 }
@@ -4338,6 +4350,9 @@ impl Workspace {
                     return;
                 };
                 let again = diff.coloring.finish();
+                if diff.load == Load::Never {
+                    return;
+                }
                 if diff.generation == generation {
                     diff.colors = Arc::new(colors);
                     cx.notify();

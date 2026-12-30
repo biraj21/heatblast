@@ -1066,7 +1066,9 @@ impl TerminalView {
     /// again once it holds still, as each step of a window being resized
     /// lays it out again.
     fn find_after_reflow(&mut self, cx: &mut Context<Self>) {
-        if let Some(bar) = self.find.as_mut() {
+        if let Some(bar) = self.find.as_mut()
+            && !bar.input.read(cx).text().is_empty()
+        {
             bar.reflowed = true;
             self.find_soon(cx);
         }
@@ -1323,6 +1325,15 @@ impl TerminalView {
 
     /// Says whether the terminal is the tab on screen.
     pub fn set_on_screen(&mut self, on_screen: bool) {
+        // Alacritty allocates scrollback in batches of 1,000 rows. Return
+        // the unused rows once when hiding a tab, without waiting on a
+        // busy PTY. The visible grid and all history stay intact.
+        if self.on_screen
+            && !on_screen
+            && let Some(mut term) = self.term.try_lock_unfair()
+        {
+            term.grid_mut().truncate();
+        }
         self.on_screen = on_screen;
     }
 
@@ -4395,6 +4406,40 @@ mod tests {
         assert_eq!(end.line.0, 4);
         cx.simulate_mouse_up(cell(4.5, 2.5), MouseButton::Left, none);
         assert!(view.read_with(&cx, |view, _| view.selecting.is_none()));
+    }
+
+    #[gpui::test]
+    async fn hiding_a_terminal_keeps_its_history_and_scroll_position(cx: &mut TestAppContext) {
+        let (view, mut cx) = scrolled_terminal(cx, 300).await;
+        let term = view.read_with(&cx, |view, _| view.term.clone());
+        term.lock().scroll_display(Scroll::Delta(17));
+        let history = || {
+            let term = term.lock();
+            (
+                term.history_size(),
+                term.grid().display_offset(),
+                find::matches(&term, "line "),
+            )
+        };
+        let before = history();
+        assert_eq!(before.2.len(), 300);
+        view.update(&mut cx, |view, _| view.set_on_screen(false));
+        assert_eq!(history(), before);
+        feed(&view, &cx, "line 300\r\n");
+        view.update(&mut cx, |view, _| view.set_on_screen(true));
+        let after = history();
+        assert_eq!((after.0, after.1), (before.0 + 1, before.1 + 1));
+        assert_eq!(after.2.len(), 301);
+    }
+
+    #[gpui::test]
+    async fn an_empty_find_does_not_copy_scrollback_on_resize(cx: &mut TestAppContext) {
+        let (view, mut cx) = scrolled_terminal(cx, 300).await;
+        view.update_in(&mut cx, |view, window, cx| {
+            view.open_find(window, cx);
+            view.find_after_reflow(cx);
+            assert!(view.find.as_ref().unwrap().rerun.is_none());
+        });
     }
 
     #[gpui::test]

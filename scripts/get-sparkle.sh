@@ -12,7 +12,10 @@ version=2.11.1
 sha256=d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98
 
 folder=target/sparkle-$version
-if [[ ! -d $folder ]]; then
+# Looks for a file, as the folder can be there with nothing in it: the release
+# workflow's cache deletes the files in target that aren't Cargo's, but keeps
+# their folders.
+if [[ ! -f $folder/LICENSE ]]; then
     mkdir -p target
     work=$(mktemp -d target/.sparkle.XXXXXX)
     trap 'rm -rf "$work"' EXIT
@@ -24,6 +27,7 @@ if [[ ! -d $folder ]]; then
     }
     mkdir "$work/sparkle"
     tar -xf "$work/sparkle.tar.xz" -C "$work/sparkle"
+    rm -rf "$folder"
     mv "$work/sparkle" "$folder"
 fi
 echo "$folder"

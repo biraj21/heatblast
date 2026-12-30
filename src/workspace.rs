@@ -1524,7 +1524,7 @@ impl Workspace {
     }
 
     /// Reads the worktree's history if the History panel shows it and it's
-    /// out of date: never read, or its HEAD moved.
+    /// out of date: never read, or its HEAD or its base moved.
     fn follow_history(&mut self, path: &Path, cx: &mut Context<Self>) {
         if !self.config.layout.right.open
             || self.panel() != Panel::History
@@ -1532,12 +1532,19 @@ impl Workspace {
         {
             return;
         }
-        let head = self.worktree(path).and_then(|w| w.entry.head.clone());
+        let worktree = self.worktree(path);
+        let head = worktree.and_then(|w| w.entry.head.clone());
+        let base = worktree.and_then(|w| {
+            Some(history::Base {
+                name: git::short_ref(w.base.base.as_deref()?).to_string().into(),
+                commit: w.base.commit.clone()?,
+            })
+        });
         let Some(history) = self.sessions.get_mut(path).map(|s| &mut s.history) else {
             return;
         };
-        if history.stale(head.as_deref()) {
-            let read = history.reread(head.as_deref());
+        if history.stale(head.as_deref(), base.as_ref()) {
+            let read = history.reread(head.as_deref(), base);
             self.read_history(path, read, cx);
         }
     }
@@ -5073,6 +5080,47 @@ fn sidebar_hint(text: impl Into<SharedString>) -> gpui::Div {
         .child(text.into())
 }
 
+/// How far apart the line between a branch's own commits and its base's keeps
+/// them, half of it on each side.
+const BASE_LINE_GAP: f32 = 8.;
+
+/// The line between a branch's own commits and the ones its base has, in the
+/// middle of the gap above the first of those.
+fn base_line(base: SharedString) -> impl IntoElement {
+    const HEIGHT: f32 = 12.;
+    div()
+        .absolute()
+        .top(px((BASE_LINE_GAP - HEIGHT) / 2.))
+        .left_0()
+        .w_full()
+        .h(px(HEIGHT))
+        .px_4()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .absolute()
+                .top(px(HEIGHT / 2.))
+                .left_0()
+                .w_full()
+                .h(px(1.))
+                .bg(theme::border()),
+        )
+        .child(
+            div()
+                .relative()
+                .max_w(gpui::relative(0.7))
+                .px_1()
+                .bg(theme::sidebar_bg())
+                .text_size(px(10.))
+                .line_height(px(HEIGHT))
+                .text_color(theme::faint())
+                .truncate()
+                .child(base),
+        )
+}
+
 /// The strip along a sidebar's inner edge that resizes it when dragged.
 fn edge_handle(edge: Edge) -> impl IntoElement {
     let handle = div()
@@ -6533,7 +6581,8 @@ impl Workspace {
                 )
                 .track_scroll(&history.scroll)
                 .flex_1()
-                .pb_1(),
+                // Room for the last row, moved down by the line's gap.
+                .pb(px(4. + history.line().map_or(0., |_| BASE_LINE_GAP))),
             )
             .when_some(history.error.clone(), |el, error| {
                 el.child(sidebar_hint(error).text_color(theme::red()))
@@ -6553,14 +6602,16 @@ impl Workspace {
             return Vec::new();
         };
         let now = jiff::Zoned::now();
-        range
-            .map(|ix| {
+        let line = history.line();
+        let start = range.start;
+        let row =
+            |ix: usize| {
                 let Some(commit) = history.commits.get(ix) else {
                     let path = path.to_path_buf();
                     let label = if history.reading.is_some() {
                         "Loading…".to_string()
                     } else {
-                        format!("Load {} more", history::PAGE)
+                        "Load more".to_string()
                     };
                     return div()
                         .h(px(ROW))
@@ -6603,6 +6654,30 @@ impl Workspace {
                             )),
                     )
                     .into_any_element()
+            };
+        range
+            .map(|ix| match &line {
+                // The list places every row as if there were no gap, so the
+                // rows below the line are moved down to make one.
+                Some((first, base)) if *first <= ix => {
+                    let moved = |ix: usize, top: f32| {
+                        let el = div().absolute().top(px(top)).left_0().w_full();
+                        el.child(row(ix))
+                    };
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(ROW))
+                        // The row above can still show by the gap when the
+                        // list takes it to be scrolled away.
+                        .when(ix == start && ix > *first, |el| {
+                            el.child(moved(ix - 1, BASE_LINE_GAP - ROW))
+                        })
+                        .child(moved(ix, BASE_LINE_GAP))
+                        .when(ix == *first, |el| el.child(base_line(base.clone())))
+                        .into_any_element()
+                }
+                _ => row(ix),
             })
             .collect()
     }

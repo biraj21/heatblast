@@ -3395,6 +3395,25 @@ async fn history_shows_a_page_at_a_time_and_follows_commits(cx: &mut TestAppCont
         subjects(cx).0.first().map(String::as_str) == Some("by an agent")
     });
     assert_eq!(subjects(&mut cx).0.len(), 15);
+
+    // A line under what its base doesn't have, which follows the base too.
+    let line = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| w.sessions[&main].history.line())
+    };
+    assert_eq!(line(&mut cx), None);
+    run_git(&root, &["branch", "-q", "old", "HEAD~2"]);
+    workspace.update(&mut cx, |w, cx| {
+        w.config.project_mut(&root).unwrap().base_branch = Some("refs/heads/old".into());
+        w.refresh_project(&root, cx);
+    });
+    wait_for(&mut cx, "the line", |cx| {
+        line(cx) == Some((2, "old".into()))
+    });
+    run_git(&root, &["branch", "-qf", "old", "HEAD~1"]);
+    wait_for(&mut cx, "the line to move", |cx| {
+        line(cx) == Some((1, "old".into()))
+    });
+    assert_eq!(subjects(&mut cx).0.len(), 15);
 }
 
 /// A project with its main worktree shown and the Changes panel open, for
@@ -5480,6 +5499,76 @@ fn welcome_screenshots() {
                 .save(out.join(format!("welcome-{step}-{name}.png")))
                 .unwrap();
         }
+    }
+}
+
+/// The History panel's line between a branch's commits and its base's, with
+/// messages long enough to reach under the base's name, in each theme.
+/// `cargo test history_screenshots -- --ignored`.
+#[test]
+#[ignore = "writes screenshots"]
+#[cfg(target_os = "macos")]
+fn history_screenshots() {
+    use gpui::{AppContext as _, HeadlessAppContext, size};
+
+    let out = std::env::var_os("HEATBLAST_SCREENSHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/screenshots"));
+    fs::create_dir_all(&out).unwrap();
+    let (dir, root) = repo();
+    let commit = |subject: &str| {
+        run_git(&root, &["commit", "-q", "--allow-empty", "-m", subject]);
+    };
+    for n in 1..=11 {
+        commit(&format!(
+            "Keep typing gg in step {n} of the sync when the remote is older"
+        ));
+    }
+    run_git(&root, &["switch", "-qc", "feat"]);
+    commit("Retry a sync once when the connection drops halfway through");
+    commit("Log each sync");
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+        Arc::new(crate::icons::Assets),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx.update(crate::init);
+    let config_path = dir.path().join("config.json");
+    let window = cx
+        .open_window(size(px(1000.), px(560.)), move |window, cx| {
+            cx.new(|cx| Workspace::new(config_path, window, cx))
+        })
+        .unwrap();
+    let update =
+        |cx: &mut HeadlessAppContext,
+         f: &mut dyn FnMut(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
+            cx.update(|app| {
+                window
+                    .update(app, |w, window, cx| f(w, window, cx))
+                    .unwrap()
+            });
+            let until = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < until {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+    update(&mut cx, &mut |w, _, cx| w.insert_project(root.clone(), cx));
+    update(&mut cx, &mut |w, window, cx| {
+        let path = w.projects[0].worktrees[0].entry.path.clone();
+        w.select(path, window, cx);
+        w.show_panel(Panel::History, window, cx);
+    });
+    for theme in theme::Theme::ALL {
+        update(&mut cx, &mut |w, _, cx| w.pick_theme(theme, cx));
+        cx.update_window(window.into(), |_, window, _| window.refresh())
+            .unwrap();
+        cx.run_until_parked();
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(out.join(format!("history-{}.png", theme.name())))
+            .unwrap();
     }
 }
 

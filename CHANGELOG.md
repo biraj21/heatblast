@@ -2,6 +2,10 @@
 
 What's new in each version, for the people who use Heatblast. The app's update window and the GitHub release both show a version's part of this file.
 
+## Next
+
+- History has a line between a branch's own commits and the ones its base branch already has, so you can see what's new at a glance.
+
 ## 0.3.0
 
 - See two tabs side by side, such as an agent and its changes. Click the button beside **+**, press Cmd-\ or drag a tab to a side of the window. Two terminals side by side come back that way after a restart.

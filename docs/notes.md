@@ -246,6 +246,7 @@ Folder (path, owner it's listed under, star)            saved to config.json
 | `repo_cases_tests.rs` | Unusual repositories: odd names, renames, symlinks, submodules |
 | `paths.rs` | How a path is shown: in full, with home as `~`. Every label and message uses it; Clippy refuses `Path::display` elsewhere (`clippy.toml`) |
 | `scripts/bundle-macos.sh`, `scripts/install-macos.sh`, `assets/macos/` | The `.app` bundle, its Info.plist, entitlements and placeholder icon. The installer takes a lock, so two installs take turns, and puts the old app back if the new one can't be moved in |
+| `scripts/release.py` | Starting a release: asks for the next version, then commits, tags and pushes it |
 | `scripts/release-macos.sh`, `scripts/make-dmg.sh`, `scripts/make-dmg-layout.py` | A release: the Apple silicon build, signing and notarizing, the disk image, and how its window looks |
 | `scripts/get-sparkle.sh`, `scripts/sign-macos.sh`, `scripts/make-appcast.sh`, `scripts/release-notes.sh`, `CHANGELOG.md` | Updates in a release: Sparkle in the app, and the file that tells people's copies about the new version and what's new in it |
 | `scripts/update-lucide-icons.py`, `assets/lucide/` | Copying the Lucide icons in use from a release; the icons and ISC licence |

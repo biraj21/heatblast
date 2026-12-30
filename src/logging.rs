@@ -257,7 +257,7 @@ pub fn init() {
     }));
     log::info!(
         "Heatblast {} starting, logging to {}",
-        env!("CARGO_PKG_VERSION"),
+        crate::updates::VERSION,
         crate::paths::display(&path)
     );
 }

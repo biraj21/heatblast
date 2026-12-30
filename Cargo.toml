@@ -1,6 +1,6 @@
 [package]
 name = "heatblast"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 
@@ -77,9 +77,11 @@ libc = "0.2.191"
 windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 # The same Objective-C runtime GPUI uses, to ask before macOS quits the app
-# from the Dock or at logout (`quit.rs`).
+# from the Dock or at logout (`quit.rs`), and to talk to Sparkle, which finds
+# and installs updates (`updates.rs`).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSDictionary", "NSError", "NSPathUtilities", "NSString"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui_platform_apple = { version = "=0.3.0", features = ["font-kit", "test-support"] }

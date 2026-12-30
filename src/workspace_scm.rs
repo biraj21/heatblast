@@ -1672,12 +1672,12 @@ impl Workspace {
         }
         let ix = match session.items.iter().position(|i| i.is(&item)) {
             Some(ix) => {
-                session.active = ix;
+                session.show(ix);
                 ix
             }
             None => session.insert(item),
         };
-        session.tab_scroll.scroll_to_item(ix);
+        session.reveal_tab(ix);
         let loaded = session.review(review).loaded;
         window.focus(&self.focus_handle, cx);
         if current && loaded {

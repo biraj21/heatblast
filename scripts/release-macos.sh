@@ -1,6 +1,7 @@
 #!/bin/bash
 # Makes target/release/Heatblast.dmg, for any Apple silicon Mac: signed
-# with a Developer ID and notarized by Apple. The release
+# with a Developer ID and notarized by Apple. Beside it goes appcast.xml, which
+# tells the copies people have about it. The release
 # workflow runs this same script. What it needs first is in docs/release.md:
 # a Developer ID Application certificate in the keychain, and notarytool's
 # credentials saved as `heatblast`.
@@ -13,6 +14,7 @@ cd "$(dirname "$0")/.."
 
 app=target/release/Heatblast.app
 dmg=target/release/Heatblast.dmg
+appcast=target/release/appcast.xml
 
 # Before the build, which takes minutes. By hash, as a renewed certificate
 # has the same name as the old one.
@@ -22,6 +24,9 @@ if [[ -z $identity ]]; then
     echo "There's no Developer ID Application certificate in the keychain. See docs/release.md." >&2
     exit 1
 fi
+
+# Also before the build: the update window shows what's new.
+scripts/release-notes.sh "$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" > /dev/null
 
 # Sends a file to Apple and waits for the verdict. The status is read rather
 # than notarytool's exit code trusted, and if Apple says no, its reasons are
@@ -54,10 +59,7 @@ if [[ -z ${HEATBLAST_BINARY:-} ]]; then
 fi
 HEATBLAST_BUNDLE_PATH="$app" scripts/bundle-macos.sh
 
-codesign --force --timestamp --options runtime \
-    --entitlements assets/macos/Heatblast.entitlements \
-    --sign "$identity" "$app"
-codesign --verify --strict --verbose=2 "$app"
+scripts/sign-macos.sh "$app" "$identity"
 
 # The app gets a ticket of its own, not only the disk image, so once it's
 # dragged out it also opens on a Mac that's offline.
@@ -75,4 +77,7 @@ xcrun stapler staple "$dmg"
 # What Gatekeeper on someone else's Mac will say.
 spctl --assess --type execute --verbose "$app"
 spctl --assess --type open --context context:primary-signature --verbose "$dmg"
+
+# Last, as it has the disk image's size, which the ticket adds to.
+scripts/make-appcast.sh "$dmg" "$appcast"
 echo "$dmg"

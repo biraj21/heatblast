@@ -32,6 +32,10 @@ pub static EMBEDDED: &[(&str, &[u8])] = &[
         include_bytes!("icons/chevron-right.svg"),
     ),
     (
+        "icons/columns-2.svg",
+        include_bytes!("icons/columns-2.svg"),
+    ),
+    (
         "icons/copy.svg",
         include_bytes!("icons/copy.svg"),
     ),
@@ -78,6 +82,10 @@ pub static EMBEDDED: &[(&str, &[u8])] = &[
     (
         "icons/folder-plus.svg",
         include_bytes!("icons/folder-plus.svg"),
+    ),
+    (
+        "icons/folder.svg",
+        include_bytes!("icons/folder.svg"),
     ),
     (
         "icons/git-branch.svg",

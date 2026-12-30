@@ -11,6 +11,7 @@
 //!   are keyed by folder path and outlive the view, so switching worktrees
 //!   never stops an agent or loses an edit.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::ops::Range;
@@ -23,10 +24,10 @@ use futures::StreamExt as _;
 use futures::channel::oneshot;
 
 use gpui::{
-    AnyElement, App, AppContext as _, AsyncWindowContext, Context, CursorStyle, DragMoveEvent,
-    Entity, FocusHandle, Focusable, Hsla, PathPromptOptions, PromptLevel, ScrollStrategy,
-    SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, div,
-    prelude::*, px, uniform_list,
+    AnyElement, App, AppContext as _, AsyncWindowContext, Bounds, Context, CursorStyle,
+    DragMoveEvent, Entity, FocusHandle, Focusable, Hsla, PathPromptOptions, Pixels, PromptLevel,
+    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+    actions, div, prelude::*, px, uniform_list,
 };
 use gpui_component::Disableable as _;
 use gpui_component::Sizable as _;
@@ -57,8 +58,11 @@ use crate::terminal::{self, TerminalEvent, TerminalView};
 use crate::text_input::{FocusNext, FocusPrev, TextInput, TextInputEvent};
 use crate::theme;
 use crate::truncated;
+use crate::updates;
 use crate::watch::{self, Change, FileWatcher, Places, WatchEvent};
 use crate::worktree_include;
+
+use split::{Place, Side};
 
 actions!(
     heatblast,
@@ -70,6 +74,9 @@ actions!(
         CloseTab,
         NextTab,
         PreviousTab,
+        MoveTabAcross,
+        FocusLeftPane,
+        FocusRightPane,
         NextWorktree,
         PreviousWorktree,
         ShowChanges,
@@ -93,7 +100,8 @@ actions!(
 pub struct ActivateTab(pub usize);
 
 /// The centre never gets narrower than this when a sidebar is dragged, or
-/// when the window is made narrower with the sidebars open.
+/// when the window is made narrower with the sidebars open. Two panes get
+/// more ([`Workspace::centre_min_width`]).
 const CENTRE_MIN_WIDTH: f32 = 320.;
 
 /// Everything is re-read this often, in case the file watcher missed
@@ -105,6 +113,9 @@ const SETTLE: Duration = Duration::from_millis(200);
 const SETTLE_AT_MOST: Duration = Duration::from_secs(1);
 
 struct Project {
+    /// A plain folder, not a repository: it's here for its terminals and
+    /// files, and has no changes or history. Its one worktree is itself.
+    is_folder: bool,
     reflogs: Arc<Mutex<git::Reflogs>>,
     root: PathBuf,
     name: SharedString,
@@ -220,10 +231,16 @@ impl Item {
 
 struct Session {
     items: Vec<Item>,
-    /// The tab shown, an index into `items` while there are any.
+    /// The tab shown, an index into `items` while there are any. With two
+    /// panes, the one in the pane used last.
     active: usize,
+    /// Set while two of the tabs are shown side by side.
+    split: Option<split::Split>,
+    /// A terminal is starting for a pane of its own, so asking again
+    /// meanwhile doesn't start another.
+    splitting: bool,
     terminals_opened: usize,
-    tab_scroll: gpui::ScrollHandle,
+    tab_scroll: split::TabScroll,
     /// When you last looked at this worktree, for the "needs you" dot.
     seen_at: Instant,
     bell: bool,
@@ -265,8 +282,10 @@ impl Session {
         Self {
             items: Vec::new(),
             active: 0,
+            split: None,
+            splitting: false,
             terminals_opened: 0,
-            tab_scroll: gpui::ScrollHandle::new(),
+            tab_scroll: split::TabScroll::default(),
             seen_at: Instant::now(),
             bell: false,
             diff: DiffState::default(),
@@ -300,12 +319,15 @@ impl Session {
         })
     }
 
+    /// The tab the keyboard goes to: the one shown, or with two panes the
+    /// one in the pane used last.
     fn active_item(&self) -> Option<&Item> {
         self.items.get(self.active)
     }
 
     fn showing_changes(&self) -> bool {
-        matches!(self.active_item(), Some(Item::Local | Item::Since))
+        self.shown_items()
+            .any(|item| matches!(item, Item::Local | Item::Since))
     }
 
     fn review(&self, review: Review) -> &DiffState {
@@ -322,49 +344,6 @@ impl Session {
         }
     }
 
-    /// Where a new tab goes: after the one shown, as in other editors.
-    fn insert(&mut self, item: Item) -> usize {
-        let ix = if self.items.is_empty() {
-            0
-        } else {
-            self.active + 1
-        };
-        self.items.insert(ix, item);
-        self.active = ix;
-        ix
-    }
-
-    /// Moves the tab at `from` to `to`, keeping the shown tab shown.
-    fn move_item(&mut self, from: usize, to: usize) {
-        if from >= self.items.len() || to >= self.items.len() || from == to {
-            return;
-        }
-        let shown = self.active;
-        let item = self.items.remove(from);
-        self.items.insert(to, item);
-        self.active = if shown == from {
-            to
-        } else if from < shown && to >= shown {
-            shown - 1
-        } else if from > shown && to <= shown {
-            shown + 1
-        } else {
-            shown
-        };
-    }
-
-    /// Takes a tab away; the one to its right is shown next, or the new last.
-    fn remove(&mut self, ix: usize) -> Option<Item> {
-        if ix >= self.items.len() {
-            return None;
-        }
-        let item = self.items.remove(ix);
-        if ix < self.active || self.active >= self.items.len() {
-            self.active = self.active.saturating_sub(1);
-        }
-        Some(item)
-    }
-
     fn dirty_editors(&self, cx: &App) -> Vec<Entity<FileEditor>> {
         self.editors()
             .filter(|e| e.read(cx).is_dirty())
@@ -374,14 +353,26 @@ impl Session {
 }
 
 /// A tab being dragged to a new place.
-#[derive(Clone)]
 struct DraggedTab {
     worktree: PathBuf,
     item: Item,
     title: SharedString,
+    /// Ends the drag on Escape, which would otherwise reach the terminal
+    /// and interrupt an agent. Dropped with the drag, so Escape is only
+    /// taken while there's one.
+    escape: std::cell::OnceCell<Subscription>,
 }
 
-impl Render for DraggedTab {
+/// Where in the rows of tabs one was dropped.
+enum DropOnto {
+    Tab(Item),
+    End(Side),
+}
+
+/// What's under the mouse while a tab is dragged: its title.
+struct TabLabel(SharedString);
+
+impl Render for TabLabel {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .px_3()
@@ -390,7 +381,7 @@ impl Render for DraggedTab {
             .bg(theme::selected())
             .text_color(theme::text())
             .text_sm()
-            .child(self.title.clone())
+            .child(self.0.clone())
     }
 }
 
@@ -688,6 +679,8 @@ enum Modal {
     },
     /// Worktrees and branches, to pick and delete.
     CleanUp(clean_up::CleanUp),
+    /// A plain folder being added, and which of its repositories with it.
+    AddFolder(folders::AddFolder),
     /// Go to File, in the selected worktree.
     GoToFile {
         worktree: PathBuf,
@@ -748,6 +741,10 @@ pub struct Workspace {
     starred_folded: HashSet<PathBuf>,
     /// The worktree whose options menu is open, so its button stays shown.
     worktree_menu: Option<PathBuf>,
+    /// While one of the tabs is dragged.
+    tab_drag: Option<split::TabDrag>,
+    /// Where the shown tabs' content was last drawn in the window.
+    content_bounds: Rc<Cell<Bounds<Pixels>>>,
     modal: Option<Modal>,
     /// Counts dialogs opened, so a task started by one never changes
     /// another opened since.
@@ -819,6 +816,13 @@ impl Workspace {
             .projects
             .iter()
             .map(|p| Project::new(p.path.clone(), !p.collapsed, p.owner.clone()))
+            .chain(
+                config
+                    .folders
+                    .iter()
+                    .filter(|f| config.project(&f.path).is_none())
+                    .map(Project::folder),
+            )
             .collect();
 
         // One timer keeps the status dots current, as terminals go quiet, and
@@ -954,6 +958,8 @@ impl Workspace {
             sidebar_scroll: gpui::ScrollHandle::new(),
             other_scroll: gpui::ScrollHandle::new(),
             starred_folded: HashSet::new(),
+            tab_drag: None,
+            content_bounds: Rc::default(),
             modal: None,
             modal_id: 0,
             notice,
@@ -1210,25 +1216,19 @@ impl Workspace {
     /// here stays, as removing it here would ask first, and goes back in
     /// the config from `ours`. Returns whether the config changed.
     fn reconcile_projects(&mut self, ours: &Config, cx: &mut Context<Self>) -> bool {
-        let added: Vec<PathBuf> = self
-            .config
-            .projects
-            .iter()
-            .filter(|p| self.project(&p.path).is_none())
-            .map(|p| p.path.clone())
-            .collect();
-        for root in &added {
-            let config = self.config.project(root);
-            let expanded = config.is_none_or(|p| !p.collapsed);
-            let owner = config.and_then(|p| p.owner.clone());
-            self.projects
-                .push(Project::new(root.clone(), expanded, owner));
-            self.refresh_project(root, cx);
-        }
+        // A folder that's a repository now, and was added there as one, has
+        // its tabs kept: only what it's listed as changes.
+        let config = &self.config;
+        self.projects
+            .retain(|p| !p.is_folder || config.project(&p.root).is_none());
+        // Those first, so one that's a repository now is added below.
         let removed: Vec<PathBuf> = self
             .projects
             .iter()
-            .filter(|p| self.config.project(&p.root).is_none())
+            .filter(|p| match p.is_folder {
+                true => self.config.folder(&p.root).is_none(),
+                false => self.config.project(&p.root).is_none(),
+            })
             .map(|p| p.root.clone())
             .collect();
         let mut changed = false;
@@ -1237,12 +1237,47 @@ impl Workspace {
                 .sessions
                 .iter()
                 .any(|(path, s)| !s.items.is_empty() && self.project_of(path) == Some(root));
-            match ours.project(root) {
-                Some(project) if in_use => {
+            match (ours.project(root), ours.folder(root)) {
+                (Some(project), _) if in_use => {
                     self.config.projects.push(project.clone());
                     changed = true;
                 }
-                _ => self.drop_project(root, cx),
+                (None, Some(folder)) if in_use => {
+                    self.config.folders.push(folder.clone());
+                    changed = true;
+                }
+                _ => {
+                    // Added again there as a plain folder, it stays one.
+                    let folder = self.config.folder(root).cloned();
+                    self.drop_project(root, cx);
+                    self.config.folders.extend(folder);
+                }
+            }
+        }
+        let new = |path: &Path| self.project(path).is_none();
+        let projects = self.config.projects.iter().filter(|p| new(&p.path));
+        let folders = self.config.folders.iter().filter(|f| new(&f.path));
+        let added: Vec<Project> = projects
+            .map(|p| Project::new(p.path.clone(), !p.collapsed, p.owner.clone()))
+            .chain(folders.map(Project::folder))
+            .collect();
+        let added: Vec<PathBuf> = added
+            .into_iter()
+            .map(|project| {
+                let root = project.root.clone();
+                if project.is_folder {
+                    self.make_way_for_folder(&root, cx);
+                }
+                self.projects.push(project);
+                self.refresh_project(&root, cx);
+                root
+            })
+            .collect();
+        // One moved to another owner there is moved here.
+        for folder in &self.config.folders {
+            let listed = self.projects.iter_mut().find(|p| p.root == folder.path);
+            if let Some(project) = listed.filter(|p| p.is_folder) {
+                project.origin.owner.clone_from(&folder.owner);
             }
         }
         if !added.is_empty() || !removed.is_empty() {
@@ -1275,6 +1310,7 @@ impl Workspace {
         self.forget_saved_project(root, &worktrees, cx);
         // Its settings first, so its stars aren't taken off one by one.
         self.config.projects.retain(|p| p.path != root);
+        self.config.folders.retain(|f| f.path != root);
         // Everything open in it goes: its worktrees, its root (a bare
         // repository's, which Git doesn't list), and worktrees just made
         // that Git doesn't list yet. Left behind, their terminals would run
@@ -1290,41 +1326,80 @@ impl Workspace {
         self.projects.retain(|p| p.root != root);
     }
 
-    fn add_project(&mut self, _: &AddProject, _window: &mut Window, cx: &mut Context<Self>) {
+    fn add_project(&mut self, _: &AddProject, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: true,
             prompt: Some("Add".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
             };
+            // Folders that aren't repositories, to ask about once the ones
+            // that are have been added.
+            let mut folders = Vec::new();
             for path in paths {
+                let task_path = path.clone();
                 let root = cx
-                    .background_spawn(async move { git::main_worktree(&path) })
+                    .background_spawn(async move { git::project_at(&task_path) })
                     .await;
-                let _ = this.update(cx, |this, cx| match root {
-                    Ok(root) => this.insert_project(root, cx),
-                    Err(error) => {
-                        this.show_error(format!("{error:#}"));
-                        cx.notify();
+                match root {
+                    Ok(None) => folders.push(path),
+                    Ok(Some(root)) => {
+                        let _ = this.update(cx, |this, cx| this.insert_project(root, cx));
                     }
-                });
+                    Err(error) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.show_error(format!("{error:#}"));
+                            cx.notify();
+                        });
+                    }
+                }
             }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.ask_about_folders(folders, window, cx)
+            });
         })
         .detach();
     }
 
+    /// Whether `path` can be added, and an error if not. The config is JSON,
+    /// which can't hold one that isn't UTF-8: saving it would fail, and
+    /// every other setting with it.
+    fn can_be_saved(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let can = path.to_str().is_some();
+        if !can {
+            let path = crate::paths::display(path);
+            self.show_error(format!("Can't add {path}: its path isn't valid UTF-8."));
+            cx.notify();
+        }
+        can
+    }
+
     fn insert_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if !self.can_be_saved(&root, cx) {
+            return;
+        }
         self.show_starred(false, cx);
+        // A folder that has been made a repository since it was added. Its
+        // tabs and star stay.
+        let folder = self.config.folder(&root).cloned();
+        if folder.is_some() {
+            self.config.folders.retain(|f| f.path != root);
+            self.projects.retain(|p| p.root != root);
+        }
         if self.project(&root).is_some() {
             self.set_expanded(&root, true, cx);
         } else {
             // Another copy of Heatblast may have added it already.
             if self.config.project(&root).is_none() {
-                self.config.projects.push(ProjectConfig::new(root.clone()));
+                let mut project = ProjectConfig::new(root.clone());
+                if folder.is_some_and(|folder| folder.starred) {
+                    project.starred.insert(root.clone());
+                }
+                self.config.projects.push(project);
             }
             self.projects.push(Project::new(root.clone(), true, None));
             self.save_config(cx);
@@ -1335,13 +1410,13 @@ impl Workspace {
 
     fn remove_project(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let stops = self.what_would_stop(|path| self.project_of(path) == Some(root), cx);
-        let detail = if stops.is_empty() {
-            "This only removes it from Heatblast. Your project files aren't deleted.".to_string()
+        let stays = if self.is_folder(root) {
+            "This only removes the folder from Heatblast. Its files aren't deleted, and the \
+             projects in it stay in the list."
         } else {
-            format!(
-                "This only removes it from Heatblast. Your project files aren't deleted.{stops}"
-            )
+            "This only removes it from Heatblast. Your project files aren't deleted."
         };
+        let detail = format!("{stays}{stops}");
         let name = self
             .project(root)
             .map(|p| p.name.clone())
@@ -1400,10 +1475,25 @@ impl Workspace {
         cx.notify();
     }
 
+    /// What the right sidebar shows when it's open: the panel picked, or in
+    /// a folder, which has no Git to show, its files. The pick is kept, and
+    /// is back with the next worktree.
+    fn panel(&self) -> Panel {
+        match self.selected_folder() {
+            Some(_) => Panel::Files,
+            None => self.config.layout.panel,
+        }
+    }
+
     /// Shows `panel` in the right sidebar, opening it if it's closed.
+    /// A folder only has the Files panel, so there it's shown without
+    /// changing which one worktrees show.
     fn show_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
-        let layout = &mut self.config.layout;
-        if layout.right.open && layout.panel == panel {
+        let in_folder = self.selected_folder().is_some();
+        if in_folder && panel != Panel::Files {
+            return;
+        }
+        if self.config.layout.right.open && self.panel() == panel {
             return;
         }
         if self.panel_has_focus(window, cx) {
@@ -1411,7 +1501,9 @@ impl Workspace {
         }
         let layout = &mut self.config.layout;
         layout.right.open = true;
-        layout.panel = panel;
+        if !in_folder {
+            layout.panel = panel;
+        }
         self.save_config(cx);
         self.right_panel_shown(window, cx);
         cx.notify();
@@ -1434,9 +1526,8 @@ impl Workspace {
     /// Reads the worktree's history if the History panel shows it and it's
     /// out of date: never read, or its HEAD moved.
     fn follow_history(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let layout = self.config.layout;
-        if !layout.right.open
-            || layout.panel != Panel::History
+        if !self.config.layout.right.open
+            || self.panel() != Panel::History
             || self.selected.as_deref() != Some(path)
         {
             return;
@@ -1498,8 +1589,7 @@ impl Workspace {
     }
 
     fn changes_panel_open(&self) -> bool {
-        let layout = self.config.layout;
-        layout.right.open && layout.panel == Panel::Changes
+        self.config.layout.right.open && self.panel() == Panel::Changes
     }
 
     /// Lets go of the diffs of worktrees not shown, so each worktree
@@ -1534,15 +1624,17 @@ impl Workspace {
     ) {
         let viewport = window.viewport_size().width / px(1.);
         let x = event.event.position.x / px(1.);
+        let centre = self.centre_min_width();
         let layout = &mut self.config.layout;
         // Dragged from the widths they're drawn at, in a window too narrow
         // for the ones they were given.
-        (layout.left.width, layout.right.width) = shown_widths(layout.left, layout.right, viewport);
+        (layout.left.width, layout.right.width) =
+            shown_widths(layout.left, layout.right, viewport, centre);
         let (sidebar, other, wanted) = match event.drag(cx).0 {
             Edge::Left => (&mut layout.left, layout.right, x),
             Edge::Right => (&mut layout.right, layout.left, viewport - x),
         };
-        let width = sidebar_width(wanted, viewport, other.open.then_some(other.width));
+        let width = sidebar_width(wanted, viewport, other.open.then_some(other.width), centre);
         if sidebar.width != width {
             sidebar.width = width;
             cx.notify();
@@ -1557,8 +1649,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<FindPanel>> {
-        let layout = self.config.layout;
-        if !layout.right.open || layout.panel != Panel::Search {
+        if !self.config.layout.right.open || self.panel() != Panel::Search {
             return None;
         }
         let session = self.sessions.get_mut(path)?;
@@ -1577,6 +1668,9 @@ impl Workspace {
 
     /// Find in Files: shows the Search panel with its field ready to type in.
     fn find_in_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.needs_repository("search its files", cx) {
+            return;
+        }
         let Some(path) = self.selected.clone() else {
             return;
         };
@@ -1611,8 +1705,7 @@ impl Workspace {
     }
 
     fn ensure_tree(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let layout = self.config.layout;
-        if !layout.right.open || layout.panel != Panel::Files {
+        if !self.config.layout.right.open || self.panel() != Panel::Files {
             return;
         }
         let statuses = self
@@ -1734,6 +1827,9 @@ impl Workspace {
     fn refresh_all(&mut self, cx: &mut Context<Self>) {
         for project in &self.projects {
             self.queue.request(Job::Project(project.root.clone()));
+            if project.is_folder {
+                continue;
+            }
             for worktree in project.worktrees.iter().filter(|w| w.is_live()) {
                 let path = worktree.entry.path.clone();
                 self.triggers.insert(path.clone(), None);
@@ -1761,7 +1857,7 @@ impl Workspace {
     /// Asks for a worktree's changes to be re-read. With `changed`, only if
     /// one of those files isn't ignored by Git.
     fn refresh_worktree(&mut self, path: PathBuf, changed: Option<Vec<PathBuf>>) {
-        if self.deleting.contains(&path) {
+        if self.deleting.contains(&path) || self.is_folder(&path) {
             return;
         }
         match (self.triggers.get_mut(&path), changed) {
@@ -1798,10 +1894,14 @@ impl Workspace {
             .config
             .project(&root)
             .and_then(|p| p.base_branch.clone());
+        let is_folder = self.is_folder(&root);
         cx.spawn(async move |this, cx| {
             let task_root = root.clone();
             let result = cx
                 .background_spawn(async move {
+                    if is_folder {
+                        return folders::load(&task_root, origin);
+                    }
                     load_project(
                         &task_root,
                         base_override,
@@ -1896,8 +1996,11 @@ impl Workspace {
         project.base = state.base;
         project.base_commit = state.base_commit;
         project.git_dir = state.git_dir;
-        let owner = state.origin.owner.clone();
-        project.origin = state.origin;
+        // Whose a folder is was picked, maybe since this job began.
+        if !project.is_folder {
+            project.origin = state.origin;
+        }
+        let owner = project.origin.owner.clone();
         let listed: HashSet<PathBuf> = project
             .worktrees
             .iter()
@@ -1927,6 +2030,7 @@ impl Workspace {
         for gone in forget {
             self.forget_worktree_state(&gone, cx);
         }
+        self.settle_rows(root, cx);
         if first_list {
             self.forget_old_stars(root, &listed, cx);
         }
@@ -2031,7 +2135,13 @@ impl Workspace {
     fn watch_worktrees(&mut self) {
         let mut places = Places::default();
         let mut folders = BTreeSet::new();
+        let home = dirs::home_dir();
         for project in &self.projects {
+            // Something in the home folder changes all the time, so a folder
+            // that has it all isn't watched: Refresh reads its files again.
+            if project.is_folder && home.as_ref().is_some_and(|h| h.starts_with(&project.root)) {
+                continue;
+            }
             for worktree in &project.worktrees {
                 if worktree.is_live() {
                     places.add_worktree(&worktree.entry.path, &project.root);
@@ -2189,6 +2299,7 @@ impl Workspace {
             self.invalidate_file_list(&worktree, cx);
         }
         self.files_changed_under_editors(&changed, cx);
+        self.files_changed_in_folders(&changed, cx);
         for (worktree, mut paths) in changed {
             // The tree shows ignored files too, so it hears of every change.
             if let Some(session) = self.sessions.get(&worktree)
@@ -2903,10 +3014,7 @@ impl Workspace {
                 .filter_map(|view| view.update(cx, |view, _| view.watch_shell()))
                 .collect();
             this.change_tabs(path, window, cx, |session| {
-                session
-                    .items
-                    .retain(|item| !matches!(item, Item::Terminal { .. }));
-                session.active = session.active.min(session.items.len().saturating_sub(1));
+                session.retain(|item| !matches!(item, Item::Terminal { .. }));
             });
             this.set_deleting(path, true, cx);
             shells
@@ -3021,8 +3129,26 @@ impl Workspace {
     // ---------- Terminals ----------
 
     fn open_terminal(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_terminal_in(path, Place::Here, window, cx);
+    }
+
+    fn open_terminal_in(
+        &mut self,
+        path: &Path,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Saved ones come back first, so the new one follows them.
         self.restore_terminals(path, window, cx);
+        // The pane used last now, not once the shell has started: the other
+        // may be the one used by then.
+        let place = match self.sessions.get(path) {
+            Some(session) if place == Place::Here && session.split.is_some() => {
+                Place::In(session.side_of(session.active))
+            }
+            _ => place,
+        };
         // The shell starts in the background, with its history set up
         // there, since both touch the disk, as restored shells do.
         let folder = self.saves.history_folder.clone();
@@ -3036,18 +3162,27 @@ impl Workspace {
                         .map(|shell| restore::PendingShell(Some(shell)))
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| match started {
-                Ok(mut shell) => {
-                    // A worktree deleted meanwhile gets none; the shell is
-                    // hung up as `shell` goes.
-                    if this.worktree(&worktree).is_some() || this.sessions.contains_key(&worktree) {
-                        let spawned = shell.0.take().expect("a new shell");
-                        this.attach_new_terminal(&worktree, spawned, window, cx);
-                    }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if place == Place::Beside
+                    && let Some(session) = this.sessions.get_mut(&worktree)
+                {
+                    session.splitting = false;
                 }
-                Err(error) => {
-                    this.show_error(format!("Couldn't start a terminal: {error:#}"));
-                    cx.notify();
+                match started {
+                    Ok(mut shell) => {
+                        // A worktree deleted meanwhile gets none; the shell
+                        // is hung up as `shell` goes.
+                        if this.worktree(&worktree).is_some()
+                            || this.sessions.contains_key(&worktree)
+                        {
+                            let spawned = shell.0.take().expect("a new shell");
+                            this.attach_new_terminal(&worktree, place, spawned, window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.show_error(format!("Couldn't start a terminal: {error:#}"));
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -3058,29 +3193,33 @@ impl Workspace {
     fn attach_new_terminal(
         &mut self,
         path: &Path,
+        place: Place,
         spawned: terminal::Spawned,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let view = self.terminal_view(spawned, window, cx);
-        let focus = view.read(cx).focus_handle(cx);
         let session = self
             .sessions
             .entry(path.to_path_buf())
             .or_insert_with(Session::new);
         session.terminals_opened = session.terminals_opened.saturating_add(1);
         let number = session.terminals_opened;
-        let ix = session.insert(Item::Terminal { view, number });
-        session.tab_scroll.scroll_to_item(ix);
+        let item = Item::Terminal { view, number };
+        let ix = match place {
+            Place::Here => session.insert(item),
+            Place::In(side) => session.insert_in(side, item),
+            Place::Beside => session.insert_beside(item),
+        };
+        session.reveal_tab(ix);
         self.saves.own(path);
         // Saved now, not at the next tick, so after a crash it comes back,
         // with whatever its history holds by then.
         self.save_terminals(false, cx);
         // Started a moment after it was asked for: it takes the keyboard
-        // only if its worktree is still the one shown.
-        if self.selected.as_deref() == Some(path) {
-            window.focus(&focus, cx);
-        }
+        // only if its worktree is still the one shown, and not from a dialog
+        // opened meanwhile, which gives it back as it closes.
+        self.focus_shown_tab(path, window, cx);
         cx.notify();
     }
 
@@ -3139,7 +3278,7 @@ impl Workspace {
             .entry(worktree.to_path_buf())
             .or_insert_with(Session::new);
         let ix = session.insert(Item::Editor(editor));
-        session.tab_scroll.scroll_to_item(ix);
+        session.reveal_tab(ix);
         window.focus(&focus, cx);
         cx.notify();
     }
@@ -3550,8 +3689,14 @@ impl Workspace {
         let diff_was_shown = self.diff_on_screen(worktree);
         let session = self.sessions.get_mut(worktree)?;
         let before = session.active_item().cloned();
+        let was_split = session.split.is_some();
         let result = change(session);
         let after = session.active_item().cloned();
+        // The rows of tabs aren't where they were, nor scrolled as they were.
+        if was_split != session.split.is_some() {
+            session.reveal_shown();
+        }
+        debug_assert!(session.is_sound(), "the split doesn't fit the tabs");
         let moved = match (&before, &after) {
             (Some(a), Some(b)) => !a.is(b),
             (None, None) => false,
@@ -3578,8 +3723,8 @@ impl Workspace {
     ) {
         let shown = self.change_tabs(worktree, window, cx, |session| {
             let item = session.items.get(ix).cloned()?;
-            session.active = ix;
-            session.tab_scroll.scroll_to_item(ix);
+            session.show(ix);
+            session.reveal_tab(ix);
             Some(item)
         });
         // Clicking the tab that's shown gives it the keyboard too.
@@ -3805,16 +3950,36 @@ impl Workspace {
         }
     }
 
-    /// Puts a dragged tab where it was dropped.
-    fn drop_tab(&mut self, dragged: &DraggedTab, onto: &Item, cx: &mut Context<Self>) {
-        let from = self.tab_position(&dragged.worktree, &dragged.item);
-        let to = self.tab_position(&dragged.worktree, onto);
-        if let (Some(from), Some(to), Some(session)) =
-            (from, to, self.sessions.get_mut(&dragged.worktree))
-        {
-            session.move_item(from, to);
-            cx.notify();
-        }
+    /// Puts a dragged tab where it was dropped: on another, or after the
+    /// last one of a pane.
+    fn drop_tab(
+        &mut self,
+        dragged: &DraggedTab,
+        onto: DropOnto,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let worktree = &dragged.worktree;
+        let Some(from) = self.tab_position(worktree, &dragged.item) else {
+            return;
+        };
+        let to = match &onto {
+            DropOnto::Tab(item) => self.tab_position(worktree, item),
+            DropOnto::End(_) => None,
+        };
+        self.change_tabs(worktree, window, cx, |session| {
+            let across = session.split;
+            match (onto, to) {
+                (DropOnto::End(side), _) => session.move_to_end(from, side),
+                (DropOnto::Tab(_), Some(to)) => session.move_item(from, to),
+                (DropOnto::Tab(_), None) => {}
+            }
+            if across != session.split {
+                session.reveal_shown();
+            }
+        });
+        // Pressing the tab took the keyboard from what's shown.
+        self.focus_shown_tab(worktree, window, cx);
     }
 
     /// Where `item` is among the worktree's tabs now. A tab's buttons hold
@@ -3842,7 +4007,7 @@ impl Workspace {
         }
     }
 
-    /// Closes the tab `item`, if it's still open.
+    /// Closes the tab `item`, if it's still open: its × or a middle click.
     fn close_tab(
         &mut self,
         worktree: &Path,
@@ -3852,6 +4017,11 @@ impl Workspace {
     ) {
         if let Some(ix) = self.tab_position(worktree, item) {
             self.close_item(worktree, ix, window, cx);
+        }
+        // The press took the keyboard from the tab shown, which may not be
+        // the one closed.
+        if self.focus_handle.is_focused(window) {
+            self.focus_shown_tab(worktree, window, cx);
         }
     }
 
@@ -4198,6 +4368,9 @@ impl Workspace {
     /// Go to File: the list read last is searched at once, and read again in
     /// the background when files may have come or gone since.
     fn go_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.needs_repository("find its files", cx) {
+            return;
+        }
         let Some(worktree) = self.selected.clone() else {
             return;
         };
@@ -4603,6 +4776,19 @@ impl Workspace {
             .unwrap_or_else(|| self.focus_handle.clone())
     }
 
+    /// The terminals on screen: those shown in the selected worktree.
+    fn shown_terminals(&self) -> Vec<Entity<TerminalView>> {
+        let session = self.selected.as_ref().and_then(|s| self.sessions.get(s));
+        session
+            .into_iter()
+            .flat_map(Session::shown_items)
+            .filter_map(|item| match item {
+                Item::Terminal { view, .. } => Some(view.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether the keyboard is in the right sidebar's panel: the file
     /// tree, the search field or the commit message.
     fn panel_has_focus(&self, window: &Window, cx: &App) -> bool {
@@ -4670,8 +4856,9 @@ impl Workspace {
 
     fn worktree_label(&self, path: &Path) -> String {
         match self.worktree(path) {
-            Some(worktree) => worktree.entry.label(),
-            None => path
+            // A folder has no branch: it goes by its name.
+            Some(worktree) if !self.is_folder(path) => worktree.entry.label(),
+            _ => path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| crate::paths::display(path)),
@@ -4682,8 +4869,8 @@ impl Workspace {
     fn worktree_title(&self, path: &Path) -> String {
         let label = self.worktree_label(path);
         match self.project_of(path).and_then(|root| self.project(root)) {
-            Some(project) => format!("{} / {label}", project.name),
-            None => label,
+            Some(project) if !project.is_folder => format!("{} / {label}", project.name),
+            _ => label,
         }
     }
 
@@ -4748,6 +4935,7 @@ impl Project {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| crate::paths::display(&root));
         Self {
+            is_folder: false,
             root,
             name: name.into(),
             expanded,
@@ -4787,13 +4975,17 @@ fn load_project(
     if !root.exists() {
         anyhow::bail!("{} no longer exists", crate::paths::display(root));
     }
+    let git_dir = git::common_dir(root).ok();
+    let is_ours = |entry: &WorktreeEntry| {
+        let git_dir = git_dir.as_deref();
+        entry.is_main || git_dir.is_none_or(|dir| !git::is_anothers(&entry.path, dir))
+    };
     let worktrees: Vec<WorktreeEntry> = git::list_worktrees(root)?
         .into_iter()
-        .filter(|entry| !entry.is_bare)
+        .filter(|entry| !entry.is_bare && is_ours(entry))
         .collect();
     let base = base_override.or_else(|| git::detect_base(root));
     let base_commit = base.as_deref().and_then(|base| git::resolve(root, base));
-    let git_dir = git::common_dir(root).ok();
     let bases = git::worktree_bases(
         root,
         &worktrees,
@@ -4901,9 +5093,9 @@ fn edge_handle(edge: Edge) -> impl IntoElement {
 }
 
 /// How wide a sidebar dragged to `wanted` gets: within its limits, and
-/// leaving the centre room next to the other sidebar, if that's open.
-fn sidebar_width(wanted: f32, viewport: f32, other: Option<f32>) -> f32 {
-    let room = viewport - other.unwrap_or(0.) - CENTRE_MIN_WIDTH;
+/// leaving the centre its room next to the other sidebar, if that's open.
+fn sidebar_width(wanted: f32, viewport: f32, other: Option<f32>, centre: f32) -> f32 {
+    let room = viewport - other.unwrap_or(0.) - centre;
     let max = room.clamp(Sidebar::MIN_WIDTH, Sidebar::MAX_WIDTH);
     wanted.clamp(Sidebar::MIN_WIDTH, max).round()
 }
@@ -4912,7 +5104,7 @@ fn sidebar_width(wanted: f32, viewport: f32, other: Option<f32>) -> f32 {
 /// a window too narrow for that, narrowed until the centre has its room,
 /// each by its share of what it has above the least it can be. The widths
 /// they were given are kept, for when the window is wide again.
-fn shown_widths(left: Sidebar, right: Sidebar, viewport: f32) -> (f32, f32) {
+fn shown_widths(left: Sidebar, right: Sidebar, viewport: f32, centre: f32) -> (f32, f32) {
     let spare = |sidebar: Sidebar| {
         if sidebar.open {
             (sidebar.width - Sidebar::MIN_WIDTH).max(0.)
@@ -4921,7 +5113,7 @@ fn shown_widths(left: Sidebar, right: Sidebar, viewport: f32) -> (f32, f32) {
         }
     };
     let taken = |sidebar: Sidebar| if sidebar.open { sidebar.width } else { 0. };
-    let over = taken(left) + taken(right) + CENTRE_MIN_WIDTH - viewport;
+    let over = taken(left) + taken(right) + centre - viewport;
     let both = spare(left) + spare(right);
     if over <= 0. || both <= 0. {
         return (left.width, right.width);
@@ -5561,6 +5753,18 @@ fn icon_button_tinted(
         .children(label)
 }
 
+/// A dot in the corner of an icon button, for something it hides. The button
+/// has to be `relative`.
+fn corner_dot(color: Hsla) -> gpui::Div {
+    div()
+        .absolute()
+        .top(px(1.))
+        .right(px(1.))
+        .size(px(6.))
+        .rounded_full()
+        .bg(color)
+}
+
 /// What the push button says beside its arrow, and on hover: how many
 /// commits a push would send, and where.
 fn push_label(unpushed: &scm::Unpushed, pushing: bool) -> (Option<SharedString>, SharedString) {
@@ -5637,6 +5841,31 @@ fn worktree_details(terminals: usize, changes: Option<usize>) -> Option<String> 
     .flatten()
     .collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// That line, led by the status dot while a terminal is working or needs a
+/// look.
+fn row_details(id: impl Into<gpui::ElementId>, dot: Dot, details: String) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_xs()
+        .text_color(theme::muted())
+        .when_some(dot_meaning(dot), |el, meaning| {
+            el.child(
+                div()
+                    .id(id)
+                    .flex_none()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(dot_color(dot))
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(meaning).build(window, cx)
+                    }),
+            )
+        })
+        .child(div().min_w_0().truncate().child(details))
 }
 
 fn dot_meaning(dot: Dot) -> Option<&'static str> {
@@ -5722,11 +5951,19 @@ const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_height = window.viewport_size().height;
+        self.end_tab_drag(window, cx);
+        self.follow_keyboard(window, cx);
+        let viewport_width = window.viewport_size().width / px(1.);
+        let layout = self.config.layout;
         let (left_width, right_width) = shown_widths(
-            self.config.layout.left,
-            self.config.layout.right,
-            window.viewport_size().width / px(1.),
+            layout.left,
+            layout.right,
+            viewport_width,
+            self.centre_min_width(),
         );
+        let taken = |sidebar: Sidebar, width: f32| if sidebar.open { width } else { 0. };
+        let centre_width =
+            viewport_width - taken(layout.left, left_width) - taken(layout.right, right_width);
         if let Some(session) = self
             .selected
             .as_ref()
@@ -5735,23 +5972,17 @@ impl Render for Workspace {
             session.seen_at = Instant::now();
             session.bell = false;
         }
-        if let Some(path) = self.selected.clone() {
+        if let Some(path) = self.selected.clone()
+            && !self.is_folder(&path)
+        {
             self.ensure_commit_box(&path, window, cx);
         }
         // Terminals off screen then redraw only when their status dot would
         // change, not for every line an agent prints.
-        let shown = self
-            .selected
-            .as_ref()
-            .and_then(|s| self.sessions.get(s))
-            .and_then(Session::active_item)
-            .and_then(|item| match item {
-                Item::Terminal { view, .. } => Some(view.clone()),
-                _ => None,
-            });
+        let shown = self.shown_terminals();
         for session in self.sessions.values() {
             for view in session.terminals() {
-                let on_screen = shown.as_ref() == Some(view);
+                let on_screen = shown.contains(view);
                 view.update(cx, |view, _| view.set_on_screen(on_screen));
             }
         }
@@ -5778,13 +6009,8 @@ impl Render for Workspace {
             // keyboard in the file tree.
             .on_modifiers_changed(cx.listener(
                 |this, event: &gpui::ModifiersChangedEvent, window, cx| {
-                    let item = this
-                        .selected
-                        .as_ref()
-                        .and_then(|s| this.sessions.get(s))
-                        .and_then(Session::active_item);
-                    if let Some(Item::Terminal { view, .. }) = item {
-                        view.clone().update(cx, |view, cx| {
+                    for view in this.shown_terminals() {
+                        view.update(cx, |view, cx| {
                             view.modifiers_changed(&event.modifiers, window, cx)
                         });
                     }
@@ -5801,6 +6027,9 @@ impl Render for Workspace {
             .when(self.modal.is_none(), |el| {
                 el.on_action(cx.listener(Self::add_project))
                     .on_action(cx.listener(|this, _: &NewWorktree, window, cx| {
+                        if this.needs_repository("make another beside it", cx) {
+                            return;
+                        }
                         let project = this
                             .selected
                             .as_deref()
@@ -5808,7 +6037,8 @@ impl Render for Workspace {
                             .map(Path::to_path_buf)
                             .or_else(|| {
                                 let groups = this.projects_by_owner();
-                                let (_, first) = groups.first()?.projects.first()?;
+                                let mut all = groups.iter().flat_map(|group| &group.projects);
+                                let (_, first) = all.find(|(_, project)| !project.is_folder)?;
                                 Some(first.root.clone())
                             });
                         if let Some(project) = project {
@@ -5828,6 +6058,15 @@ impl Render for Workspace {
                     )
                     .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
                         this.step_tab(-1, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &MoveTabAcross, window, cx| {
+                        this.send_tab_across(window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusLeftPane, window, cx| {
+                        this.focus_pane(Side::Left, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusRightPane, window, cx| {
+                        this.focus_pane(Side::Right, window, cx)
                     }))
                     .on_action(cx.listener(|this, action: &ActivateTab, window, cx| {
                         let Some(path) = this.selected.clone() else {
@@ -5851,13 +6090,18 @@ impl Render for Workspace {
                         this.close_gone_worktree(action.path.clone(), window, cx)
                     }))
                     .on_action(cx.listener(|this, _: &ShowChanges, window, cx| {
+                        if this.needs_repository("see its changes", cx) {
+                            return;
+                        }
                         this.show_panel(Panel::Changes, window, cx);
                         if let Some(path) = this.selected.clone() {
                             this.open_review(&path, Review::Local, None, window, cx);
                         }
                     }))
                     .on_action(cx.listener(|this, _: &ShowHistory, window, cx| {
-                        this.show_panel(Panel::History, window, cx)
+                        if !this.needs_repository("see its history", cx) {
+                            this.show_panel(Panel::History, window, cx)
+                        }
                     }))
                     .on_action(
                         cx.listener(|this, _: &GoToFile, window, cx| this.go_to_file(window, cx)),
@@ -5897,7 +6141,7 @@ impl Render for Workspace {
             .when(self.config.layout.left.open, |el| {
                 el.child(self.render_sidebar(left_width, cx))
             })
-            .child(self.render_main(cx))
+            .child(self.render_main(centre_width, cx))
             .when(self.config.layout.right.open, |el| {
                 el.child(self.render_right_sidebar(right_width, cx))
             })
@@ -5985,7 +6229,8 @@ impl Workspace {
     }
 
     fn render_right_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = self.config.layout.panel;
+        let panel = self.panel();
+        let folder = self.selected_folder().map(|project| project.name.clone());
         let changes = self
             .selected
             .as_ref()
@@ -6009,6 +6254,16 @@ impl Workspace {
                          this: Panel,
                          cx: &mut Context<Self>| {
             let active = panel == this;
+            // They stay where they are in a folder, so nothing moves.
+            let off = folder.as_ref().filter(|_| this != Panel::Files);
+            let tip = match off {
+                Some(folder) => {
+                    let name = tip.split("  ").next().unwrap_or_default();
+                    format!("{name}: {folder} isn't a Git repository")
+                }
+                None => tip,
+            };
+            let off = off.is_some();
             let color = if active {
                 theme::text()
             } else {
@@ -6023,13 +6278,13 @@ impl Workspace {
                 .gap_1()
                 .px_2()
                 .rounded_md()
-                .cursor_pointer()
+                .when(off, |el| el.opacity(0.4))
+                .when(!off, |el| el.cursor_pointer())
                 .when(active, |el| el.bg(theme::selected()))
-                .when(!active, |el| el.hover(|s| s.bg(theme::hover())))
-                .child(
-                    icon.sized(px(16.), color)
-                        .group_hover(id, |s| s.text_color(theme::text())),
-                )
+                .when(!active && !off, |el| el.hover(|s| s.bg(theme::hover())))
+                .child(icon.sized(px(16.), color).when(!off, |el| {
+                    el.group_hover(id, |s| s.text_color(theme::text()))
+                }))
                 .when_some(badge, |el, n| {
                     el.child(
                         div()
@@ -6570,45 +6825,7 @@ impl Workspace {
             })
         };
         let menu_open = self.worktree_menu.as_ref() == Some(&path);
-        let options = {
-            let workspace = cx.entity().downgrade();
-            let open_path = path.clone();
-            // Over the row's right end, where the count is, so showing it
-            // moves nothing. Its background covers what's beneath.
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right(px(4.))
-                .flex()
-                .items_center()
-                .rounded_md()
-                .bg(if is_selected {
-                    theme::selected()
-                } else {
-                    theme::hover()
-                })
-                .when(!menu_open, |el| {
-                    el.invisible().group_hover("worktree-row", |s| s.visible())
-                })
-                .child(
-                    Button::new(("worktree-options", ix))
-                        .ghost()
-                        .xsmall()
-                        .icon(gpui_component::Icon::empty().path(Icon::EllipsisVertical.path()))
-                        .dropdown_menu_with_anchor(gpui::Anchor::TopRight, menu.clone())
-                        // Kept visible while its menu is open, though the
-                        // pointer has left the row.
-                        .on_open_change(move |open, _, cx| {
-                            let open_path = open_path.clone();
-                            let open = *open;
-                            let _ = workspace.update(cx, |w, cx| {
-                                w.worktree_menu = open.then_some(open_path);
-                                cx.notify();
-                            });
-                        }),
-                )
-        };
+        let options = self.row_options(("worktree-options", ix), &path, menu.clone(), cx);
 
         let terminals = self
             .sessions
@@ -6675,29 +6892,7 @@ impl Workspace {
             // the status dot while one is working or needs a look, and how
             // many files changed.
             .when_some(details, |el, details| {
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .text_xs()
-                        .text_color(theme::muted())
-                        .when_some(dot_meaning(dot), |el, meaning| {
-                            el.child(
-                                div()
-                                    .id(("worktree-status", ix))
-                                    .flex_none()
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(dot_color(dot))
-                                    .tooltip(move |window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(meaning)
-                                            .build(window, cx)
-                                    }),
-                            )
-                        })
-                        .child(div().min_w_0().truncate().child(details)),
-                )
+                el.child(row_details(("worktree-status", ix), dot, details))
             })
             .child(options)
             .on_click(
@@ -6706,7 +6901,56 @@ impl Workspace {
         row.context_menu(menu).into_any_element()
     }
 
-    fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// The ⋮ of a worktree's or folder's row, which opens `menu`.
+    fn row_options(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        path: &Path,
+        menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let menu_open = self.worktree_menu.as_deref() == Some(path);
+        let workspace = cx.entity().downgrade();
+        let open_path = path.to_path_buf();
+        // Over the row's right end, where the count is, so showing it
+        // moves nothing. Its background covers what's beneath.
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right(px(4.))
+            .flex()
+            .items_center()
+            .rounded_md()
+            .bg(if self.selected.as_deref() == Some(path) {
+                theme::selected()
+            } else {
+                theme::hover()
+            })
+            .when(!menu_open, |el| {
+                el.invisible().group_hover("worktree-row", |s| s.visible())
+            })
+            .child(
+                Button::new(id)
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_component::Icon::empty().path(Icon::EllipsisVertical.path()))
+                    .dropdown_menu_with_anchor(gpui::Anchor::TopRight, menu)
+                    // Kept visible while its menu is open, though the
+                    // pointer has left the row.
+                    .on_open_change(move |open, _, cx| {
+                        let open_path = open_path.clone();
+                        let open = *open;
+                        let _ = workspace.update(cx, |w, cx| {
+                            w.worktree_menu = open.then_some(open_path);
+                            cx.notify();
+                        });
+                    }),
+            )
+    }
+
+    /// The middle of the window, `width` wide.
+    fn render_main(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let notice = self.notice.as_ref().map(|notice| {
             div()
                 .flex()
@@ -6831,6 +7075,7 @@ impl Workspace {
         let project = self
             .project_of(&path)
             .and_then(|root| self.project(root))
+            .filter(|p| !p.is_folder)
             .map(|p| p.name.clone());
 
         let header = div()
@@ -6900,9 +7145,10 @@ impl Workspace {
                 .bg(theme::border())
                 .into_any_element()
         } else {
-            self.render_tab_bar(&path, cx)
+            self.render_tab_rows(&path, width, cx)
         };
-        let body = self.render_active_item(&path, cx);
+        let body = self.render_panes(&path, width, cx);
+        let tab_drop = self.render_tab_drop(&path, width);
 
         div()
             .flex_1()
@@ -6933,21 +7179,38 @@ impl Workspace {
                 )
             })
             .children(notice)
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .on_any_mouse_down(
+                        cx.listener(|this, _, window, cx| this.content_pressed(window, cx)),
+                    )
+                    .on_drag_move(cx.listener(Self::tab_dragged))
+                    .child(body)
+                    .children(tab_drop)
+                    // Last, so it hears before what it's over does.
+                    .child(self.drop_listener(cx)),
+            )
+            .on_drag_move(cx.listener(Self::resize_panes))
             .into_any_element()
     }
 
-    fn render_active_item(&self, path: &Path, cx: &mut Context<Self>) -> AnyElement {
-        let item = self
-            .sessions
-            .get(path)
-            .and_then(Session::active_item)
-            .cloned();
+    /// What a tab holds, or what to open when there's none. A `tight`
+    /// terminal goes without its margin.
+    fn render_item(
+        &self,
+        path: &Path,
+        item: Option<Item>,
+        tight: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match item {
             Some(Item::Terminal { view, .. }) => div()
                 .size_full()
                 .bg(view.read(cx).background())
-                .pl_2()
+                .when(!tight, |el| el.pl_2())
                 .pt_1()
                 .child(view)
                 .into_any_element(),
@@ -6956,6 +7219,7 @@ impl Workspace {
             Some(Item::Since) => self.render_changes(path, Review::Since, cx),
             None => {
                 let (terminal_path, changes_path) = (path.to_path_buf(), path.to_path_buf());
+                let is_folder = self.is_folder(path);
                 div()
                     .size_full()
                     .flex()
@@ -6964,7 +7228,11 @@ impl Workspace {
                     .justify_center()
                     .gap_2()
                     .text_color(theme::muted())
-                    .child("Nothing open in this worktree.")
+                    .child(if is_folder {
+                        "Nothing open in this folder."
+                    } else {
+                        "Nothing open in this worktree."
+                    })
                     .child(
                         button(
                             "first-terminal",
@@ -6977,18 +7245,20 @@ impl Workspace {
                             },
                         )),
                     )
-                    .child(
-                        button(
-                            "first-changes",
-                            format!("See the changes ({})", shortcut_shift("G")),
+                    .when(!is_folder, |el| {
+                        el.child(
+                            button(
+                                "first-changes",
+                                format!("See the changes ({})", shortcut_shift("G")),
+                            )
+                            .text_color(theme::accent())
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.open_review(&changes_path, Review::Local, None, window, cx)
+                                },
+                            )),
                         )
-                        .text_color(theme::accent())
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.open_review(&changes_path, Review::Local, None, window, cx)
-                            },
-                        )),
-                    )
+                    })
                     .into_any_element()
             }
         }
@@ -7008,7 +7278,18 @@ impl Workspace {
             Edge::Left => Icon::PanelLeft,
             Edge::Right => Icon::PanelRight,
         };
+        // The button that installs an update is in the left sidebar.
+        let hides_update = edge == Edge::Left && !open && updates::on_offer(cx).is_some();
         icon_button_tinted(id, icon, None, color)
+            .debug_selector(move || id.into())
+            .relative()
+            .when(hides_update, |el| {
+                el.child(corner_dot(theme::accent()).debug_selector(|| "hidden-update".into()))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new("Show the sidebar: there's an update")
+                            .build(window, cx)
+                    })
+            })
             .on_click(cx.listener(move |this, _, window, cx| this.toggle_sidebar(edge, window, cx)))
     }
 
@@ -8049,6 +8330,7 @@ impl Workspace {
                     .into_any_element()
             }
             Some(Modal::CleanUp(clean_up)) => self.render_clean_up(clean_up, viewport_height, cx),
+            Some(Modal::AddFolder(adding)) => self.render_add_folder(adding, viewport_height, cx),
             Some(Modal::GoToFile { .. } | Modal::AppSettings { .. }) | None => {
                 div().into_any_element()
             }
@@ -8086,7 +8368,7 @@ impl Workspace {
         // Dialogs that can be taller than the window scroll their middle.
         let (width, height) = match self.modal {
             Some(Modal::Settings { .. }) => (560., 760.),
-            Some(Modal::CleanUp(_)) => (620., 760.),
+            Some(Modal::CleanUp(_) | Modal::AddFolder(_)) => (620., 760.),
             _ => (520., 640.),
         };
         div()
@@ -8098,7 +8380,10 @@ impl Workspace {
             .justify_center()
             .bg(theme::overlay())
             .occlude()
-            .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx)))
+            .on_click(cx.listener(|this, _, window, cx| match this.modal {
+                Some(Modal::AddFolder(_)) => this.close_add_folder(window, cx),
+                _ => this.close_modal(window, cx),
+            }))
             .child(
                 div()
                     .id("modal")
@@ -8245,11 +8530,17 @@ mod scm_panel;
 #[path = "workspace_cleanup.rs"]
 mod clean_up;
 
+#[path = "workspace_folders.rs"]
+mod folders;
+
 #[path = "workspace_appearance.rs"]
 mod appearance;
 
 #[path = "workspace_tabs.rs"]
 mod tabs;
+
+#[path = "workspace_split.rs"]
+mod split;
 
 #[path = "workspace_avatars.rs"]
 mod project_avatars;

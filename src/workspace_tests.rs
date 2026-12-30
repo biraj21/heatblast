@@ -4094,33 +4094,54 @@ fn bare_locked_and_vanished_worktrees_load_without_errors() {
 fn sidebars_give_way_as_the_window_narrows() {
     let side = |open, width| Sidebar { open, width };
     let (left, right) = (side(true, 264.), side(true, 280.));
-    assert_eq!(shown_widths(left, right, 1200.), (264., 280.));
+    assert_eq!(
+        shown_widths(left, right, 1200., CENTRE_MIN_WIDTH),
+        (264., 280.)
+    );
     // The window at its smallest: the centre still has its room.
-    let (a, b) = shown_widths(left, right, 720.);
+    let (a, b) = shown_widths(left, right, 720., CENTRE_MIN_WIDTH);
     assert!(a + b + CENTRE_MIN_WIDTH <= 720., "{a} {b}");
     assert!(
         a >= Sidebar::MIN_WIDTH && b >= Sidebar::MIN_WIDTH,
         "{a} {b}"
     );
-    let (a, b) = shown_widths(side(true, 600.), side(true, 180.), 1000.);
+    let (a, b) = shown_widths(side(true, 600.), side(true, 180.), 1000., CENTRE_MIN_WIDTH);
     assert_eq!((a, b), (500., 180.));
     // A closed one takes no room, and neither goes below its least.
     assert_eq!(
-        shown_widths(side(true, 300.), side(false, 600.), 720.),
+        shown_widths(side(true, 300.), side(false, 600.), 720., CENTRE_MIN_WIDTH),
         (300., 600.)
     );
-    assert_eq!(shown_widths(left, right, 100.), (180., 180.));
+    assert_eq!(
+        shown_widths(left, right, 100., CENTRE_MIN_WIDTH),
+        (180., 180.)
+    );
 }
 
 #[test]
 fn sidebars_keep_within_limits_and_leave_the_centre_room() {
-    assert_eq!(sidebar_width(300., 1600., Some(240.)), 300.);
-    assert_eq!(sidebar_width(20., 1600., None), Sidebar::MIN_WIDTH);
-    assert_eq!(sidebar_width(5000., 3000., None), Sidebar::MAX_WIDTH);
+    assert_eq!(
+        sidebar_width(300., 1600., Some(240.), CENTRE_MIN_WIDTH),
+        300.
+    );
+    assert_eq!(
+        sidebar_width(20., 1600., None, CENTRE_MIN_WIDTH),
+        Sidebar::MIN_WIDTH
+    );
+    assert_eq!(
+        sidebar_width(5000., 3000., None, CENTRE_MIN_WIDTH),
+        Sidebar::MAX_WIDTH
+    );
     // 1000 wide with the other at 240: the centre keeps 320.
-    assert_eq!(sidebar_width(900., 1000., Some(240.)), 440.);
+    assert_eq!(
+        sidebar_width(900., 1000., Some(240.), CENTRE_MIN_WIDTH),
+        440.
+    );
     // Too small a window for both: the minimum still holds.
-    assert_eq!(sidebar_width(900., 600., Some(240.)), Sidebar::MIN_WIDTH);
+    assert_eq!(
+        sidebar_width(900., 600., Some(240.), CENTRE_MIN_WIDTH),
+        Sidebar::MIN_WIDTH
+    );
 }
 
 #[gpui::test]
@@ -5717,7 +5738,10 @@ fn theme_screenshots() {
                 terminal.read(cx).type_text(line);
                 w.toggle_app_settings(window, cx);
             })
-            .unwrap()
+            .unwrap();
+        // As a release looks when there's a newer one.
+        updates::install_with(Some(std::rc::Rc::new(|| true)), app);
+        updates::offer(Some("9.9.9".into()), app);
     });
     settle(&mut cx);
     for (font, name) in [
@@ -6065,6 +6089,7 @@ async fn saved_terminals_are_left_alone_until_visited_and_pruned_once_gone(
         project: project.to_path_buf(),
         saved_at: 1_797_000_000,
         shown: None,
+        split: None,
         terminals: vec![SavedTerminal {
             history: None,
             number: 4,
@@ -6147,6 +6172,7 @@ async fn tampered_lines_are_not_shown(cx: &mut TestAppContext) {
         project: main.clone(),
         saved_at: 1_797_000_000,
         shown: Some(0),
+        split: None,
         terminals: vec![SavedTerminal {
             history: None,
             number: 1,
@@ -6369,6 +6395,7 @@ async fn failed_shell_restore_survives_a_save(cx: &mut TestAppContext) {
             project: path.clone(),
             saved_at: 0,
             shown: Some(0),
+            split: None,
             terminals: vec![tab.clone()],
         },
     )
@@ -6432,6 +6459,7 @@ async fn quitting_while_restoring_keeps_old_and_new_tabs(cx: &mut TestAppContext
             project: path.clone(),
             saved_at: 0,
             shown: Some(0),
+            split: None,
             terminals: vec![old.clone()],
         },
     )
@@ -6443,7 +6471,7 @@ async fn quitting_while_restoring_keeps_old_and_new_tabs(cx: &mut TestAppContext
     workspace.update_in(&mut cx, |w, window, cx| {
         w.select(path.clone(), window, cx);
         let shell = crate::terminal::spawn(&path, None).unwrap();
-        w.attach_new_terminal(&path, shell, window, cx);
+        w.attach_new_terminal(&path, Place::Here, shell, window, cx);
         w.save_terminals(true, cx);
     });
     let loaded = saved::load_all(&folder);
@@ -6468,6 +6496,7 @@ async fn a_failed_restore_can_be_retried_after_a_folder_returns(cx: &mut TestApp
             project: root.clone(),
             saved_at: 0,
             shown: None,
+            split: None,
             terminals: vec![saved::SavedTerminal {
                 history: None,
                 number: 1,
@@ -6575,6 +6604,7 @@ fn saved_terminals_of(root: &Path, worktree: &Path) -> crate::saved_terminals::S
         project: root.to_path_buf(),
         saved_at: 0,
         shown: None,
+        split: None,
         terminals: Vec::new(),
     }
 }
@@ -7511,6 +7541,105 @@ async fn a_theme_and_font_are_picked_and_kept(cx: &mut TestAppContext) {
     let (_again, _cx) = open(&mut cx, config_path);
     assert_eq!(theme::current(), Theme::CatppuccinLatte);
     assert_eq!(theme::mono_font(), MonoFont::System.family());
+}
+
+/// A new version is a button by the settings', or a dot on the button that
+/// shows the sidebar while it's hidden, and either way opens the updater only
+/// when clicked. The settings say which version this is.
+#[gpui::test]
+async fn an_update_is_offered_and_opened_only_when_asked(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let dir = tempfile::tempdir().unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    let shown = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.run_until_parked();
+        cx.debug_bounds(selector).is_some()
+    };
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+
+    // Built from source: the version, and nothing to check with.
+    click(&mut cx, "app-settings");
+    assert!(shown(&mut cx, "version"));
+    assert!(!shown(&mut cx, "check-for-updates"));
+    cx.simulate_keystrokes("escape");
+
+    let opened = Rc::new(Cell::new(0));
+    let check = opened.clone();
+    cx.update(|_, cx| {
+        let check = move || {
+            check.set(check.get() + 1);
+            true
+        };
+        updates::install_with(Some(Rc::new(check)), cx);
+    });
+    assert!(!shown(&mut cx, "update"));
+    cx.update(|_, cx| updates::offer(Some("9.9.9".into()), cx));
+    assert!(shown(&mut cx, "update"));
+    assert!(!shown(&mut cx, "hidden-update"));
+    assert_eq!(opened.get(), 0, "it opened by itself");
+    click(&mut cx, "update");
+    assert_eq!(opened.get(), 1);
+
+    cx.dispatch_action(ToggleLeftSidebar);
+    assert!(!shown(&mut cx, "update"));
+    assert!(shown(&mut cx, "hidden-update"));
+    click(&mut cx, "toggle-left");
+    assert!(shown(&mut cx, "update"));
+
+    // Put off or skipped.
+    cx.update(|_, cx| updates::offer(None, cx));
+    assert!(!shown(&mut cx, "update"));
+
+    // The settings make way for the updater's window.
+    click(&mut cx, "app-settings");
+    click(&mut cx, "check-for-updates");
+    assert_eq!(opened.get(), 2);
+    workspace.read_with(&cx, |w, _| assert!(w.modal.is_none()));
+}
+
+/// Asked for updates while the updater is already looking by itself, it
+/// opens the updater's window once that's done, and only once, however many
+/// times it was asked.
+#[gpui::test]
+fn a_check_for_updates_waits_for_one_under_way(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let busy = Rc::new(Cell::new(true));
+    let opened = Rc::new(Cell::new(0));
+    let (is_busy, opens) = (busy.clone(), opened.clone());
+    cx.update(|cx| {
+        let check = move || {
+            if !is_busy.get() {
+                opens.set(opens.get() + 1);
+            }
+            !is_busy.get()
+        };
+        updates::install_with(Some(Rc::new(check)), cx);
+        updates::check(cx);
+    });
+    let wait = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+    };
+    wait(cx);
+    cx.update(updates::check);
+    wait(cx);
+    assert_eq!(opened.get(), 0);
+    busy.set(false);
+    wait(cx);
+    assert_eq!(opened.get(), 1, "once, for both");
+    wait(cx);
+    assert_eq!(opened.get(), 1, "it opened again");
+    cx.update(updates::check);
+    wait(cx);
+    assert_eq!(opened.get(), 2, "asked again later");
 }
 
 /// The settings work from the keyboard alone: their shortcut, the arrow
@@ -9592,3 +9721,9 @@ async fn find_scrolls_sideways_to_the_whole_match(cx: &mut TestAppContext) {
     cx.simulate_click(next, none);
     assert!(cut_off(&mut cx) <= px(0.), "clicked Next");
 }
+
+#[path = "split_tests.rs"]
+mod side_by_side;
+
+#[path = "folder_tests.rs"]
+mod plain_folders;

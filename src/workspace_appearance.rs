@@ -1,15 +1,17 @@
 //! The app's own settings: its theme, and the font of terminals and code. A
 //! small menu over the button at the bottom left, so nothing moves to make
-//! room for it. Picking one puts it on at once.
+//! room for it. Picking one puts it on at once. The version is below them,
+//! and an update, when there's one, is a button beside the menu's.
 
 use gpui::{
     AnyElement, App, Context, FocusHandle, KeyDownEvent, SharedString, Window, div, prelude::*, px,
 };
 
-use super::{Modal, Workspace, icon_button, shortcut_plain};
+use super::{Modal, Workspace, button, icon_button, outlined_button, shortcut_plain};
 use crate::editor;
 use crate::icons::Icon;
 use crate::theme::{self, MonoFont, Theme};
+use crate::updates;
 
 /// How tall the button's row is at the bottom of the sidebar.
 const BUTTON_ROW: f32 = 40.;
@@ -112,6 +114,7 @@ impl Workspace {
             .h(px(BUTTON_ROW))
             .flex()
             .items_center()
+            .gap_2()
             .px_3()
             .child(
                 icon_button("app-settings", Icon::Settings, None)
@@ -125,6 +128,48 @@ impl Workspace {
                         this.toggle_app_settings(window, cx);
                     })),
             )
+            .when_some(updates::on_offer(cx), |el, version| {
+                el.child(
+                    outlined_button("update", format!("Update to {version}"))
+                        .debug_selector(|| "update".into())
+                        .text_color(theme::accent())
+                        .on_click(|_, _, cx| updates::check(cx)),
+                )
+            })
+    }
+
+    /// Which version this is, and a way to look for a newer one, unless this
+    /// copy was built from source and can't update itself.
+    fn render_version(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .pl_2()
+            .text_xs()
+            .text_color(theme::muted())
+            .child(
+                div()
+                    .debug_selector(|| "version".into())
+                    .child(format!("Heatblast {}", updates::VERSION)),
+            )
+            .child(if updates::can_check(cx) {
+                button("check-for-updates", "Check for Updates")
+                    .text_xs()
+                    .debug_selector(|| "check-for-updates".into())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_modal(window, cx);
+                        updates::check(cx);
+                    }))
+                    .into_any_element()
+            } else {
+                div()
+                    .pr_2()
+                    .text_color(theme::faint())
+                    .child("Built from source")
+                    .into_any_element()
+            })
     }
 
     pub(super) fn render_app_settings(
@@ -197,7 +242,9 @@ impl Workspace {
                     .children(themes)
                     .child(div().h(px(1.)).mt_2().mb_1().bg(theme::border()))
                     .child(heading("Code font"))
-                    .children(fonts),
+                    .children(fonts)
+                    .child(div().h(px(1.)).mt_2().mb_1().bg(theme::border()))
+                    .child(self.render_version(cx)),
             )
             .into_any_element()
     }

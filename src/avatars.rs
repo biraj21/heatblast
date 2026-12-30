@@ -1,8 +1,8 @@
 //! The picture of a GitHub owner, shown above their projects in the sidebar
 //! so work and personal ones tell apart at a glance, or else its initials.
 //!
-//! The picture is the only thing Heatblast itself gets from the web. It's
-//! downloaded once per owner, not per project, and kept on disk for
+//! Besides updates, the picture is the only thing Heatblast itself gets from
+//! the web. It's downloaded once per owner, not per project, and kept on disk for
 //! [`KEPT_FOR`]. GitHub is sent the owner's name, which its public pages
 //! are found by, and nothing about the repository or who's asking. Whatever
 //! goes wrong, the older picture or the initials show, and nothing is said.

@@ -2,6 +2,10 @@
 //! the top, as in other editors, or a list in the lower part of the left
 //! sidebar, where long titles fit and nothing gets narrower for them. While
 //! that sidebar is hidden they're across the top either way.
+//!
+//! With two of them side by side (`workspace_split.rs`), there's a row over
+//! each pane; the sidebar still has one list, with a line between the two
+//! panes' tabs.
 
 use std::path::Path;
 
@@ -10,9 +14,10 @@ use gpui::{
     relative,
 };
 
+use super::split::{Place, Side};
 use super::{
-    CHANGES_ICON, Dot, DraggedTab, Item, Session, Workspace, close_icon, dot_element, icon_button,
-    sidebar_hint, tab_folder_hint, unsaved_dot,
+    CHANGES_ICON, Dot, DraggedTab, DropOnto, Item, Session, TabLabel, Workspace, close_icon,
+    dot_element, icon_button, shortcut, sidebar_hint, tab_folder_hint, unsaved_dot,
 };
 use crate::editor::Disk;
 use crate::icons::Icon;
@@ -59,8 +64,11 @@ impl Workspace {
     /// scrolled there means nothing here, but the one shown is in view.
     pub(super) fn tabs_moved(&mut self) {
         for session in self.sessions.values() {
-            session.tab_scroll.set_offset(point(px(0.), px(0.)));
-            session.tab_scroll.scroll_to_item(session.active);
+            let scroll = &session.tab_scroll;
+            for place in [&scroll.left, &scroll.right, &scroll.list] {
+                place.set_offset(point(px(0.), px(0.)));
+            }
+            session.reveal_shown();
         }
     }
 
@@ -142,10 +150,16 @@ impl Workspace {
         }
     }
 
-    /// The tabs, as rows of the sidebar's list if `side`, or else to go
-    /// side by side: click to show, middle-click or × to close, drag to
-    /// reorder.
-    fn render_tabs(&self, path: &Path, side: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// One pane's tabs, as rows of the sidebar's list if `side`, or else to
+    /// go side by side: click to show, middle-click or × to close, drag to
+    /// reorder or to the other pane.
+    fn render_tabs(
+        &self,
+        path: &Path,
+        pane: Side,
+        side: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let Some(session) = self.sessions.get(path) else {
             return Vec::new();
         };
@@ -157,8 +171,12 @@ impl Workspace {
                 _ => None,
             })
             .collect();
-        let mut elements = Vec::with_capacity(session.items.len());
-        for (ix, item) in session.items.iter().enumerate() {
+        let range = session.pane(pane);
+        let mut elements = Vec::with_capacity(range.len() + 2);
+        for ix in range {
+            let Some(item) = session.items.get(ix) else {
+                break;
+            };
             let Tab {
                 marker,
                 title,
@@ -168,12 +186,16 @@ impl Workspace {
                 dirty,
             } = self.tab(path, session, item, &names, cx);
             let is_active = ix == session.active;
+            // Shown in the pane without the keyboard: told apart by its
+            // title, which is as muted as the tabs that aren't shown.
+            let is_shown = is_active || session.is_shown(ix);
             let group: SharedString = format!("tab-{ix}").into();
             let worktree = path.to_path_buf();
             let dragged = DraggedTab {
                 worktree: worktree.clone(),
                 item: item.clone(),
                 title: title.clone(),
+                escape: Default::default(),
             };
             let (close_path, middle_path, click_path) =
                 (worktree.clone(), worktree.clone(), worktree.clone());
@@ -211,17 +233,19 @@ impl Workspace {
                             .border_color(theme::border())
                     }
                 })
-                .when(is_active, |el| {
-                    el.text_color(theme::text()).bg(if side {
+                .text_color(if is_active {
+                    theme::text()
+                } else {
+                    theme::muted()
+                })
+                .when(is_shown, |el| {
+                    el.bg(if side {
                         theme::selected()
                     } else {
                         theme::app_bg()
                     })
                 })
-                .when(!is_active, |el| {
-                    el.text_color(theme::muted())
-                        .hover(|s| s.bg(theme::hover()))
-                })
+                .when(!is_shown, |el| el.hover(|s| s.bg(theme::hover())))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.activate_tab(&click_path, &click_item, window, cx)
                 }))
@@ -231,10 +255,26 @@ impl Workspace {
                         this.close_tab(&middle_path, &middle_item, window, cx)
                     }),
                 )
-                .on_drag(dragged, |tab, _, _, cx| cx.new(|_| tab.clone()))
+                .on_drag(dragged, {
+                    let workspace = cx.entity().downgrade();
+                    move |tab, _, window, cx| {
+                        // Before any key binding, wherever the keyboard is.
+                        tab.escape.get_or_init(|| {
+                            cx.intercept_keystrokes(|event, window, cx| {
+                                if event.keystroke.key == "escape" {
+                                    cx.stop_active_drag(window);
+                                    cx.stop_propagation();
+                                }
+                            })
+                        });
+                        let _ =
+                            workspace.update(cx, |this, cx| this.tab_drag_started(tab, window, cx));
+                        cx.new(|_| TabLabel(tab.title.clone()))
+                    }
+                })
                 .drag_over::<DraggedTab>(|style, _, _, _| style.bg(theme::selected()))
-                .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
-                    this.drop_tab(dragged, &drop_item, cx)
+                .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                    this.drop_tab(dragged, DropOnto::Tab(drop_item.clone()), window, cx)
                 }))
                 .child(
                     // As wide as an icon, so titles line up in the list.
@@ -327,12 +367,72 @@ impl Workspace {
         elements
     }
 
-    /// The tabs across the top of the worktree at `path`.
-    pub(super) fn render_tab_bar(&self, path: &Path, cx: &mut Context<Self>) -> AnyElement {
-        let tabs = self.render_tabs(path, false, cx);
+    /// The room after a pane's tabs: one of the other pane's dropped here
+    /// goes last.
+    fn after_tabs(&self, pane: Side, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(("after-tabs", pane as usize))
+            .debug_selector(move || format!("after-tabs-{pane:?}"))
+            .drag_over::<DraggedTab>(|style, _, _, _| style.bg(theme::selected()))
+            .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                this.drop_tab(dragged, DropOnto::End(pane), window, cx)
+            }))
+    }
+
+    /// Makes `button` show two tabs side by side, as Cmd-\ does. With two
+    /// panes there's one for each, which sends the tab shown there to the
+    /// other.
+    fn split_button(
+        button: gpui::Stateful<gpui::Div>,
+        pane: Option<Side>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let what = match pane {
+            None => "Show two tabs side by side",
+            Some(_) => "Move tab to the other side",
+        };
+        button
+            .tooltip(move |window, cx| {
+                let tip = format!("{what} ({})", shortcut("\\"));
+                gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(pane) = pane {
+                    this.focus_pane(pane, window, cx);
+                }
+                this.send_tab_across(window, cx)
+            }))
+    }
+
+    /// The tabs across the top of the worktree at `path`: all of them, or
+    /// with two panes, one's.
+    pub(super) fn render_tab_bar(
+        &self,
+        path: &Path,
+        pane: Option<Side>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut tabs = self.render_tabs(path, pane.unwrap_or(Side::Left), false, cx);
+        if let Some(pane) = pane {
+            let after = self
+                .after_tabs(pane, cx)
+                .flex_1()
+                .h_full()
+                .on_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                    this.focus_pane(pane, window, cx);
+                    window.prevent_default();
+                }));
+            tabs.push(after.into_any_element());
+        }
         let new_terminal_path = path.to_path_buf();
+        let place = pane.map_or(Place::Here, Place::In);
         let session = self.sessions.get(path);
-        let tab_scroll = session.map(|s| s.tab_scroll.clone()).unwrap_or_default();
+        let tab_scroll = session
+            .map(|s| match pane {
+                Some(Side::Right) => s.tab_scroll.right.clone(),
+                _ => s.tab_scroll.left.clone(),
+            })
+            .unwrap_or_default();
         let button = |id: &'static str, icon: Icon| {
             div()
                 .id(id)
@@ -370,29 +470,68 @@ impl Workspace {
                     .track_scroll(&tab_scroll)
                     .children(tabs),
             )
+            // For all the tabs, so once, at the end.
+            .when(pane != Some(Side::Left), |el| {
+                el.child(
+                    button("tabs-to-side", Icon::List)
+                        .tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new("Show tabs in the sidebar")
+                                .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.show_side_tabs(true, cx))),
+                )
+            })
+            // With no tabs there's nothing to split.
+            .when(session.is_some_and(|s| !s.items.is_empty()), |el| {
+                let id = match pane {
+                    Some(Side::Left) => "split-left",
+                    _ => "split",
+                };
+                el.child(Self::split_button(button(id, Icon::Columns2), pane, cx))
+            })
             .child(
-                button("tabs-to-side", Icon::List)
-                    .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::new("Show tabs in the sidebar")
-                            .build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.show_side_tabs(true, cx))),
+                button(
+                    match pane {
+                        Some(Side::Left) => "new-terminal-left",
+                        _ => "new-terminal",
+                    },
+                    Icon::Plus,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_terminal_in(&new_terminal_path, place, window, cx)
+                })),
             )
-            .child(button("new-terminal", Icon::Plus).on_click(cx.listener(
-                move |this, _, window, cx| this.open_terminal(&new_terminal_path, window, cx),
-            )))
             .into_any_element()
     }
 
     /// The selected worktree's tabs, in the lower part of the left sidebar.
     pub(super) fn render_side_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let path = self.selected.clone();
-        let tabs = path
+        let mut tabs = path
             .as_ref()
-            .map(|path| self.render_tabs(path, true, cx))
+            .map(|path| self.render_tabs(path, Side::Left, true, cx))
             .unwrap_or_default();
         let session = path.as_ref().and_then(|path| self.sessions.get(path));
-        let tab_scroll = session.map(|s| s.tab_scroll.clone()).unwrap_or_default();
+        let tab_scroll = session
+            .map(|s| s.tab_scroll.list.clone())
+            .unwrap_or_default();
+        if let Some(path) = path
+            .as_ref()
+            .filter(|_| session.is_some_and(|s| s.split.is_some()))
+        {
+            // One row in the list, as `Session::reveal_tab` counts on.
+            let line = self
+                .after_tabs(Side::Left, cx)
+                .h(px(11.))
+                .w_full()
+                .flex()
+                .items_center()
+                .child(div().w_full().h(px(1.)).bg(theme::border()));
+            tabs.push(line.into_any_element());
+            tabs.extend(self.render_tabs(path, Side::Right, true, cx));
+            let after = self.after_tabs(Side::Right, cx).h(px(30.)).w_full();
+            tabs.push(after.into_any_element());
+        }
         let hint = match &path {
             None => Some("No worktree selected."),
             Some(_) => tabs.is_empty().then_some("No tabs open."),
@@ -442,6 +581,12 @@ impl Workspace {
                                         }),
                                     ),
                             )
+                            .children(session.filter(|s| !s.items.is_empty()).map(|s| {
+                                let button = icon_button("split", Icon::Columns2, None)
+                                    .debug_selector(|| "split".into());
+                                let pane = s.split.map(|_| s.side_of(s.active));
+                                Self::split_button(button, pane, cx)
+                            }))
                             .children(path.map(|path| {
                                 icon_button("new-terminal", Icon::Plus, None)
                                     .debug_selector(|| "new-terminal".into())

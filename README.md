@@ -14,18 +14,24 @@ Editors like VS Code show one worktree at a time. Heatblast shows all of them, r
 
 ## What it does
 
-- **Projects and worktrees.** Add any Git repo; every worktree of every project shows up in one list, whoever made it.
+- **Projects and worktrees.** Add any Git repo, or a folder of them all at once; every worktree of every project shows up in one list, whoever made it.
 - **Terminals, several per worktree,** mainly for coding agents. A status dot shows which are working and which need a look. Switching worktrees never stops an agent.
 - **Review.** Each worktree's diff against its base branch, with syntax colours and word-level changes, plus its commit history. Commit and push from the Changes panel, which counts the commits a push would send.
 - **Search.** Find in Files across a worktree (Cmd-Shift-F), and find in a terminal's scrollback (Cmd-F).
 - **A small editor** for a quick `.env` or Python edit. It follows an agent's edits and never drops yours. Images open in a viewer, and Cmd-Shift-V shows Markdown rendered.
 - **`.worktreeinclude`.** New worktrees get a copy of the ignored files it names, such as `.env`, as in Claude Code and other tools. Folders such as a big cache can be symlinked instead.
 
-It stays bare bones on purpose: terminals, a small editor and the diff, each in its own tab.
+It stays bare bones on purpose: terminals, a small editor and the diff, each in its own tab, with two side by side when you want to watch an agent and its changes.
 
 ## Install
 
-Heatblast runs on macOS and is built from source. It isn't on Homebrew, and there's no download yet. It also compiles for Linux and Windows, but hasn't been run there.
+On a Mac with Apple silicon and macOS 12 or later, [download Heatblast](https://github.com/biraj21/heatblast/releases/latest/download/Heatblast.dmg), open it and drag the app to Applications. It checks for new versions by itself, and shows a button when there's one. It isn't on Homebrew.
+
+It also compiles for Linux and Windows, but hasn't been run there.
+
+## Build it from source
+
+A copy you build doesn't update itself.
 
 ### With a coding agent
 

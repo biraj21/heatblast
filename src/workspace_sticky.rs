@@ -74,6 +74,9 @@ impl Workspace {
                     .pt(OWNER_GAP)
                     .child(self.render_owner(owner))
                     .into_any_element(),
+                Entry::Project(ix, project) if project.is_folder => {
+                    self.render_folder(ix, project, cx).into_any_element()
+                }
                 Entry::Project(ix, project) => {
                     self.render_project(ix, project, cx).into_any_element()
                 }
@@ -130,7 +133,11 @@ impl Workspace {
                 return None;
             };
             let (top, bottom) = self.entry_span(entry_ix)?;
-            let stuck = top + PROJECT_GAP < line && bottom > line && self.is_open(project);
+            // A folder is a row by itself: nothing under it scrolls by.
+            let stuck = top + PROJECT_GAP < line
+                && bottom > line
+                && !project.is_folder
+                && self.is_open(project);
             stuck.then_some((ix, project, bottom))
         })?;
         let name = project.name.clone();

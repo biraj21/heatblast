@@ -131,11 +131,17 @@ impl Workspace {
     }
 
     /// The projects in the sidebar's order: the owners and their projects as
-    /// they were added, then the ones that aren't on GitHub.
+    /// they were added, then the ones that aren't on GitHub. Each has its
+    /// folders first, so they're always in the same place.
     pub(super) fn projects_by_owner(&self) -> Vec<OwnerGroup<'_>> {
         let mut groups: Vec<OwnerGroup> = Vec::new();
         let mut others = Vec::new();
-        for (ix, project) in self.projects.iter().enumerate() {
+        // The owners' order is their projects': a folder only makes a group
+        // when its owner has none.
+        let all = || self.projects.iter().enumerate();
+        let projects = all().filter(|(_, project)| !project.is_folder);
+        let folders = all().filter(|(_, project)| project.is_folder);
+        for (ix, project) in projects.chain(folders) {
             let Some(owner) = project.origin.owner.as_deref() else {
                 others.push((ix, project));
                 continue;
@@ -156,6 +162,12 @@ impl Workspace {
                 owner: None,
                 projects: others,
             });
+        }
+        for group in &mut groups {
+            // Keeps the order otherwise.
+            group
+                .projects
+                .sort_by_key(|(_, project)| !project.is_folder);
         }
         groups
     }

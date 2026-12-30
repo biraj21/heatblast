@@ -11,6 +11,7 @@
 //!   are keyed by folder path and outlive the view, so switching worktrees
 //!   never stops an agent or loses an edit.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::ops::Range;
@@ -23,10 +24,10 @@ use futures::StreamExt as _;
 use futures::channel::oneshot;
 
 use gpui::{
-    AnyElement, App, AppContext as _, AsyncWindowContext, Context, CursorStyle, DragMoveEvent,
-    Entity, FocusHandle, Focusable, Hsla, PathPromptOptions, PromptLevel, ScrollStrategy,
-    SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, div,
-    prelude::*, px, uniform_list,
+    AnyElement, App, AppContext as _, AsyncWindowContext, Bounds, Context, CursorStyle,
+    DragMoveEvent, Entity, FocusHandle, Focusable, Hsla, PathPromptOptions, Pixels, PromptLevel,
+    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+    actions, div, prelude::*, px, uniform_list,
 };
 use gpui_component::Disableable as _;
 use gpui_component::Sizable as _;
@@ -61,6 +62,8 @@ use crate::updates;
 use crate::watch::{self, Change, FileWatcher, Places, WatchEvent};
 use crate::worktree_include;
 
+use split::{Place, Side};
+
 actions!(
     heatblast,
     [
@@ -71,6 +74,9 @@ actions!(
         CloseTab,
         NextTab,
         PreviousTab,
+        MoveTabAcross,
+        FocusLeftPane,
+        FocusRightPane,
         NextWorktree,
         PreviousWorktree,
         ShowChanges,
@@ -94,7 +100,8 @@ actions!(
 pub struct ActivateTab(pub usize);
 
 /// The centre never gets narrower than this when a sidebar is dragged, or
-/// when the window is made narrower with the sidebars open.
+/// when the window is made narrower with the sidebars open. Two panes get
+/// more ([`Workspace::centre_min_width`]).
 const CENTRE_MIN_WIDTH: f32 = 320.;
 
 /// Everything is re-read this often, in case the file watcher missed
@@ -221,10 +228,16 @@ impl Item {
 
 struct Session {
     items: Vec<Item>,
-    /// The tab shown, an index into `items` while there are any.
+    /// The tab shown, an index into `items` while there are any. With two
+    /// panes, the one in the pane used last.
     active: usize,
+    /// Set while two of the tabs are shown side by side.
+    split: Option<split::Split>,
+    /// A terminal is starting for a pane of its own, so asking again
+    /// meanwhile doesn't start another.
+    splitting: bool,
     terminals_opened: usize,
-    tab_scroll: gpui::ScrollHandle,
+    tab_scroll: split::TabScroll,
     /// When you last looked at this worktree, for the "needs you" dot.
     seen_at: Instant,
     bell: bool,
@@ -266,8 +279,10 @@ impl Session {
         Self {
             items: Vec::new(),
             active: 0,
+            split: None,
+            splitting: false,
             terminals_opened: 0,
-            tab_scroll: gpui::ScrollHandle::new(),
+            tab_scroll: split::TabScroll::default(),
             seen_at: Instant::now(),
             bell: false,
             diff: DiffState::default(),
@@ -301,12 +316,15 @@ impl Session {
         })
     }
 
+    /// The tab the keyboard goes to: the one shown, or with two panes the
+    /// one in the pane used last.
     fn active_item(&self) -> Option<&Item> {
         self.items.get(self.active)
     }
 
     fn showing_changes(&self) -> bool {
-        matches!(self.active_item(), Some(Item::Local | Item::Since))
+        self.shown_items()
+            .any(|item| matches!(item, Item::Local | Item::Since))
     }
 
     fn review(&self, review: Review) -> &DiffState {
@@ -323,49 +341,6 @@ impl Session {
         }
     }
 
-    /// Where a new tab goes: after the one shown, as in other editors.
-    fn insert(&mut self, item: Item) -> usize {
-        let ix = if self.items.is_empty() {
-            0
-        } else {
-            self.active + 1
-        };
-        self.items.insert(ix, item);
-        self.active = ix;
-        ix
-    }
-
-    /// Moves the tab at `from` to `to`, keeping the shown tab shown.
-    fn move_item(&mut self, from: usize, to: usize) {
-        if from >= self.items.len() || to >= self.items.len() || from == to {
-            return;
-        }
-        let shown = self.active;
-        let item = self.items.remove(from);
-        self.items.insert(to, item);
-        self.active = if shown == from {
-            to
-        } else if from < shown && to >= shown {
-            shown - 1
-        } else if from > shown && to <= shown {
-            shown + 1
-        } else {
-            shown
-        };
-    }
-
-    /// Takes a tab away; the one to its right is shown next, or the new last.
-    fn remove(&mut self, ix: usize) -> Option<Item> {
-        if ix >= self.items.len() {
-            return None;
-        }
-        let item = self.items.remove(ix);
-        if ix < self.active || self.active >= self.items.len() {
-            self.active = self.active.saturating_sub(1);
-        }
-        Some(item)
-    }
-
     fn dirty_editors(&self, cx: &App) -> Vec<Entity<FileEditor>> {
         self.editors()
             .filter(|e| e.read(cx).is_dirty())
@@ -375,14 +350,26 @@ impl Session {
 }
 
 /// A tab being dragged to a new place.
-#[derive(Clone)]
 struct DraggedTab {
     worktree: PathBuf,
     item: Item,
     title: SharedString,
+    /// Ends the drag on Escape, which would otherwise reach the terminal
+    /// and interrupt an agent. Dropped with the drag, so Escape is only
+    /// taken while there's one.
+    escape: std::cell::OnceCell<Subscription>,
 }
 
-impl Render for DraggedTab {
+/// Where in the rows of tabs one was dropped.
+enum DropOnto {
+    Tab(Item),
+    End(Side),
+}
+
+/// What's under the mouse while a tab is dragged: its title.
+struct TabLabel(SharedString);
+
+impl Render for TabLabel {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .px_3()
@@ -391,7 +378,7 @@ impl Render for DraggedTab {
             .bg(theme::selected())
             .text_color(theme::text())
             .text_sm()
-            .child(self.title.clone())
+            .child(self.0.clone())
     }
 }
 
@@ -749,6 +736,10 @@ pub struct Workspace {
     starred_folded: HashSet<PathBuf>,
     /// The worktree whose options menu is open, so its button stays shown.
     worktree_menu: Option<PathBuf>,
+    /// While one of the tabs is dragged.
+    tab_drag: Option<split::TabDrag>,
+    /// Where the shown tabs' content was last drawn in the window.
+    content_bounds: Rc<Cell<Bounds<Pixels>>>,
     modal: Option<Modal>,
     /// Counts dialogs opened, so a task started by one never changes
     /// another opened since.
@@ -955,6 +946,8 @@ impl Workspace {
             sidebar_scroll: gpui::ScrollHandle::new(),
             other_scroll: gpui::ScrollHandle::new(),
             starred_folded: HashSet::new(),
+            tab_drag: None,
+            content_bounds: Rc::default(),
             modal: None,
             modal_id: 0,
             notice,
@@ -1535,15 +1528,17 @@ impl Workspace {
     ) {
         let viewport = window.viewport_size().width / px(1.);
         let x = event.event.position.x / px(1.);
+        let centre = self.centre_min_width();
         let layout = &mut self.config.layout;
         // Dragged from the widths they're drawn at, in a window too narrow
         // for the ones they were given.
-        (layout.left.width, layout.right.width) = shown_widths(layout.left, layout.right, viewport);
+        (layout.left.width, layout.right.width) =
+            shown_widths(layout.left, layout.right, viewport, centre);
         let (sidebar, other, wanted) = match event.drag(cx).0 {
             Edge::Left => (&mut layout.left, layout.right, x),
             Edge::Right => (&mut layout.right, layout.left, viewport - x),
         };
-        let width = sidebar_width(wanted, viewport, other.open.then_some(other.width));
+        let width = sidebar_width(wanted, viewport, other.open.then_some(other.width), centre);
         if sidebar.width != width {
             sidebar.width = width;
             cx.notify();
@@ -2904,10 +2899,7 @@ impl Workspace {
                 .filter_map(|view| view.update(cx, |view, _| view.watch_shell()))
                 .collect();
             this.change_tabs(path, window, cx, |session| {
-                session
-                    .items
-                    .retain(|item| !matches!(item, Item::Terminal { .. }));
-                session.active = session.active.min(session.items.len().saturating_sub(1));
+                session.retain(|item| !matches!(item, Item::Terminal { .. }));
             });
             this.set_deleting(path, true, cx);
             shells
@@ -3022,8 +3014,26 @@ impl Workspace {
     // ---------- Terminals ----------
 
     fn open_terminal(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_terminal_in(path, Place::Here, window, cx);
+    }
+
+    fn open_terminal_in(
+        &mut self,
+        path: &Path,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Saved ones come back first, so the new one follows them.
         self.restore_terminals(path, window, cx);
+        // The pane used last now, not once the shell has started: the other
+        // may be the one used by then.
+        let place = match self.sessions.get(path) {
+            Some(session) if place == Place::Here && session.split.is_some() => {
+                Place::In(session.side_of(session.active))
+            }
+            _ => place,
+        };
         // The shell starts in the background, with its history set up
         // there, since both touch the disk, as restored shells do.
         let folder = self.saves.history_folder.clone();
@@ -3037,18 +3047,27 @@ impl Workspace {
                         .map(|shell| restore::PendingShell(Some(shell)))
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| match started {
-                Ok(mut shell) => {
-                    // A worktree deleted meanwhile gets none; the shell is
-                    // hung up as `shell` goes.
-                    if this.worktree(&worktree).is_some() || this.sessions.contains_key(&worktree) {
-                        let spawned = shell.0.take().expect("a new shell");
-                        this.attach_new_terminal(&worktree, spawned, window, cx);
-                    }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if place == Place::Beside
+                    && let Some(session) = this.sessions.get_mut(&worktree)
+                {
+                    session.splitting = false;
                 }
-                Err(error) => {
-                    this.show_error(format!("Couldn't start a terminal: {error:#}"));
-                    cx.notify();
+                match started {
+                    Ok(mut shell) => {
+                        // A worktree deleted meanwhile gets none; the shell
+                        // is hung up as `shell` goes.
+                        if this.worktree(&worktree).is_some()
+                            || this.sessions.contains_key(&worktree)
+                        {
+                            let spawned = shell.0.take().expect("a new shell");
+                            this.attach_new_terminal(&worktree, place, spawned, window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.show_error(format!("Couldn't start a terminal: {error:#}"));
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -3059,29 +3078,33 @@ impl Workspace {
     fn attach_new_terminal(
         &mut self,
         path: &Path,
+        place: Place,
         spawned: terminal::Spawned,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let view = self.terminal_view(spawned, window, cx);
-        let focus = view.read(cx).focus_handle(cx);
         let session = self
             .sessions
             .entry(path.to_path_buf())
             .or_insert_with(Session::new);
         session.terminals_opened = session.terminals_opened.saturating_add(1);
         let number = session.terminals_opened;
-        let ix = session.insert(Item::Terminal { view, number });
-        session.tab_scroll.scroll_to_item(ix);
+        let item = Item::Terminal { view, number };
+        let ix = match place {
+            Place::Here => session.insert(item),
+            Place::In(side) => session.insert_in(side, item),
+            Place::Beside => session.insert_beside(item),
+        };
+        session.reveal_tab(ix);
         self.saves.own(path);
         // Saved now, not at the next tick, so after a crash it comes back,
         // with whatever its history holds by then.
         self.save_terminals(false, cx);
         // Started a moment after it was asked for: it takes the keyboard
-        // only if its worktree is still the one shown.
-        if self.selected.as_deref() == Some(path) {
-            window.focus(&focus, cx);
-        }
+        // only if its worktree is still the one shown, and not from a dialog
+        // opened meanwhile, which gives it back as it closes.
+        self.focus_shown_tab(path, window, cx);
         cx.notify();
     }
 
@@ -3140,7 +3163,7 @@ impl Workspace {
             .entry(worktree.to_path_buf())
             .or_insert_with(Session::new);
         let ix = session.insert(Item::Editor(editor));
-        session.tab_scroll.scroll_to_item(ix);
+        session.reveal_tab(ix);
         window.focus(&focus, cx);
         cx.notify();
     }
@@ -3551,8 +3574,14 @@ impl Workspace {
         let diff_was_shown = self.diff_on_screen(worktree);
         let session = self.sessions.get_mut(worktree)?;
         let before = session.active_item().cloned();
+        let was_split = session.split.is_some();
         let result = change(session);
         let after = session.active_item().cloned();
+        // The rows of tabs aren't where they were, nor scrolled as they were.
+        if was_split != session.split.is_some() {
+            session.reveal_shown();
+        }
+        debug_assert!(session.is_sound(), "the split doesn't fit the tabs");
         let moved = match (&before, &after) {
             (Some(a), Some(b)) => !a.is(b),
             (None, None) => false,
@@ -3579,8 +3608,8 @@ impl Workspace {
     ) {
         let shown = self.change_tabs(worktree, window, cx, |session| {
             let item = session.items.get(ix).cloned()?;
-            session.active = ix;
-            session.tab_scroll.scroll_to_item(ix);
+            session.show(ix);
+            session.reveal_tab(ix);
             Some(item)
         });
         // Clicking the tab that's shown gives it the keyboard too.
@@ -3806,16 +3835,36 @@ impl Workspace {
         }
     }
 
-    /// Puts a dragged tab where it was dropped.
-    fn drop_tab(&mut self, dragged: &DraggedTab, onto: &Item, cx: &mut Context<Self>) {
-        let from = self.tab_position(&dragged.worktree, &dragged.item);
-        let to = self.tab_position(&dragged.worktree, onto);
-        if let (Some(from), Some(to), Some(session)) =
-            (from, to, self.sessions.get_mut(&dragged.worktree))
-        {
-            session.move_item(from, to);
-            cx.notify();
-        }
+    /// Puts a dragged tab where it was dropped: on another, or after the
+    /// last one of a pane.
+    fn drop_tab(
+        &mut self,
+        dragged: &DraggedTab,
+        onto: DropOnto,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let worktree = &dragged.worktree;
+        let Some(from) = self.tab_position(worktree, &dragged.item) else {
+            return;
+        };
+        let to = match &onto {
+            DropOnto::Tab(item) => self.tab_position(worktree, item),
+            DropOnto::End(_) => None,
+        };
+        self.change_tabs(worktree, window, cx, |session| {
+            let across = session.split;
+            match (onto, to) {
+                (DropOnto::End(side), _) => session.move_to_end(from, side),
+                (DropOnto::Tab(_), Some(to)) => session.move_item(from, to),
+                (DropOnto::Tab(_), None) => {}
+            }
+            if across != session.split {
+                session.reveal_shown();
+            }
+        });
+        // Pressing the tab took the keyboard from what's shown.
+        self.focus_shown_tab(worktree, window, cx);
     }
 
     /// Where `item` is among the worktree's tabs now. A tab's buttons hold
@@ -3843,7 +3892,7 @@ impl Workspace {
         }
     }
 
-    /// Closes the tab `item`, if it's still open.
+    /// Closes the tab `item`, if it's still open: its × or a middle click.
     fn close_tab(
         &mut self,
         worktree: &Path,
@@ -3853,6 +3902,11 @@ impl Workspace {
     ) {
         if let Some(ix) = self.tab_position(worktree, item) {
             self.close_item(worktree, ix, window, cx);
+        }
+        // The press took the keyboard from the tab shown, which may not be
+        // the one closed.
+        if self.focus_handle.is_focused(window) {
+            self.focus_shown_tab(worktree, window, cx);
         }
     }
 
@@ -4604,6 +4658,19 @@ impl Workspace {
             .unwrap_or_else(|| self.focus_handle.clone())
     }
 
+    /// The terminals on screen: those shown in the selected worktree.
+    fn shown_terminals(&self) -> Vec<Entity<TerminalView>> {
+        let session = self.selected.as_ref().and_then(|s| self.sessions.get(s));
+        session
+            .into_iter()
+            .flat_map(Session::shown_items)
+            .filter_map(|item| match item {
+                Item::Terminal { view, .. } => Some(view.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether the keyboard is in the right sidebar's panel: the file
     /// tree, the search field or the commit message.
     fn panel_has_focus(&self, window: &Window, cx: &App) -> bool {
@@ -4902,9 +4969,9 @@ fn edge_handle(edge: Edge) -> impl IntoElement {
 }
 
 /// How wide a sidebar dragged to `wanted` gets: within its limits, and
-/// leaving the centre room next to the other sidebar, if that's open.
-fn sidebar_width(wanted: f32, viewport: f32, other: Option<f32>) -> f32 {
-    let room = viewport - other.unwrap_or(0.) - CENTRE_MIN_WIDTH;
+/// leaving the centre its room next to the other sidebar, if that's open.
+fn sidebar_width(wanted: f32, viewport: f32, other: Option<f32>, centre: f32) -> f32 {
+    let room = viewport - other.unwrap_or(0.) - centre;
     let max = room.clamp(Sidebar::MIN_WIDTH, Sidebar::MAX_WIDTH);
     wanted.clamp(Sidebar::MIN_WIDTH, max).round()
 }
@@ -4913,7 +4980,7 @@ fn sidebar_width(wanted: f32, viewport: f32, other: Option<f32>) -> f32 {
 /// a window too narrow for that, narrowed until the centre has its room,
 /// each by its share of what it has above the least it can be. The widths
 /// they were given are kept, for when the window is wide again.
-fn shown_widths(left: Sidebar, right: Sidebar, viewport: f32) -> (f32, f32) {
+fn shown_widths(left: Sidebar, right: Sidebar, viewport: f32, centre: f32) -> (f32, f32) {
     let spare = |sidebar: Sidebar| {
         if sidebar.open {
             (sidebar.width - Sidebar::MIN_WIDTH).max(0.)
@@ -4922,7 +4989,7 @@ fn shown_widths(left: Sidebar, right: Sidebar, viewport: f32) -> (f32, f32) {
         }
     };
     let taken = |sidebar: Sidebar| if sidebar.open { sidebar.width } else { 0. };
-    let over = taken(left) + taken(right) + CENTRE_MIN_WIDTH - viewport;
+    let over = taken(left) + taken(right) + centre - viewport;
     let both = spare(left) + spare(right);
     if over <= 0. || both <= 0. {
         return (left.width, right.width);
@@ -5735,11 +5802,19 @@ const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_height = window.viewport_size().height;
+        self.end_tab_drag(window, cx);
+        self.follow_keyboard(window, cx);
+        let viewport_width = window.viewport_size().width / px(1.);
+        let layout = self.config.layout;
         let (left_width, right_width) = shown_widths(
-            self.config.layout.left,
-            self.config.layout.right,
-            window.viewport_size().width / px(1.),
+            layout.left,
+            layout.right,
+            viewport_width,
+            self.centre_min_width(),
         );
+        let taken = |sidebar: Sidebar, width: f32| if sidebar.open { width } else { 0. };
+        let centre_width =
+            viewport_width - taken(layout.left, left_width) - taken(layout.right, right_width);
         if let Some(session) = self
             .selected
             .as_ref()
@@ -5753,18 +5828,10 @@ impl Render for Workspace {
         }
         // Terminals off screen then redraw only when their status dot would
         // change, not for every line an agent prints.
-        let shown = self
-            .selected
-            .as_ref()
-            .and_then(|s| self.sessions.get(s))
-            .and_then(Session::active_item)
-            .and_then(|item| match item {
-                Item::Terminal { view, .. } => Some(view.clone()),
-                _ => None,
-            });
+        let shown = self.shown_terminals();
         for session in self.sessions.values() {
             for view in session.terminals() {
-                let on_screen = shown.as_ref() == Some(view);
+                let on_screen = shown.contains(view);
                 view.update(cx, |view, _| view.set_on_screen(on_screen));
             }
         }
@@ -5791,13 +5858,8 @@ impl Render for Workspace {
             // keyboard in the file tree.
             .on_modifiers_changed(cx.listener(
                 |this, event: &gpui::ModifiersChangedEvent, window, cx| {
-                    let item = this
-                        .selected
-                        .as_ref()
-                        .and_then(|s| this.sessions.get(s))
-                        .and_then(Session::active_item);
-                    if let Some(Item::Terminal { view, .. }) = item {
-                        view.clone().update(cx, |view, cx| {
+                    for view in this.shown_terminals() {
+                        view.update(cx, |view, cx| {
                             view.modifiers_changed(&event.modifiers, window, cx)
                         });
                     }
@@ -5841,6 +5903,15 @@ impl Render for Workspace {
                     )
                     .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
                         this.step_tab(-1, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &MoveTabAcross, window, cx| {
+                        this.send_tab_across(window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusLeftPane, window, cx| {
+                        this.focus_pane(Side::Left, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusRightPane, window, cx| {
+                        this.focus_pane(Side::Right, window, cx)
                     }))
                     .on_action(cx.listener(|this, action: &ActivateTab, window, cx| {
                         let Some(path) = this.selected.clone() else {
@@ -5910,7 +5981,7 @@ impl Render for Workspace {
             .when(self.config.layout.left.open, |el| {
                 el.child(self.render_sidebar(left_width, cx))
             })
-            .child(self.render_main(cx))
+            .child(self.render_main(centre_width, cx))
             .when(self.config.layout.right.open, |el| {
                 el.child(self.render_right_sidebar(right_width, cx))
             })
@@ -6719,7 +6790,8 @@ impl Workspace {
         row.context_menu(menu).into_any_element()
     }
 
-    fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// The middle of the window, `width` wide.
+    fn render_main(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let notice = self.notice.as_ref().map(|notice| {
             div()
                 .flex()
@@ -6913,9 +6985,10 @@ impl Workspace {
                 .bg(theme::border())
                 .into_any_element()
         } else {
-            self.render_tab_bar(&path, cx)
+            self.render_tab_rows(&path, width, cx)
         };
-        let body = self.render_active_item(&path, cx);
+        let body = self.render_panes(&path, width, cx);
+        let tab_drop = self.render_tab_drop(&path, width);
 
         div()
             .flex_1()
@@ -6946,21 +7019,38 @@ impl Workspace {
                 )
             })
             .children(notice)
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .on_any_mouse_down(
+                        cx.listener(|this, _, window, cx| this.content_pressed(window, cx)),
+                    )
+                    .on_drag_move(cx.listener(Self::tab_dragged))
+                    .child(body)
+                    .children(tab_drop)
+                    // Last, so it hears before what it's over does.
+                    .child(self.drop_listener(cx)),
+            )
+            .on_drag_move(cx.listener(Self::resize_panes))
             .into_any_element()
     }
 
-    fn render_active_item(&self, path: &Path, cx: &mut Context<Self>) -> AnyElement {
-        let item = self
-            .sessions
-            .get(path)
-            .and_then(Session::active_item)
-            .cloned();
+    /// What a tab holds, or what to open when there's none. A `tight`
+    /// terminal goes without its margin.
+    fn render_item(
+        &self,
+        path: &Path,
+        item: Option<Item>,
+        tight: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match item {
             Some(Item::Terminal { view, .. }) => div()
                 .size_full()
                 .bg(view.read(cx).background())
-                .pl_2()
+                .when(!tight, |el| el.pl_2())
                 .pt_1()
                 .child(view)
                 .into_any_element(),
@@ -8274,6 +8364,9 @@ mod appearance;
 
 #[path = "workspace_tabs.rs"]
 mod tabs;
+
+#[path = "workspace_split.rs"]
+mod split;
 
 #[path = "workspace_avatars.rs"]
 mod project_avatars;

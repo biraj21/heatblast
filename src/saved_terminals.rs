@@ -43,8 +43,44 @@ pub struct SavedWorktree {
     /// Which terminal was the tab shown, if one was.
     #[serde(default)]
     pub shown: Option<usize>,
+    /// Set if they were in two panes. A field added later: an older
+    /// Heatblast shows them all in one, and one that makes no sense is
+    /// left out rather than costing the file.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "readable"
+    )]
+    pub split: Option<SavedSplit>,
     #[serde(default)]
     pub terminals: Vec<SavedTerminal>,
+}
+
+/// Terminals in two panes, side by side.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedSplit {
+    /// How many are on the left: the first ones.
+    pub start: usize,
+    /// Which one each pane showed, or would if not for a file or a diff.
+    pub left: usize,
+    pub right: usize,
+    /// The left pane's share of the width.
+    pub share: f32,
+}
+
+impl SavedSplit {
+    /// Whether it's a split of this many terminals.
+    pub fn fits(&self, terminals: usize) -> bool {
+        self.left < self.start && self.start <= self.right && self.right < terminals
+    }
+}
+
+fn readable<'de, D>(deserializer: D) -> Result<Option<SavedSplit>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -206,6 +242,8 @@ fn load(path: &Path) -> Result<Option<(SavedWorktree, Option<Stamp>)>> {
     {
         worktree.shown = None;
     }
+    let terminals = worktree.terminals.len();
+    worktree.split = worktree.split.filter(|split| split.fits(terminals));
     Ok(Some((worktree, stamp)))
 }
 
@@ -413,6 +451,7 @@ mod tests {
             project: "/src/app".into(),
             saved_at: 1_797_000_000,
             shown: Some(1),
+            split: None,
             terminals: vec![
                 SavedTerminal {
                     history: None,
@@ -536,6 +575,51 @@ mod tests {
         fs::remove_file(original).unwrap();
         assert_eq!(fs::read(kept).unwrap(), b"{damaged");
         assert!(first.is_symlink());
+    }
+
+    /// The terminals come back whatever the split says: with none, as older
+    /// versions save them, or one that's damaged or doesn't fit.
+    #[test]
+    fn a_split_never_costs_the_terminals() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let path = Path::new("/w");
+        let mut saved = worktree("/w");
+        save(folder, &saved).unwrap();
+        let text = fs::read_to_string(file(folder, path)).unwrap();
+        assert!(!text.contains("split"), "as an older version wrote it");
+        assert_eq!(load_all(folder)[path], saved);
+
+        saved.split = Some(SavedSplit {
+            start: 1,
+            left: 0,
+            right: 1,
+            share: 0.3,
+        });
+        save(folder, &saved).unwrap();
+        assert_eq!(load_all(folder)[path], saved);
+        let good = fs::read_to_string(file(folder, path)).unwrap();
+        let split = r#""split":{"start":1,"left":0,"right":1,"share":0.3}"#;
+        assert_eq!(good.matches(split).count(), 1, "{good}");
+        saved.split = None;
+        for bad in [
+            "null",
+            "7",
+            "\"left\"",
+            "{}",
+            r#"{"start":1,"left":0,"right":1}"#,
+            r#"{"start":-1,"left":0,"right":1,"share":0.5}"#,
+            r#"{"start":0,"left":0,"right":1,"share":0.5}"#,
+            r#"{"start":1,"left":1,"right":1,"share":0.5}"#,
+            r#"{"start":1,"left":0,"right":2,"share":0.5}"#,
+            r#"{"start":2,"left":0,"right":1,"share":0.5}"#,
+            r#"{"start":1,"left":0,"right":1,"share":null}"#,
+        ] {
+            let text = good.replace(split, &format!(r#""split":{bad}"#));
+            fs::write(file(folder, path), text).unwrap();
+            assert_eq!(load_all(folder)[path], saved, "{bad}");
+            assert_eq!(check_replace(folder, path, None).unwrap(), None, "{bad}");
+        }
     }
 
     #[test]

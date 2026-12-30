@@ -4094,33 +4094,54 @@ fn bare_locked_and_vanished_worktrees_load_without_errors() {
 fn sidebars_give_way_as_the_window_narrows() {
     let side = |open, width| Sidebar { open, width };
     let (left, right) = (side(true, 264.), side(true, 280.));
-    assert_eq!(shown_widths(left, right, 1200.), (264., 280.));
+    assert_eq!(
+        shown_widths(left, right, 1200., CENTRE_MIN_WIDTH),
+        (264., 280.)
+    );
     // The window at its smallest: the centre still has its room.
-    let (a, b) = shown_widths(left, right, 720.);
+    let (a, b) = shown_widths(left, right, 720., CENTRE_MIN_WIDTH);
     assert!(a + b + CENTRE_MIN_WIDTH <= 720., "{a} {b}");
     assert!(
         a >= Sidebar::MIN_WIDTH && b >= Sidebar::MIN_WIDTH,
         "{a} {b}"
     );
-    let (a, b) = shown_widths(side(true, 600.), side(true, 180.), 1000.);
+    let (a, b) = shown_widths(side(true, 600.), side(true, 180.), 1000., CENTRE_MIN_WIDTH);
     assert_eq!((a, b), (500., 180.));
     // A closed one takes no room, and neither goes below its least.
     assert_eq!(
-        shown_widths(side(true, 300.), side(false, 600.), 720.),
+        shown_widths(side(true, 300.), side(false, 600.), 720., CENTRE_MIN_WIDTH),
         (300., 600.)
     );
-    assert_eq!(shown_widths(left, right, 100.), (180., 180.));
+    assert_eq!(
+        shown_widths(left, right, 100., CENTRE_MIN_WIDTH),
+        (180., 180.)
+    );
 }
 
 #[test]
 fn sidebars_keep_within_limits_and_leave_the_centre_room() {
-    assert_eq!(sidebar_width(300., 1600., Some(240.)), 300.);
-    assert_eq!(sidebar_width(20., 1600., None), Sidebar::MIN_WIDTH);
-    assert_eq!(sidebar_width(5000., 3000., None), Sidebar::MAX_WIDTH);
+    assert_eq!(
+        sidebar_width(300., 1600., Some(240.), CENTRE_MIN_WIDTH),
+        300.
+    );
+    assert_eq!(
+        sidebar_width(20., 1600., None, CENTRE_MIN_WIDTH),
+        Sidebar::MIN_WIDTH
+    );
+    assert_eq!(
+        sidebar_width(5000., 3000., None, CENTRE_MIN_WIDTH),
+        Sidebar::MAX_WIDTH
+    );
     // 1000 wide with the other at 240: the centre keeps 320.
-    assert_eq!(sidebar_width(900., 1000., Some(240.)), 440.);
+    assert_eq!(
+        sidebar_width(900., 1000., Some(240.), CENTRE_MIN_WIDTH),
+        440.
+    );
     // Too small a window for both: the minimum still holds.
-    assert_eq!(sidebar_width(900., 600., Some(240.)), Sidebar::MIN_WIDTH);
+    assert_eq!(
+        sidebar_width(900., 600., Some(240.), CENTRE_MIN_WIDTH),
+        Sidebar::MIN_WIDTH
+    );
 }
 
 #[gpui::test]
@@ -6068,6 +6089,7 @@ async fn saved_terminals_are_left_alone_until_visited_and_pruned_once_gone(
         project: project.to_path_buf(),
         saved_at: 1_797_000_000,
         shown: None,
+        split: None,
         terminals: vec![SavedTerminal {
             history: None,
             number: 4,
@@ -6150,6 +6172,7 @@ async fn tampered_lines_are_not_shown(cx: &mut TestAppContext) {
         project: main.clone(),
         saved_at: 1_797_000_000,
         shown: Some(0),
+        split: None,
         terminals: vec![SavedTerminal {
             history: None,
             number: 1,
@@ -6372,6 +6395,7 @@ async fn failed_shell_restore_survives_a_save(cx: &mut TestAppContext) {
             project: path.clone(),
             saved_at: 0,
             shown: Some(0),
+            split: None,
             terminals: vec![tab.clone()],
         },
     )
@@ -6435,6 +6459,7 @@ async fn quitting_while_restoring_keeps_old_and_new_tabs(cx: &mut TestAppContext
             project: path.clone(),
             saved_at: 0,
             shown: Some(0),
+            split: None,
             terminals: vec![old.clone()],
         },
     )
@@ -6446,7 +6471,7 @@ async fn quitting_while_restoring_keeps_old_and_new_tabs(cx: &mut TestAppContext
     workspace.update_in(&mut cx, |w, window, cx| {
         w.select(path.clone(), window, cx);
         let shell = crate::terminal::spawn(&path, None).unwrap();
-        w.attach_new_terminal(&path, shell, window, cx);
+        w.attach_new_terminal(&path, Place::Here, shell, window, cx);
         w.save_terminals(true, cx);
     });
     let loaded = saved::load_all(&folder);
@@ -6471,6 +6496,7 @@ async fn a_failed_restore_can_be_retried_after_a_folder_returns(cx: &mut TestApp
             project: root.clone(),
             saved_at: 0,
             shown: None,
+            split: None,
             terminals: vec![saved::SavedTerminal {
                 history: None,
                 number: 1,
@@ -6578,6 +6604,7 @@ fn saved_terminals_of(root: &Path, worktree: &Path) -> crate::saved_terminals::S
         project: root.to_path_buf(),
         saved_at: 0,
         shown: None,
+        split: None,
         terminals: Vec::new(),
     }
 }
@@ -9694,3 +9721,6 @@ async fn find_scrolls_sideways_to_the_whole_match(cx: &mut TestAppContext) {
     cx.simulate_click(next, none);
     assert!(cut_off(&mut cx) <= px(0.), "clicked Next");
 }
+
+#[path = "split_tests.rs"]
+mod side_by_side;

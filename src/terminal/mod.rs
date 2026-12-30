@@ -1209,12 +1209,11 @@ impl TerminalView {
                 button("find-close", Icon::X, false)
                     .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
             );
-        div()
+        let bar = div()
             .id("terminal-find")
-            .absolute()
-            .top_2()
-            .right_4()
+            .debug_selector(|| "terminal-find".into())
             .w(px(320.))
+            .max_w_full()
             .flex()
             .flex_col()
             .gap_1()
@@ -1243,7 +1242,16 @@ impl TerminalView {
                         .text_color(theme::muted())
                         .child(note),
                 )
-            })
+            });
+        // As wide as the terminal at most, beside another tab.
+        div()
+            .absolute()
+            .top_2()
+            .left_2()
+            .right_4()
+            .flex()
+            .justify_end()
+            .child(bar)
             .into_any_element()
     }
 

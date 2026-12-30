@@ -54,9 +54,10 @@ use gpui_component::input as edit;
 use gpui_platform::application;
 
 use workspace::{
-    ActivateTab, AddProject, CloseTab, FindInFiles, GoToFile, Minimize, NewTerminal, NewWorktree,
-    NextTab, NextWorktree, PreviousTab, PreviousWorktree, Quit, Refresh, ShowChanges, ShowFiles,
-    ShowHistory, ShowSettings, ToggleLeftSidebar, ToggleRightSidebar, Workspace, Zoom,
+    ActivateTab, AddProject, CloseTab, FindInFiles, FocusLeftPane, FocusRightPane, GoToFile,
+    Minimize, MoveTabAcross, NewTerminal, NewWorktree, NextTab, NextWorktree, PreviousTab,
+    PreviousWorktree, Quit, Refresh, ShowChanges, ShowFiles, ShowHistory, ShowSettings,
+    ToggleLeftSidebar, ToggleRightSidebar, Workspace, Zoom,
 };
 
 actions!(
@@ -108,6 +109,13 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(if mac { "cmd-{" } else { "ctrl-pageup" }, PreviousTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        // Two tabs side by side. Elsewhere than macOS it's with Shift, which
+        // makes it |, as plain Ctrl-\ is a terminal's SIGQUIT.
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-|", MoveTabAcross, None),
+        KeyBinding::new(keys("\\"), MoveTabAcross, None),
+        KeyBinding::new(keys("alt-left"), FocusLeftPane, None),
+        KeyBinding::new(keys("alt-right"), FocusRightPane, None),
         // In an editor these add a cursor below or above, as there.
         KeyBinding::new(keys("alt-down"), NextWorktree, Some("!Input")),
         KeyBinding::new(keys("alt-up"), PreviousWorktree, Some("!Input")),
@@ -201,6 +209,7 @@ fn menus(updates: bool) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Next Tab", NextTab),
             MenuItem::action("Previous Tab", PreviousTab),
+            MenuItem::action("Move Tab to Other Side", MoveTabAcross),
             MenuItem::action("Next Worktree", NextWorktree),
             MenuItem::action("Previous Worktree", PreviousWorktree),
             MenuItem::separator(),

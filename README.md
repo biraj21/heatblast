@@ -21,7 +21,7 @@ Editors like VS Code show one worktree at a time. Heatblast shows all of them, r
 - **A small editor** for a quick `.env` or Python edit. It follows an agent's edits and never drops yours. Images open in a viewer, and Cmd-Shift-V shows Markdown rendered.
 - **`.worktreeinclude`.** New worktrees get a copy of the ignored files it names, such as `.env`, as in Claude Code and other tools. Folders such as a big cache can be symlinked instead.
 
-It stays bare bones on purpose: terminals, a small editor and the diff, each in its own tab.
+It stays bare bones on purpose: terminals, a small editor and the diff, each in its own tab, with two side by side when you want to watch an agent and its changes.
 
 ## Install
 

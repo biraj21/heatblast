@@ -23,8 +23,9 @@ use std::time::Duration;
 
 use gpui::{AppContext as _, Context, Window};
 
+use super::split::{Side, Split};
 use super::{Item, Session, Workspace};
-use crate::saved_terminals::{self, SavedTerminal, SavedWorktree};
+use crate::saved_terminals::{self, SavedSplit, SavedTerminal, SavedWorktree};
 use crate::terminal;
 
 /// How often changed terminals are saved while Heatblast runs.
@@ -60,7 +61,7 @@ pub(super) struct Saves {
     /// them: quitting deletes them at once, in case that hasn't run yet.
     forgetting: HashMap<PathBuf, u64>,
     /// Keep pending and failed tabs in their original slots until restored.
-    preserved_tabs: HashMap<PathBuf, Vec<(usize, SavedTerminal)>>,
+    preserved_tabs: HashMap<PathBuf, Preserved>,
     restore_errors: HashMap<PathBuf, (i64, String)>,
     /// The last save failure said for each worktree, so one that repeats
     /// every save is said once, until a save there works again.
@@ -131,6 +132,12 @@ impl Saves {
     pub(super) fn is_loaded(&self) -> bool {
         self.loaded.is_some()
     }
+
+    /// Whether every save asked for has been written.
+    #[cfg(test)]
+    pub(super) fn is_written(&self) -> bool {
+        self.pending.is_empty()
+    }
 }
 
 /// One file to write, or to remove when there's nothing to save.
@@ -197,6 +204,7 @@ fn write_all(folder: &Path, newest: &Mutex<WriteHistory>, save: u64, writes: Vec
 fn unchanged(a: &SavedWorktree, b: &SavedWorktree) -> bool {
     a.project == b.project
         && a.shown == b.shown
+        && a.split == b.split
         && a.terminals.len() == b.terminals.len()
         && a.terminals.iter().zip(&b.terminals).all(|(a, b)| {
             a.number == b.number
@@ -243,6 +251,153 @@ impl Drop for PendingShell {
     }
 }
 
+/// How a worktree's terminals were arranged when they were saved, by their
+/// places among those saved.
+#[derive(Clone, Copy, Default)]
+struct Arrangement {
+    shown: Option<usize>,
+    split: Option<SavedSplit>,
+}
+
+impl Arrangement {
+    /// Arranges `session` the same way, now that some of its terminals are
+    /// back: `back` says where each was among those saved, and is, and
+    /// `start` where the right side's tabs start. A tab opened meanwhile
+    /// stays shown.
+    fn apply(self, session: &mut Session, back: &[(usize, usize)], start: Option<usize>) {
+        let is = |was: usize| back.iter().find(|tab| tab.0 == was).map(|tab| tab.1);
+        let opened = session.items.len() > back.len();
+        if !opened {
+            session.show(self.shown.and_then(is).unwrap_or(0));
+        }
+        let (Some(split), Some(start)) = (self.split, start) else {
+            return;
+        };
+        let shown = opened.then_some(session.active);
+        let left = shown.filter(|&ix| ix < start).or(is(split.left));
+        let right = shown.filter(|&ix| ix >= start).or(is(split.right));
+        // Each side has a terminal, as when it was saved. If one's couldn't
+        // start, the other isn't left beside a file instead.
+        let has_terminal = |ix: usize| matches!(session.items[ix], Item::Terminal { .. });
+        if (0..start).any(has_terminal) && (start..session.items.len()).any(has_terminal) {
+            let left = left.unwrap_or(start - 1);
+            session.split_at(start, left, right.unwrap_or(start), split.share);
+        }
+    }
+
+    /// Where the terminal saved at `was` goes among a worktree's tabs, or
+    /// among those being saved, and on which side: the one it was on, as far
+    /// along. `start` is where their right side starts, if there are two.
+    /// `failed` aren't there.
+    fn place(
+        &self,
+        was: usize,
+        start: Option<usize>,
+        failed: &[(usize, SavedTerminal)],
+    ) -> (usize, Side) {
+        let after = |first: usize| {
+            let missing = failed.iter().filter(|tab| (first..was).contains(&tab.0));
+            was - first - missing.count()
+        };
+        let slot = after(0);
+        match (start, self.split) {
+            (None, _) => (slot, Side::Left),
+            (Some(start), Some(saved)) if was >= saved.start => {
+                (start + after(saved.start), Side::Right)
+            }
+            (Some(start), Some(_)) => (slot.min(start), Side::Left),
+            // They were in one pane, so there's only the order to go by.
+            (Some(start), None) if slot < start => (slot, Side::Left),
+            (Some(_), None) => (slot, Side::Right),
+        }
+    }
+}
+
+/// How the terminals being saved are arranged, by their places among them.
+/// They're saved without the files and diffs, so a side may have none.
+struct Layout {
+    shown: Option<usize>,
+    /// Where the right side's start, if there are two sides.
+    start: Option<usize>,
+    /// The one each side shows, if it isn't a file or a diff.
+    left: Option<usize>,
+    right: Option<usize>,
+    share: f32,
+}
+
+impl Layout {
+    fn of(session: &Session) -> Self {
+        let is_terminal = |ix: &usize| matches!(session.items[*ix], Item::Terminal { .. });
+        let places: Vec<usize> = (0..session.items.len()).filter(is_terminal).collect();
+        let place = |ix: usize| places.iter().position(|&place| place == ix);
+        let split = session.split;
+        Self {
+            shown: place(session.active),
+            start: split.map(|split| places.iter().filter(|&&ix| ix < split.start).count()),
+            left: session.shown_in(Side::Left).and_then(place),
+            right: session.shown_in(Side::Right).and_then(place),
+            share: split.map_or(Split::EVEN, |split| split.share),
+        }
+    }
+
+    /// Makes room at `slot`, on `side`, for a terminal that isn't open but
+    /// is saved among them.
+    fn make_room(&mut self, slot: usize, side: Side) {
+        if side == Side::Left
+            && let Some(start) = &mut self.start
+        {
+            *start += 1;
+        }
+        let shown = [&mut self.shown, &mut self.left, &mut self.right];
+        for place in shown.into_iter().flatten() {
+            if *place >= slot {
+                *place += 1;
+            }
+        }
+    }
+
+    /// The split to save for this many terminals: only if each side has one.
+    fn split(&self, terminals: usize) -> Option<SavedSplit> {
+        let start = self.start?;
+        let split = SavedSplit {
+            start,
+            left: self.left.unwrap_or(start.saturating_sub(1)),
+            right: self.right.unwrap_or(terminals.saturating_sub(1)),
+            share: self.share,
+        };
+        split.fits(terminals).then_some(split)
+    }
+}
+
+/// A worktree's saved terminals that aren't back, still to start or because
+/// they couldn't.
+#[derive(Clone)]
+struct Preserved {
+    /// Each with its place among those saved, in order.
+    tabs: Vec<(usize, SavedTerminal)>,
+    /// How all those saved were arranged, which says where these go.
+    arrangement: Arrangement,
+    /// The side the open tabs are on, though in one pane, while the other
+    /// side's terminals aren't back. `None` once the worktree has been in two
+    /// panes, arranged again or by hand: from then on, whether it's split is
+    /// up to what's on screen.
+    open_side: Option<Side>,
+}
+
+impl Preserved {
+    /// Where the right side starts among `len` open tabs, which are split
+    /// at `split` if they're in two panes.
+    fn start(&self, split: Option<usize>, len: usize) -> Option<usize> {
+        split.or_else(|| {
+            self.arrangement.split?;
+            Some(match self.open_side? {
+                Side::Left => len,
+                Side::Right => 0,
+            })
+        })
+    }
+}
+
 /// When a terminal was saved, as the line above its new prompt shows it:
 /// "19 Dec 23:41".
 fn saved_when(seconds: i64) -> String {
@@ -265,7 +420,7 @@ impl Workspace {
             self.saves
                 .preserved_tabs
                 .values()
-                .flatten()
+                .flat_map(|preserved| &preserved.tabs)
                 .map(|(_, tab)| tab),
         ) {
             keep.extend(tab.history.clone());
@@ -352,7 +507,8 @@ impl Workspace {
 
     /// Brings back `worktree`'s saved terminals, the first time it's asked
     /// for once the files are read. Their tabs go first, in their saved
-    /// order. With no other tabs open, the one shown when saved is shown.
+    /// order, in two panes if they were. The one shown when saved is shown,
+    /// unless another tab was opened first.
     pub(super) fn restore_terminals(
         &mut self,
         worktree: &Path,
@@ -385,9 +541,16 @@ impl Workspace {
         self.saves.own(worktree);
         self.start_restore(
             worktree.to_path_buf(),
-            saved.terminals.into_iter().enumerate().collect(),
+            Preserved {
+                tabs: saved.terminals.into_iter().enumerate().collect(),
+                arrangement: Arrangement {
+                    shown: saved.shown,
+                    split: saved.split,
+                },
+                // Tabs opened before these are back come after them.
+                open_side: Some(Side::Right),
+            },
             saved.saved_at,
-            saved.shown,
             window,
             cx,
         );
@@ -397,7 +560,10 @@ impl Workspace {
         if self.saves.restoring.contains_key(path) {
             return 0;
         }
-        self.saves.preserved_tabs.get(path).map_or(0, Vec::len)
+        self.saves
+            .preserved_tabs
+            .get(path)
+            .map_or(0, |preserved| preserved.tabs.len())
     }
 
     pub(super) fn manage_failed_restores(
@@ -410,7 +576,7 @@ impl Workspace {
             return;
         }
         let path = path.to_path_buf();
-        let tabs = self.saves.preserved_tabs[&path].clone();
+        let tabs = self.saves.preserved_tabs[&path].tabs.clone();
         let names = tabs
             .iter()
             .map(|(_, t)| format!("Terminal {}", t.number))
@@ -424,9 +590,11 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(choice) = answer.await else { return };
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.failed_restores(&path) == 0
-                    || this.saves.preserved_tabs.get(&path) != Some(&tabs)
-                {
+                if this.failed_restores(&path) == 0 {
+                    return;
+                }
+                let preserved = this.saves.preserved_tabs[&path].clone();
+                if preserved.tabs != tabs {
                     return;
                 }
                 if choice > 1 {
@@ -443,7 +611,7 @@ impl Workspace {
                     this.notice = None;
                 }
                 match choice {
-                    0 => this.start_restore(path, tabs, saved_at, None, window, cx),
+                    0 => this.start_restore(path, preserved, saved_at, window, cx),
                     1 => {
                         this.saves.preserved_tabs.remove(&path);
                         this.save_terminals(false, cx);
@@ -459,9 +627,8 @@ impl Workspace {
     fn start_restore(
         &mut self,
         path: PathBuf,
-        tabs: Vec<(usize, SavedTerminal)>,
+        saved: Preserved,
         saved_at: i64,
-        active: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -469,14 +636,17 @@ impl Workspace {
         self.saves.next_save += 1;
         self.saves.restoring.insert(path.clone(), ticket);
         // Until the restored views are attached, a quit must preserve
-        // both the original tabs and any newly opened meanwhile.
-        self.saves.preserved_tabs.insert(path.clone(), tabs.clone());
+        // both the original tabs, arranged as they were, and any newly
+        // opened meanwhile.
+        self.saves
+            .preserved_tabs
+            .insert(path.clone(), saved.clone());
+        let tabs = saved.tabs.clone();
         let history_folder = self.saves.history_folder.clone();
         cx.spawn_in(window, async move |this, cx| {
             let when = saved_when(saved_at);
             let mut restored = Vec::new();
             let mut failed = Vec::new();
-            let mut shown = None;
             for (ix, tab) in tabs {
                 let (root, when) = (path.clone(), when.clone());
                 let history_folder = history_folder.clone();
@@ -503,11 +673,8 @@ impl Workspace {
                                     view.type_back(running);
                                 }
                             });
-                            if active == Some(ix) {
-                                shown = Some(restored.len());
-                            }
                             restored.push((
-                                ix.saturating_sub(failed.len()),
+                                ix,
                                 Item::Terminal {
                                     view,
                                     number: tab.number,
@@ -537,24 +704,34 @@ impl Workspace {
                 }
                 this.saves.restoring.remove(&path);
                 this.saves.preserved_tabs.remove(&path);
-                if !failed.is_empty() {
-                    this.saves.preserved_tabs.insert(path.clone(), failed);
-                }
                 let Some(session) = this.sessions.get_mut(&path) else {
                     return;
                 };
                 let had_tabs = !session.items.is_empty();
-                for (slot, item) in restored {
-                    let slot = slot.min(session.items.len());
-                    if had_tabs && slot <= session.active {
-                        session.active += 1;
+                let mut back = Vec::new();
+                let split = session.split.map(|split| split.start);
+                let mut start = saved.start(split, session.items.len());
+                let mut open_side = saved.open_side;
+                for (was, item) in restored {
+                    let (slot, side) = saved.arrangement.place(was, start, &failed);
+                    back.push((was, session.put(slot, side, item)));
+                    if side == Side::Left
+                        && let Some(start) = &mut start
+                    {
+                        *start += 1;
                     }
-                    session.items.insert(slot, item);
+                    open_side = open_side.and(Some(side));
                 }
-                if !had_tabs {
-                    session.active = shown.unwrap_or(0);
+                saved.arrangement.apply(session, &back, start);
+                if !failed.is_empty() {
+                    let preserved = Preserved {
+                        tabs: failed,
+                        arrangement: saved.arrangement,
+                        open_side: open_side.filter(|_| session.split.is_none()),
+                    };
+                    this.saves.preserved_tabs.insert(path.clone(), preserved);
                 }
-                session.tab_scroll.scroll_to_item(session.active);
+                session.reveal_shown();
                 if !had_tabs
                     && this.selected.as_ref() == Some(&path)
                     && this.modal.is_none()
@@ -589,32 +766,27 @@ impl Workspace {
 
     /// What to save for `worktree`: `None` when it has no terminals, or
     /// isn't open at all any more.
-    fn terminals_to_save(
+    pub(super) fn terminals_to_save(
         &self,
         worktree: &Path,
         flush: bool,
         cx: &mut Context<Self>,
     ) -> Option<SavedWorktree> {
         let session = self.sessions.get(worktree)?;
-        let mut shown = None;
-        let mut views = Vec::new();
-        for (ix, item) in session.items.iter().enumerate() {
-            if let Item::Terminal { view, number } = item {
-                if ix == session.active {
-                    shown = Some(views.len());
-                }
-                views.push((view.clone(), *number));
-            }
-        }
-        let failed = self
-            .saves
-            .preserved_tabs
-            .get(worktree)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let mut layout = Layout::of(session);
+        let views: Vec<_> = session
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Terminal { view, number } => Some((view.clone(), *number)),
+                _ => None,
+            })
+            .collect();
+        let preserved = self.saves.preserved_tabs.get(worktree);
+        let failed = preserved.map_or(0, |preserved| preserved.tabs.len());
         let mut terminals = views
             .into_iter()
-            .take(saved_terminals::MAX_TERMINALS.saturating_sub(failed.len()))
+            .take(saved_terminals::MAX_TERMINALS.saturating_sub(failed))
             .map(|(view, number)| {
                 view.update(cx, |view, cx| SavedTerminal {
                     number,
@@ -625,15 +797,36 @@ impl Workspace {
                 })
             })
             .collect::<Vec<_>>();
-        for (ix, tab) in failed {
-            let slot = (*ix).min(terminals.len());
-            if let Some(active) = &mut shown
-                && *active >= slot
-            {
-                *active += 1;
+        if let Some(preserved) = preserved {
+            // One pane that waits for these to be two again is saved as two,
+            // the side with none back showing what it did.
+            let waits = preserved
+                .arrangement
+                .split
+                .filter(|_| layout.start.is_none());
+            layout.start = preserved.start(layout.start, terminals.len());
+            if let Some(split) = waits.filter(|_| layout.start.is_some()) {
+                layout.share = split.share;
+                if preserved.open_side == Some(Side::Right) {
+                    layout.right = layout.left.take();
+                }
             }
-            terminals.insert(slot, tab.clone());
+            for (was, tab) in &preserved.tabs {
+                // All those before it are here by now.
+                let (slot, side) = preserved.arrangement.place(*was, layout.start, &[]);
+                let slot = slot.min(terminals.len());
+                layout.make_room(slot, side);
+                terminals.insert(slot, tab.clone());
+                if let Some(split) = waits {
+                    if *was == split.left {
+                        layout.left.get_or_insert(slot);
+                    } else if *was == split.right {
+                        layout.right.get_or_insert(slot);
+                    }
+                }
+            }
         }
+        let split = layout.split(terminals.len());
         if terminals.is_empty() {
             return None;
         }
@@ -642,7 +835,8 @@ impl Workspace {
             path: worktree.to_path_buf(),
             project: self.project_of(worktree).unwrap_or(worktree).to_path_buf(),
             saved_at: jiff::Timestamp::now().as_second(),
-            shown: shown.filter(|&shown| shown < terminals.len()),
+            shown: layout.shown.filter(|&shown| shown < terminals.len()),
+            split,
             terminals,
         })
     }
@@ -875,6 +1069,7 @@ mod tests {
             project: "/w".into(),
             saved_at: 0,
             shown: None,
+            split: None,
             terminals: vec![SavedTerminal {
                 history: None,
                 number: 1,
@@ -910,6 +1105,7 @@ mod tests {
             project: root.clone(),
             saved_at: 0,
             shown: None,
+            split: None,
             terminals: Vec::new(),
         };
         let newer = serde_json::to_vec(&saved).unwrap();
@@ -959,6 +1155,7 @@ mod tests {
                         project: root.clone(),
                         saved_at: n as i64,
                         shown: None,
+                        split: None,
                         terminals: Vec::new(),
                     }),
                 )],
@@ -1029,6 +1226,7 @@ mod tests {
             project: "/w".into(),
             saved_at: 1,
             shown: None,
+            split: None,
             terminals: Vec::new(),
         };
         let b = SavedWorktree {
@@ -1038,6 +1236,7 @@ mod tests {
         assert!(unchanged(&a, &b));
         let c = SavedWorktree {
             shown: Some(0),
+            split: None,
             ..a.clone()
         };
         assert!(!unchanged(&a, &c));

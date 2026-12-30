@@ -644,6 +644,9 @@ fn the_typed_line_runs_what_the_alias_ran() {
                     "-c",
                     &format!("{setup}\neval {}", shlex::try_quote(&line).unwrap()),
                 ])
+                // A user's startup file can put the real claude ahead of the test script.
+                .env("ZDOTDIR", dir.path())
+                .env_remove("BASH_ENV")
                 .env("PATH", format!("{}:/usr/bin:/bin", on_path.display()))
                 .output()
                 .unwrap();

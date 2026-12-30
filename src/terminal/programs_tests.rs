@@ -555,6 +555,84 @@ fn programs_htop() {
     });
 }
 
+/// Repaint the same grids with warm GPUI text caches. Feed the parser
+/// directly so the shell and the speed of the PTY don't affect the timings.
+#[test]
+#[ignore = "measures; run with --profile local"]
+fn bench_terminal_frames() {
+    let mut cx = HeadlessAppContext::new(Arc::new(gpui_platform_apple::AppleTextSystem::new()));
+    cx.allow_parking();
+    cx.update(|app| app.text_system().add_fonts(theme::bundled_fonts()))
+        .unwrap();
+    let spawned = super::spawn_shell(&repo_dir(), "/bin/cat", &[]).unwrap();
+    let term = spawned.term.clone();
+    let window = cx
+        .open_window(size(px(1600.), px(1100.)), move |window, cx| {
+            cx.new(|cx| TerminalView::new(spawned, window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        let mut draw = || {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        };
+        draw();
+        let (cols, rows) = {
+            use alacritty_terminal::grid::Dimensions;
+            let term = term.lock();
+            (term.columns(), term.screen_lines())
+        };
+        println!("grid {cols}x{rows}");
+        let dense = "x".repeat(cols);
+        for (name, line, count) in [
+            ("prompt", "$ ", 1),
+            (
+                "logs",
+                "running test: terminal::tests::example ... ok",
+                rows,
+            ),
+            ("dense", dense.as_str(), rows),
+            (
+                "links",
+                "\x1b]8;;https://example.com/src/main.rs\x1b\\src/main.rs:123:45\x1b]8;;\x1b\\",
+                rows,
+            ),
+            (
+                "styled",
+                "\x1b[32m✓\x1b[0m building \x1b[1;34mheatblast\x1b[0m │ 日本語",
+                rows,
+            ),
+        ] {
+            let screen = std::iter::repeat_n(line, count)
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            let mut parser: super::Processor = super::Processor::new();
+            parser.advance(
+                &mut *term.lock(),
+                format!("\x1b[2J\x1b[H{screen}").as_bytes(),
+            );
+            for _ in 0..10 {
+                draw();
+            }
+            let mut frames = [Duration::ZERO; 300];
+            for frame in &mut frames {
+                let started = Instant::now();
+                draw();
+                *frame = started.elapsed();
+            }
+            frames.sort_unstable();
+            let percentile = |p: usize| frames[frames.len() * p / 100];
+            println!(
+                "{name}: median {:?}, p95 {:?}",
+                percentile(50),
+                percentile(95)
+            );
+        }
+    })
+    .unwrap();
+}
+
 /// How the terminal copes with a flood of output: how long it takes, how
 /// long frames take meanwhile, and how quickly Ctrl-C gets through.
 #[test]

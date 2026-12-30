@@ -383,6 +383,46 @@ async fn a_lone_terminal_gets_another_beside_it(cx: &mut TestAppContext) {
     assert!(t.keyboard_is_on_the_shown_tab());
 }
 
+/// The button beside + does what Cmd-\ does, for the row it's in, wherever
+/// the keyboard is. With the tabs in the sidebar it's in their heading.
+#[gpui::test]
+async fn the_split_button_splits_and_joins(cx: &mut TestAppContext) {
+    let mut t = Opened::new(cx);
+    t.cx.run_until_parked();
+    assert!(t.cx.debug_bounds("split").is_none(), "nothing to split");
+    let press = |t: &mut Opened, button: &'static str| {
+        let at = t.bounds(button).center();
+        t.click(at);
+        assert!(t.keyboard_is_on_the_shown_tab());
+        t.tabs()
+    };
+    t.open_files(&["a.txt", "b.txt"]);
+    let [list, split, plus] = ["tabs-to-side", "split", "new-terminal"].map(|b| t.bounds(b));
+    assert!(list.right() <= split.left() && split.right() <= plus.left());
+    assert_eq!(press(&mut t, "split"), "a! | b*");
+    assert_eq!(press(&mut t, "split"), "a b*");
+    assert_eq!(press(&mut t, "split"), "a! | b*");
+    assert_eq!(press(&mut t, "split-left"), "a* b", "the left one's tab");
+    t.open_files(&["c.txt"]);
+    assert_eq!(press(&mut t, "split"), "a b! | c*");
+    assert_eq!(press(&mut t, "split-left"), "a! | c b*");
+    t.act(|w, _, _, cx| w.show_side_tabs(true, cx));
+    assert_eq!(press(&mut t, "split"), "a b* | c!", "the one used last");
+    assert_eq!(press(&mut t, "split"), "a! | c b*");
+}
+
+/// With one terminal open the button starts another beside it.
+#[gpui::test]
+async fn the_split_button_starts_a_terminal_beside_a_lone_one(cx: &mut TestAppContext) {
+    let mut t = Opened::new(cx);
+    t.open_terminal();
+    let at = t.bounds("split").center();
+    t.click(at);
+    t.terminals(2);
+    assert_eq!(t.tabs(), "T! | T*");
+    assert!(t.keyboard_is_on_the_shown_tab());
+}
+
 /// A file or diff opens where one is shown already, not over the agent,
 /// even with the keyboard in the agent's terminal.
 #[gpui::test]

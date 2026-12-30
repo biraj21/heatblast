@@ -40,6 +40,7 @@ icons! {
     Check => "check",
     ChevronDown => "chevron-down",
     ChevronRight => "chevron-right",
+    Columns2 => "columns-2",
     Copy => "copy",
     EllipsisVertical => "ellipsis-vertical",
     FilePlus => "file-plus",

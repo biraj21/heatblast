@@ -17,7 +17,7 @@ use gpui::{
 use super::split::{Place, Side};
 use super::{
     CHANGES_ICON, Dot, DraggedTab, DropOnto, Item, Session, TabLabel, Workspace, close_icon,
-    dot_element, icon_button, sidebar_hint, tab_folder_hint, unsaved_dot,
+    dot_element, icon_button, shortcut, sidebar_hint, tab_folder_hint, unsaved_dot,
 };
 use crate::editor::Disk;
 use crate::icons::Icon;
@@ -379,6 +379,31 @@ impl Workspace {
             }))
     }
 
+    /// Makes `button` show two tabs side by side, as Cmd-\ does. With two
+    /// panes there's one for each, which sends the tab shown there to the
+    /// other.
+    fn split_button(
+        button: gpui::Stateful<gpui::Div>,
+        pane: Option<Side>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let what = match pane {
+            None => "Show two tabs side by side",
+            Some(_) => "Move tab to the other side",
+        };
+        button
+            .tooltip(move |window, cx| {
+                let tip = format!("{what} ({})", shortcut("\\"));
+                gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(pane) = pane {
+                    this.focus_pane(pane, window, cx);
+                }
+                this.send_tab_across(window, cx)
+            }))
+    }
+
     /// The tabs across the top of the worktree at `path`: all of them, or
     /// with two panes, one's.
     pub(super) fn render_tab_bar(
@@ -455,6 +480,14 @@ impl Workspace {
                         })
                         .on_click(cx.listener(|this, _, _, cx| this.show_side_tabs(true, cx))),
                 )
+            })
+            // With no tabs there's nothing to split.
+            .when(session.is_some_and(|s| !s.items.is_empty()), |el| {
+                let id = match pane {
+                    Some(Side::Left) => "split-left",
+                    _ => "split",
+                };
+                el.child(Self::split_button(button(id, Icon::Columns2), pane, cx))
             })
             .child(
                 button(
@@ -548,6 +581,12 @@ impl Workspace {
                                         }),
                                     ),
                             )
+                            .children(session.filter(|s| !s.items.is_empty()).map(|s| {
+                                let button = icon_button("split", Icon::Columns2, None)
+                                    .debug_selector(|| "split".into());
+                                let pane = s.split.map(|_| s.side_of(s.active));
+                                Self::split_button(button, pane, cx)
+                            }))
                             .children(path.map(|path| {
                                 icon_button("new-terminal", Icon::Plus, None)
                                     .debug_selector(|| "new-terminal".into())

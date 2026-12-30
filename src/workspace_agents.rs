@@ -3,7 +3,7 @@
 //! session it's in.
 //!
 //! Every [`WATCH_EVERY`] each terminal's foreground program is looked at,
-//! which costs a system call or two unless it's new. Agents' sessions are
+//! which costs a few system calls unless it's new. Agents' sessions are
 //! then looked for in their own files on a background thread, only for
 //! agents that printed since last time or whose session isn't known yet:
 //!
@@ -23,7 +23,8 @@ use gpui::{AppContext as _, Context, Entity, EntityId, WeakEntity};
 
 use super::Workspace;
 use crate::agents::{self, Agent, ClaudeFolder, ClaudeTerminal, Running, Transcript};
-use crate::terminal::{TerminalView, foreground};
+use crate::terminal::TerminalView;
+use crate::terminal::foreground::{self, ProgramId};
 
 /// How often foreground programs are looked at.
 pub(super) const WATCH_EVERY: Duration = Duration::from_secs(3);
@@ -49,8 +50,7 @@ pub(super) struct AgentWatch {
 struct Lookup {
     view: WeakEntity<TerminalView>,
     agent: Agent,
-    pid: i32,
-    started: SystemTime,
+    program: ProgramId,
     exe: Option<PathBuf>,
     /// Claude's or Codex's home folder.
     home: Option<PathBuf>,
@@ -121,8 +121,7 @@ impl Workspace {
                 Some(Lookup {
                     view: cx.weak_entity(),
                     agent: *agent,
-                    pid: process.pid,
-                    started: process.started,
+                    program: process.id,
                     exe: process.exe.clone(),
                     home,
                     printed,
@@ -178,12 +177,12 @@ impl Workspace {
     }
 
     fn apply_agent_lookups(&mut self, lookups: &[Lookup], found: Found, cx: &mut Context<Self>) {
-        // The terminal is told which process the id is for, in case it ran
-        // another meanwhile.
+        // The terminal is told which program the id is for, in case it runs
+        // another by now.
         let assign = |lookup: &Lookup, id: String, cx: &mut Context<Self>| {
-            let _ = lookup.view.update(cx, |view, _| {
-                view.set_session(lookup.pid, lookup.started, id)
-            });
+            let _ = lookup
+                .view
+                .update(cx, |view, _| view.set_session(lookup.program, id));
         };
         for (ix, id) in found.sessions {
             if let Some(lookup) = lookups.get(ix) {
@@ -197,7 +196,7 @@ impl Workspace {
                 .iter()
                 .map(|lookup| ClaudeTerminal {
                     key: lookup.view.entity_id(),
-                    started: lookup.started,
+                    started: lookup.program.started,
                     printed: lookup.printed,
                     session: lookup.session.clone(),
                 })
@@ -226,7 +225,7 @@ fn look_up(lookups: &[Lookup]) -> Found {
         .iter()
         .map(|lookup| Process {
             lookup,
-            cwd: foreground::current_dir(lookup.pid),
+            cwd: foreground::current_dir(lookup.program.pid),
         })
         .collect();
     let mut found = Found::default();
@@ -234,8 +233,7 @@ fn look_up(lookups: &[Lookup]) -> Found {
     for (ix, process) in processes.iter().enumerate() {
         let Lookup {
             agent,
-            pid,
-            started,
+            program,
             exe,
             home,
             session,
@@ -244,8 +242,9 @@ fn look_up(lookups: &[Lookup]) -> Found {
         let Some(cwd) = &process.cwd else {
             continue;
         };
-        // The process may have ended, and its ID gone to another, since.
-        if foreground::start_time(*pid) != Some(*started) {
+        // The process may have ended, and its ID gone to another, or become
+        // another program since.
+        if !program.is_current() {
             continue;
         }
         match agent {
@@ -259,7 +258,7 @@ fn look_up(lookups: &[Lookup]) -> Found {
             }
             Agent::Codex => {
                 let Some(home) = home else { continue };
-                let open: Vec<PathBuf> = foreground::process_tree(*pid, 16)
+                let open: Vec<PathBuf> = foreground::process_tree(program.pid, 16)
                     .into_iter()
                     .flat_map(foreground::open_paths)
                     .collect();
@@ -270,7 +269,8 @@ fn look_up(lookups: &[Lookup]) -> Found {
                             && p.lookup.agent == Agent::Codex
                             && p.cwd.as_ref().is_none_or(|dir| dir == cwd)
                     });
-                if let Some(id) = agents::codex_session(home, cwd, *started, &open, allow_fallback)
+                if let Some(id) =
+                    agents::codex_session(home, cwd, program.started, &open, allow_fallback)
                 {
                     found.sessions.push((ix, id));
                 }
@@ -285,7 +285,7 @@ fn look_up(lookups: &[Lookup]) -> Found {
                 ) {
                     continue;
                 }
-                if let Some(id) = agents::opencode_session(exe, cwd, *started) {
+                if let Some(id) = agents::opencode_session(exe, cwd, program.started) {
                     found.sessions.push((ix, id));
                 }
             }
@@ -295,7 +295,7 @@ fn look_up(lookups: &[Lookup]) -> Found {
         let since = members
             .iter()
             .filter_map(|&ix| lookups.get(ix))
-            .map(|lookup| lookup.started)
+            .map(|lookup| lookup.program.started)
             .min()
             .unwrap_or_else(SystemTime::now);
         let files = agents::claude_project_dir(&home, &cwd)

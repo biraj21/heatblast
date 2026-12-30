@@ -826,7 +826,7 @@ impl TerminalView {
     }
 
     /// Looks at what's in the foreground again. A program seen before costs
-    /// two system calls; a new one is read and classed once. Returns whether
+    /// three system calls; a new one is read and classed once. Returns whether
     /// it changed, and draws the view again then: what runs shows in it,
     /// such as the find bar's note for an agent.
     pub fn poll_foreground(&mut self, cx: &mut Context<Self>) -> bool {
@@ -844,8 +844,8 @@ impl TerminalView {
             if let Some(group) = foreground::foreground_group(file).filter(|g| g != shell) {
                 // Never clone a long argv or environment for an unchanged job.
                 if let Some(known) = &self.foreground
-                    && known.process.pid == group
-                    && foreground::start_time(group) == Some(known.process.started)
+                    && known.process.id.pid == group
+                    && known.process.id.is_current()
                 {
                     return false;
                 }
@@ -858,7 +858,7 @@ impl TerminalView {
                     .map(|running| {
                         running.with_process(
                             |name| process.env_or_ours(name),
-                            || foreground::current_dir(process.pid),
+                            || foreground::current_dir(process.id.pid),
                         )
                     });
                     self.foreground = Some(Foreground { process, running });
@@ -875,14 +875,13 @@ impl TerminalView {
     }
 
     /// Records the session an agent is in, found from its files, if it's
-    /// still the same process.
-    pub fn set_session(&mut self, pid: i32, started: std::time::SystemTime, id: String) {
+    /// still the same program.
+    pub fn set_session(&mut self, program: foreground::ProgramId, id: String) {
         if let Some(Foreground {
             process,
             running: Some(Running::Agent { agent, session, .. }),
         }) = &mut self.foreground
-            && process.pid == pid
-            && process.started == started
+            && process.id == program
             && agent.valid_session(&id)
         {
             *session = Some(id);

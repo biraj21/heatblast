@@ -122,6 +122,18 @@ const facts = {
           <Image src={screenshot} alt={alt} loading="lazy" />
         </button>
       </div>
+      <ul class="points">
+        <li>
+          <strong>Native, in Rust</strong>
+          Drawn on the GPU, with no browser inside. It stays fast while agents
+          flood their terminals.
+        </li>
+        <li>
+          <strong>Works with any CLI agent</strong>
+          Claude Code, Codex, OpenCode or any other. They run in ordinary
+          terminals.
+        </li>
+      </ul>
       <section>
         <h2>Philosophy</h2>
         <p>
@@ -135,6 +147,17 @@ const facts = {
         <p>
           I build it so I can use it every day, not to pile on a thousand
           features.
+        </p>
+        <p>
+          It's written in Rust with{" "}
+          <a href="https://gpui.rs/" target="_blank">
+            GPUI
+          </a>
+          , the UI framework behind{" "}
+          <a href="https://zed.dev/" target="_blank">
+            Zed
+          </a>
+          , because I didn't want to make more Electron slop.
         </p>
         <p>
           It's also here to show off my own product taste. It's not trying to
@@ -403,6 +426,29 @@ const facts = {
 
     .screenshot {
       margin-top: 20px;
+    }
+  }
+
+  .points {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 32px;
+    max-width: 34em;
+    margin: 40px auto 0;
+    padding: 0;
+    list-style: none;
+    text-align: left;
+  }
+
+  .points strong {
+    display: block;
+    margin-bottom: 4px;
+  }
+
+  @media (max-width: 600px) {
+    .points {
+      grid-template-columns: 1fr;
+      gap: 20px;
     }
   }
 

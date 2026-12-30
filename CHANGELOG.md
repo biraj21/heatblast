@@ -5,6 +5,7 @@ What's new in each version, for the people who use Heatblast. The app's update w
 ## 0.3.1
 
 - History has a line between a branch's own commits and the ones its base branch already has, so you can see what's new at a glance.
+- Fixed a bug where a restored terminal could have `-zsh` typed at its prompt instead of the command or agent you were running.
 
 ## 0.3.0
 

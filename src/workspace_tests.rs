@@ -6406,6 +6406,83 @@ async fn what_was_running_is_saved_and_typed_back(cx: &mut TestAppContext) {
     );
 }
 
+/// A wrapper that ends in `exec`, as version managers' are, becomes the
+/// program it starts: the same process, started at the same time, and here
+/// of the same name. A session looked up for the wrapper isn't the new
+/// program's.
+#[cfg(unix)]
+#[gpui::test]
+async fn an_agent_a_wrapper_becomes_is_noticed(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (dir, root) = repo();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    let worktree = load_project_and_saves(&workspace, &root, &mut cx);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(worktree.clone(), window, cx)
+    });
+    cx.dispatch_action(NewTerminal);
+    let terminal = selected_terminals(&workspace, &mut cx).remove(0);
+
+    let script = |folder: &str, text: &str| {
+        let path = dir.path().join(folder).join("claude");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let quoted = |path: &Path| {
+        shlex::try_quote(path.to_str().unwrap())
+            .unwrap()
+            .into_owned()
+    };
+    let agent = script("agent", "#!/bin/sh\nread _\n");
+    let wrapper = script(
+        "wrapper",
+        &format!("#!/bin/sh\nread _\nexec {}\n", quoted(&agent)),
+    );
+    // The program in the foreground, once it's the script at `path`.
+    let runs = |path: &Path, cx: &mut VisualTestContext| {
+        terminal.update(cx, |t, cx| {
+            t.poll_foreground(cx);
+            let process = &t.foreground()?.process;
+            let is_it = process.argv.iter().any(|word| word == path.as_os_str());
+            is_it.then_some(process.id)
+        })
+    };
+    let session = |cx: &mut VisualTestContext| {
+        terminal.read_with(cx, |t, _| {
+            match t.foreground().and_then(|f| f.running.as_ref()) {
+                Some(crate::agents::Running::Agent { session, .. }) => session.clone(),
+                other => panic!("not an agent: {other:?}"),
+            }
+        })
+    };
+
+    wait_for(&mut cx, "the shell's line editor", |cx| {
+        terminal.read_with(cx, |t, _| t.is_ready_for_input())
+    });
+    let line = format!("{}\r", quoted(&wrapper));
+    terminal.read_with(&cx, |t, _| t.type_text(&line));
+    wait_for(&mut cx, "the wrapper", |cx| runs(&wrapper, cx).is_some());
+    let looked_up = runs(&wrapper, &mut cx).unwrap();
+    terminal.read_with(&cx, |t, _| t.type_text("\r"));
+    wait_for(&mut cx, "the agent", |cx| runs(&agent, cx).is_some());
+    let program = runs(&agent, &mut cx).unwrap();
+    assert_eq!(
+        (program.pid, program.started),
+        (looked_up.pid, looked_up.started)
+    );
+
+    // The wrapper's lookup ends late, then the agent's own.
+    let id = "4f1e2d3c-1111-2222-3333-444455556666";
+    terminal.update(&mut cx, |t, _| t.set_session(looked_up, id.into()));
+    assert_eq!(session(&mut cx), None);
+    terminal.update(&mut cx, |t, _| t.set_session(program, id.into()));
+    assert_eq!(session(&mut cx).as_deref(), Some(id));
+    terminal.read_with(&cx, |t, _| t.type_text("\x03"));
+}
+
 /// A process named `claude`, with its own Claude home, gets the transcript
 /// written since it started. The test binary stands in for Claude, linked
 /// as `claude`, since macOS hides its own programs' environment.
@@ -6456,7 +6533,7 @@ async fn an_agents_session_is_found_from_its_files(cx: &mut TestAppContext) {
 
     // Its transcript, written after it started, in its project folder.
     let cwd = terminal
-        .read_with(&cx, |t, _| t.foreground().map(|f| f.process.pid))
+        .read_with(&cx, |t, _| t.foreground().map(|f| f.process.id.pid))
         .and_then(crate::terminal::foreground::current_dir)
         .unwrap();
     let project = crate::agents::claude_project_dir(&home, &cwd).unwrap();

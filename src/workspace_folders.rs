@@ -20,7 +20,7 @@ use gpui_component::select::{Select, SelectState};
 use gpui_component::{Disableable as _, Sizable as _};
 
 use super::{
-    Job, Modal, Notice, Origin, Project, ProjectState, Workspace, Worktree, button,
+    Job, Modal, Notice, Project, ProjectKind, ProjectState, Workspace, Worktree, button,
     outlined_button, plural, row_details, scm_panel, scrolling, sticky, worktree_details,
 };
 use crate::config::FolderConfig;
@@ -79,19 +79,10 @@ fn each_once<'a>(owners: impl Iterator<Item = &'a str>) -> Vec<String> {
     list
 }
 
-/// A folder as `load_project` gives a repository, without asking Git.
-pub(super) fn load(folder: &Path, origin: Origin) -> anyhow::Result<ProjectState> {
-    if !folder.is_dir() {
-        anyhow::bail!("{} no longer exists", crate::paths::display(folder));
-    }
-    Ok(ProjectState {
-        base: None,
-        base_commit: None,
-        git_dir: None,
-        origin,
-        worktrees: vec![entry(folder)],
-        bases: HashMap::new(),
-    })
+/// Reads a folder, as `load_project` does a repository, without asking Git.
+pub(super) fn load(folder: &Path) -> ProjectState {
+    let gone = || anyhow::anyhow!("{} no longer exists", crate::paths::display(folder));
+    ProjectState::Folder(folder.is_dir().then_some(()).ok_or_else(gone))
 }
 
 /// Whether two owners are one: GitHub ignores case.
@@ -102,7 +93,8 @@ fn same_owner(a: Option<&str>, b: Option<&str>) -> bool {
     }
 }
 
-fn entry(folder: &Path) -> WorktreeEntry {
+/// A folder as the one worktree in its project.
+pub(super) fn entry(folder: &Path) -> WorktreeEntry {
     WorktreeEntry {
         path: folder.to_path_buf(),
         branch: None,
@@ -117,7 +109,9 @@ fn entry(folder: &Path) -> WorktreeEntry {
 impl Project {
     pub(super) fn folder(config: &FolderConfig) -> Self {
         Self {
-            is_folder: true,
+            kind: ProjectKind::Folder {
+                owner: config.owner.clone(),
+            },
             worktrees: vec![Worktree {
                 entry: entry(&config.path),
                 base: git::WorktreeBase::default(),
@@ -125,7 +119,7 @@ impl Project {
                 gone: false,
             }],
             loaded: true,
-            ..Self::new(config.path.clone(), true, config.owner.clone())
+            ..Self::new(config.path.clone(), true, None)
         }
     }
 }
@@ -141,13 +135,13 @@ impl AddFolder {
 
 impl Workspace {
     pub(super) fn is_folder(&self, path: &Path) -> bool {
-        self.project(path).is_some_and(|project| project.is_folder)
+        self.project(path).is_some_and(Project::is_folder)
     }
 
     /// The folder selected, if it's one and not a worktree.
     pub(super) fn selected_folder(&self) -> Option<&Project> {
         let project = self.project(self.selected.as_deref()?)?;
-        project.is_folder.then_some(project)
+        project.is_folder().then_some(project)
     }
 
     /// Whether a folder is selected, where there's no Git to do what was
@@ -172,7 +166,7 @@ impl Workspace {
         changed: &HashMap<PathBuf, Vec<PathBuf>>,
         cx: &mut Context<Self>,
     ) {
-        for project in self.projects.iter().filter(|project| project.is_folder) {
+        for project in self.projects.iter().filter(|project| project.is_folder()) {
             let session = self.sessions.get(&project.root);
             let Some((tree, _)) = session.and_then(|session| session.tree.as_ref()) else {
                 continue;
@@ -211,7 +205,7 @@ impl Workspace {
         let folders = self.config.folders.iter().map(|f| &f.path);
         let others: HashSet<PathBuf> = others.chain(folders).cloned().collect();
         let mut projects = self.projects.iter_mut();
-        let Some(project) = projects.find(|p| p.root == root && !p.is_folder) else {
+        let Some(project) = projects.find(|p| p.root == root && !p.is_folder()) else {
             return;
         };
         let is_there = |w: &Worktree| w.is_live() && w.entry.path.join(".git").exists();
@@ -225,7 +219,7 @@ impl Workspace {
             .filter(|path| others.contains(path))
             .collect();
         for project in &mut self.projects {
-            if project.root != root && !project.is_folder {
+            if project.root != root && !project.is_folder() {
                 let is_taken = |w: &Worktree| taken.contains(&w.entry.path);
                 project.worktrees.retain(|w| !is_taken(w));
             }
@@ -240,7 +234,7 @@ impl Workspace {
                 project.starred.insert(path.clone());
             }
             self.config.folders.retain(|f| f.path != path);
-            self.projects.retain(|p| !p.is_folder || p.root != path);
+            self.projects.retain(|p| !p.is_folder() || p.root != path);
             self.queue.cancel(&Job::Project(path));
         }
         // The folder was in sight, so what it is now should be.
@@ -253,7 +247,7 @@ impl Workspace {
     /// the worktrees again puts it back if not.
     pub(super) fn make_way_for_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
         let mut changed = Vec::new();
-        for project in self.projects.iter_mut().filter(|p| !p.is_folder) {
+        for project in self.projects.iter_mut().filter(|p| !p.is_folder()) {
             let before = project.worktrees.len();
             project.worktrees.retain(|w| w.entry.path != folder);
             if project.worktrees.len() != before {
@@ -285,7 +279,7 @@ impl Workspace {
             if !self.can_be_saved(&folder, cx) {
                 continue;
             }
-            if self.project(&folder).is_none_or(|p| p.is_folder) {
+            if self.project(&folder).is_none_or(Project::is_folder) {
                 break folder;
             }
             self.show_error(format!(
@@ -451,8 +445,9 @@ impl Workspace {
             return;
         };
         config.owner.clone_from(&owner);
-        if let Some(project) = self.projects.iter_mut().find(|p| p.root == folder) {
-            project.origin.owner = owner;
+        let listed = self.projects.iter_mut().find(|p| p.root == folder);
+        if let Some(ProjectKind::Folder { owner: listed }) = listed.map(|p| &mut p.kind) {
+            *listed = owner;
         }
         self.save_config(cx);
         cx.notify();
@@ -561,7 +556,7 @@ impl Workspace {
         type Do = fn(&mut Workspace, PathBuf, &mut Window, &mut Context<Workspace>);
         let workspace = cx.entity().downgrade();
         let path = project.root.clone();
-        let owner = project.origin.owner.clone();
+        let owner = project.owner().map(str::to_string);
         let owners = self.owners();
         let star = if self.is_starred(project, &path) {
             "Unstar Folder"

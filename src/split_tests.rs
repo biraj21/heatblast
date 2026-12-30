@@ -479,7 +479,7 @@ async fn a_click_in_a_pane_gives_it_the_keyboard(cx: &mut TestAppContext) {
     let workspace = t.workspace.clone();
     let worktree = t.worktree.clone();
     wait_for(&mut t.cx, "the diff", |cx| {
-        workspace.read_with(cx, |w, _| w.sessions[&worktree].local.loaded)
+        workspace.read_with(cx, |w, _| w.sessions[&worktree].local.load != Load::Never)
     });
     let (left, right) = (t.bounds("pane-Left"), t.bounds("pane-Right"));
     t.click(left.center());

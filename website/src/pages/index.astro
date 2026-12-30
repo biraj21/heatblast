@@ -4,7 +4,11 @@ import ChevronDown from "@lucide/astro/icons/chevron-down";
 import logo from "../../../assets/logo/heatblast-logo.png";
 import screenshot from "../../../docs/heatblast-ss.jpeg";
 
-const title = "Heatblast";
+const name = "Heatblast";
+// What search results and shared links show. The page itself has the tagline.
+const title = "Heatblast: a dev environment for Git worktrees and AI agents";
+const description =
+  "One window for all your projects, Git worktrees and coding agents such as Claude Code. Terminals, diffs and a small editor. Free and open source, for Mac.";
 const tagline = "A 🔥 dev environment for modern software engineering.";
 const repo = "https://github.com/biraj21/heatblast";
 // Every release has a file of this name, so the link never changes.
@@ -15,6 +19,34 @@ const alt =
 
 const icon = await getImage({ src: logo, width: 96, format: "png" });
 const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
+const image = new URL(preview.src, Astro.site);
+
+// The same facts, for search engines.
+const facts = {
+  "@context": "https://schema.org",
+  "@graph": [
+    { "@type": "WebSite", name, url: Astro.site },
+    {
+      "@type": "SoftwareApplication",
+      name,
+      description,
+      url: Astro.site,
+      image,
+      applicationCategory: "DeveloperApplication",
+      operatingSystem: "macOS 12 or later, on Apple silicon",
+      downloadUrl: download,
+      license: `${repo}/blob/main/LICENSE`,
+      sameAs: repo,
+      offers: { "@type": "Offer", price: 0, priceCurrency: "USD" },
+      author: {
+        "@type": "Person",
+        name: "Biraj",
+        url: "https://biraj.wtf",
+        sameAs: ["https://github.com/biraj21", "https://x.com/biraj21_"],
+      },
+    },
+  ],
+};
 ---
 
 <!doctype html>
@@ -22,22 +54,31 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>{title}: {tagline}</title>
-    <meta name="description" content={tagline} />
+    <title>{title}</title>
+    <meta name="description" content={description} />
     <meta name="theme-color" content="#15161a" />
     <link rel="icon" type="image/png" href={icon.src} />
     <link rel="canonical" href={Astro.site} />
     <meta property="og:type" content="website" />
+    <meta property="og:site_name" content={name} />
     <meta property="og:url" content={Astro.site} />
     <meta property="og:title" content={title} />
-    <meta property="og:description" content={tagline} />
-    <meta property="og:image" content={new URL(preview.src, Astro.site)} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={image} />
+    <meta property="og:image:width" content={preview.attributes.width} />
+    <meta property="og:image:height" content={preview.attributes.height} />
+    <meta property="og:image:alt" content={alt} />
     <meta name="twitter:card" content="summary_large_image" />
+    <script
+      is:inline
+      type="application/ld+json"
+      set:html={JSON.stringify(facts)}
+    />
   </head>
   <body>
     <main>
       <Image src={logo} alt="" width={80} densities={[1, 2]} loading="eager" />
-      <h1>{title}</h1>
+      <h1>{name}</h1>
       <p class="tagline">{tagline}</p>
       <p>
         One window for all your projects, Git worktrees and parallel coding
@@ -46,10 +87,15 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
       <nav>
         <button class="button download" popovertarget="downloads">
           Download
+          <span id="version"></span>
           <ChevronDown size={18} />
         </button>
         <div id="downloads" popover>
           <a href={download}>Mac (Apple silicon)</a>
+          <a href={`${repo}#build-it-from-source`} target="_blank">
+            Linux and Windows
+            <small>from source, untested</small>
+          </a>
         </div>
         <a class="button secondary" href={repo} target="_blank">
           <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
@@ -61,14 +107,14 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
           GitHub
         </a>
       </nav>
-      <p class="note">Free and open source. Needs a Mac with Apple silicon.</p>
+      <p class="note">Free and open source, under the MIT license.</p>
       <button class="screenshot" popovertarget="full" title="Enlarge">
         <Image
           src={screenshot}
           alt={alt}
           widths={[640, 1100, 1600]}
           sizes="(max-width: 1000px) calc(100vw - 48px), 1000px"
-          loading="eager"
+          priority
         />
       </button>
       <div id="full" popover>
@@ -101,7 +147,28 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
       <a href="https://biraj.wtf" target="_blank">
         Biraj
       </a>
+      . I also built{" "}
+      <a href="https://shellular.dev" target="_blank">
+        Shellular
+      </a>
+      .
     </footer>
+    <script>
+      // The latest release's version, asked for once per tab, as a release
+      // doesn't rebuild the site. If GitHub doesn't answer, it isn't shown.
+      let version = sessionStorage.getItem("version");
+      if (!version) {
+        const response = await fetch(
+          "https://api.github.com/repos/biraj21/heatblast/releases/latest",
+        ).catch(() => null);
+        if (response?.ok) {
+          const release: { tag_name: string } = await response.json();
+          version = release.tag_name.replace(/^v/, "");
+          sessionStorage.setItem("version", version);
+        }
+      }
+      document.querySelector("#version")!.textContent = version;
+    </script>
   </body>
 </html>
 
@@ -197,6 +264,14 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
     anchor-name: --download;
   }
 
+  #version {
+    font-weight: 400;
+  }
+
+  #version:empty {
+    display: none;
+  }
+
   /* Under the button. A browser that can't do that shows it mid-screen. */
   #downloads {
     position-anchor: --download;
@@ -217,6 +292,7 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
 
   #downloads a {
     display: block;
+    text-align: left;
     padding: 9px 14px;
     border-radius: 6px;
     text-decoration: none;
@@ -224,6 +300,11 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
 
   #downloads a:hover {
     background: #2f333d;
+  }
+
+  #downloads small {
+    display: block;
+    color: var(--muted);
   }
 
   .secondary {
@@ -296,6 +377,33 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
 
   :root:has(#full:popover-open) {
     overflow: hidden;
+  }
+
+  /* Phones: both buttons in one row, and the screenshot in view. */
+  @media (max-width: 480px) {
+    main {
+      padding-top: 16px;
+    }
+
+    main > img {
+      width: 64px;
+      height: auto;
+    }
+
+    nav {
+      gap: 8px;
+      margin-top: 18px;
+    }
+
+    .button {
+      gap: 6px;
+      padding-inline: clamp(10px, 3.2vw, 18px);
+      font-size: 16px;
+    }
+
+    .screenshot {
+      margin-top: 20px;
+    }
   }
 
   section {

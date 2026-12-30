@@ -3854,32 +3854,236 @@ pub struct Commit {
     pub subject: String,
 }
 
-/// Up to `count` commits of the history that ends at `start`, newest first,
+/// Up to `count` commits of the history that ends at `starts`, newest first,
 /// after leaving out the `skip` newest; and whether older ones are left.
-/// Every page comes from the same `start`, so a commit made between two
+/// Every page comes from the same `starts`, so a commit made between two
 /// pages doesn't shift the second.
-pub fn log(worktree: &Path, start: &str, skip: usize, count: usize) -> Result<(Vec<Commit>, bool)> {
+pub fn log(
+    worktree: &Path,
+    starts: &[impl AsRef<str>],
+    skip: usize,
+    count: usize,
+) -> Result<(Vec<Commit>, bool)> {
     let skip = format!("--skip={skip}");
     // One more than asked for says whether there are more.
     let max = format!("--max-count={}", count + 1);
-    let output = run(
-        worktree,
-        &[
-            "log",
-            "--no-color",
-            "--no-show-signature",
-            // Fields can't hold a NUL, and `%s` is one line.
-            "--format=%H%x00%h%x00%aN%x00%at%x00%s",
-            &skip,
-            &max,
-            start,
-            "--",
-        ],
-    )?;
-    let mut commits: Vec<Commit> = output.lines().filter_map(parse_commit).collect();
+    let mut commits = log_of(worktree, &[&skip, &max], starts)?;
     let more = commits.len() > count;
     commits.truncate(count);
     Ok((commits, more))
+}
+
+/// Just the commits `ids` names, in its order.
+pub fn read_commits(worktree: &Path, ids: &[String]) -> Result<Vec<Commit>> {
+    log_of(worktree, &["--no-walk=unsorted"], ids)
+}
+
+fn log_of(worktree: &Path, options: &[&str], revs: &[impl AsRef<str>]) -> Result<Vec<Commit>> {
+    // Git would take none to mean HEAD.
+    if revs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec![
+        "log",
+        "--no-color",
+        "--no-show-signature",
+        // Fields can't hold a NUL, and `%s` is one line.
+        "--format=%H%x00%h%x00%aN%x00%at%x00%s",
+    ];
+    args.extend(options);
+    // There can be more than fit in a command line.
+    args.push("--stdin");
+    let mut input = String::new();
+    for rev in revs {
+        input.push_str(rev.as_ref());
+        input.push('\n');
+    }
+    let output = check(
+        output_with_input(worktree, &args, input.into_bytes())?,
+        &args,
+    )?;
+    let output = String::from_utf8_lossy(&output);
+    Ok(output.lines().filter_map(parse_commit).collect())
+}
+
+/// A history told apart by whether a base has its commits too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Divided {
+    /// The commits the base doesn't have, newest first.
+    pub new: Vec<String>,
+    /// The commits the rest of the history is read from. There are several
+    /// when the base was merged in, and none when the two share nothing.
+    pub older: Vec<String>,
+}
+
+/// Tells the history of the commit `head` apart by what the commit `base`
+/// has. None if they split too far back to look for: over 64,000 commits,
+/// counting both histories.
+///
+/// Not `git log base..head`, which trusts commit dates: after a few commits
+/// dated before their own parents, it lists commits `base` has too. So this
+/// lists both histories and follows the parents itself, reading further back
+/// until they meet.
+pub fn divide(worktree: &Path, head: &str, base: &str) -> Result<Option<Divided>> {
+    if head == base {
+        return Ok(Some(Divided {
+            new: Vec::new(),
+            older: vec![head.to_string()],
+        }));
+    }
+    for count in [1_000, 8_000, 64_000] {
+        let max = format!("--max-count={count}");
+        let listed = run(worktree, &["rev-list", "--parents", &max, head, base, "--"])?;
+        let all = listed.lines().count() < count;
+        if let Some(divided) = divide_listed(&listed, all, head, base) {
+            return Ok(Some(divided));
+        }
+    }
+    Ok(None)
+}
+
+/// [`divide`], from the newest commits of both histories, each line a commit
+/// and its parents. None if that isn't far enough back, unless it's `all`.
+fn divide_listed(listed: &str, all: bool, head: &str, base: &str) -> Option<Divided> {
+    const HEAD: u64 = 1;
+    const BASE: u64 = 2;
+    let graph = Graph::new(listed);
+    let marks = graph.spread(&[(graph.find(head)?, HEAD), (graph.find(base)?, BASE)]);
+    let is_new = |ix: usize| marks[ix] == HEAD;
+    let new: Vec<usize> = (0..graph.listed).filter(|&ix| is_new(ix)).collect();
+    if !all && !new.is_empty() {
+        // What's further back must be in both histories, and must not lead to
+        // a commit that looks new: with wrong dates, a commit can be listed
+        // long before one made on it. It can't if it's an ancestor of the
+        // first new commits, the ones made on none of the others.
+        let unread = graph.listed..graph.ids.len();
+        if unread.clone().any(|ix| marks[ix] != HEAD | BASE) {
+            return None;
+        }
+        let first: Vec<_> = new
+            .iter()
+            .filter(|&&ix| !graph.parents(ix).iter().any(|&p| is_new(p)))
+            .collect();
+        for some in first.chunks(64) {
+            let tips: Vec<_> = some.iter().zip(0..).map(|(&&ix, n)| (ix, 1 << n)).collect();
+            let every = tips.iter().fold(0, |every, (_, mark)| every | mark);
+            let below = graph.spread(&tips);
+            if unread.clone().any(|ix| below[ix] != every) {
+                return None;
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut older: Vec<String> = new
+        .iter()
+        .flat_map(|&ix| graph.parents(ix))
+        .filter(|&&ix| !is_new(ix) && seen.insert(ix))
+        .map(|&ix| graph.ids[ix].to_string())
+        .collect();
+    if new.is_empty() {
+        older.push(head.to_string());
+    }
+    Some(Divided {
+        new: new.iter().map(|&ix| graph.ids[ix].to_string()).collect(),
+        older,
+    })
+}
+
+/// Commits and their parents, as `rev-list --parents` lists them.
+struct Graph<'a> {
+    /// The commits listed, in order, then their parents that aren't.
+    ids: Vec<&'a str>,
+    listed: usize,
+    by_id: HashMap<&'a str, usize>,
+    /// Every commit's parents, one commit's after another's.
+    parents: Vec<usize>,
+    /// Where each listed commit's parents end in `parents`.
+    ends: Vec<usize>,
+    /// Every commit, each before its parents. They're listed that way too,
+    /// but for the ones with wrong dates.
+    order: Vec<usize>,
+}
+
+impl<'a> Graph<'a> {
+    fn new(listed: &'a str) -> Self {
+        let mut ids: Vec<&str> = listed
+            .lines()
+            .filter_map(|line| line.split(' ').next())
+            .collect();
+        let mut by_id: HashMap<&str, usize> = ids.iter().copied().zip(0..).collect();
+        let count = ids.len();
+        let (mut parents, mut ends) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        for line in listed.lines() {
+            for id in line.split(' ').skip(1) {
+                parents.push(*by_id.entry(id).or_insert_with(|| {
+                    ids.push(id);
+                    ids.len() - 1
+                }));
+            }
+            ends.push(parents.len());
+        }
+        let mut graph = Self {
+            ids,
+            listed: count,
+            by_id,
+            parents,
+            ends,
+            order: Vec::new(),
+        };
+        graph.order = graph.children_first();
+        graph
+    }
+
+    fn children_first(&self) -> Vec<usize> {
+        // How many of each commit's children are still to come.
+        let mut children = vec![0; self.ids.len()];
+        for &parent in &self.parents {
+            children[parent] += 1;
+        }
+        let mut order: Vec<usize> = (0..children.len())
+            .filter(|&ix| children[ix] == 0)
+            .collect();
+        let mut next = 0;
+        while let Some(&ix) = order.get(next) {
+            next += 1;
+            for &parent in self.parents(ix) {
+                children[parent] -= 1;
+                if children[parent] == 0 {
+                    order.push(parent);
+                }
+            }
+        }
+        order
+    }
+
+    fn find(&self, id: &str) -> Option<usize> {
+        self.by_id.get(id).copied()
+    }
+
+    /// None, for a commit that isn't listed itself.
+    fn parents(&self, ix: usize) -> &[usize] {
+        let Some(&end) = self.ends.get(ix) else {
+            return &[];
+        };
+        let start = ix.checked_sub(1).map_or(0, |before| self.ends[before]);
+        &self.parents[start..end]
+    }
+
+    /// Puts each tip's mark on it and all its ancestors, as far as they're
+    /// known, and gives every commit's marks.
+    fn spread(&self, tips: &[(usize, u64)]) -> Vec<u64> {
+        let mut marks = vec![0; self.ids.len()];
+        for (ix, mark) in tips {
+            marks[*ix] |= mark;
+        }
+        for &ix in &self.order {
+            let mark = marks[ix];
+            for &parent in self.parents(ix) {
+                marks[parent] |= mark;
+            }
+        }
+        marks
+    }
 }
 
 fn parse_commit(line: &str) -> Option<Commit> {
@@ -5378,7 +5582,7 @@ pub mod tests {
             ],
         );
         let start = resolve(&repo, "HEAD").unwrap();
-        let (first, more) = log(&repo, &start, 0, 10).unwrap();
+        let (first, more) = log(&repo, &[&start], 0, 10).unwrap();
         assert!(more);
         assert_eq!(first.len(), 10);
         assert_eq!(first[0].subject, "日本語 \"quoted\" | last");
@@ -5391,16 +5595,179 @@ pub mod tests {
         // A commit lands between pages; the next page carries on where the
         // first stopped.
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "meanwhile"]);
-        let (second, more) = log(&repo, &start, 10, 10).unwrap();
+        let (second, more) = log(&repo, &[&start], 10, 10).unwrap();
         assert!(more);
         assert_eq!(second[0].subject, "commit 15");
-        let (third, more) = log(&repo, &start, 20, 10).unwrap();
+        let (third, more) = log(&repo, &[&start], 20, 10).unwrap();
         assert!(!more);
         let subjects: Vec<_> = third.iter().map(|c| c.subject.as_str()).collect();
         assert_eq!(
             subjects,
             ["commit 5", "commit 4", "commit 3", "commit 2", "first"]
         );
+    }
+
+    /// With commits made on `main` after `feat` left it, but dated before.
+    #[test]
+    fn a_history_is_divided_right_whatever_the_dates_say() {
+        let (_dir, repo) = repo();
+        let commit = |subject: &str, time: u32| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(["commit", "-q", "--allow-empty", "-m", subject])
+                .env("GIT_COMMITTER_DATE", format!("{time} +0000"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            resolve(&repo, "HEAD").unwrap()
+        };
+        let shared = commit("shared", 1_900_000_000);
+        git(&repo, &["switch", "-qc", "feat"]);
+        let feat = commit("feat", 1_900_000_100);
+        git(&repo, &["switch", "-q", "main"]);
+        let mut main = String::new();
+        for n in 0..7 {
+            main = commit("main", 1_600_000_000 + n);
+        }
+        // Git alone gets this wrong, which is why `divide` doesn't ask it.
+        let git_says = run(&repo, &["rev-list", "main..feat"]).unwrap();
+        assert!(git_says.contains(&shared), "{git_says}");
+        let divided = divide(&repo, &feat, &main).unwrap().unwrap();
+        assert_eq!(
+            (divided.new, divided.older),
+            (vec![feat.clone()], vec![shared.clone()])
+        );
+
+        // With main merged in, where leaving out the merge base fails too.
+        git(&repo, &["switch", "-q", "feat"]);
+        git(&repo, &["merge", "-q", "--no-ff", "-m", "merge", "main"]);
+        let merge = resolve(&repo, "HEAD").unwrap();
+        let divided = divide(&repo, &merge, &main).unwrap().unwrap();
+        assert_eq!(divided.new, [merge, feat]);
+        assert_eq!(
+            divided.older.iter().collect::<HashSet<_>>(),
+            HashSet::from([&main, &shared])
+        );
+    }
+
+    #[test]
+    fn dividing_reads_on_until_the_histories_meet() {
+        // Newest first: `new` commits of head's, then what both have.
+        let listed = |new: usize, shared: usize| -> String {
+            (0..new + shared)
+                .map(|n| format!("c{n} c{}\n", n + 1))
+                .collect()
+        };
+        assert_eq!(divide_listed(&listed(9, 0), false, "c0", "c0"), {
+            let older = vec!["c0".to_string()];
+            Some(Divided { new: vec![], older })
+        });
+        // The base is listed, but main has a commit that leads elsewhere.
+        let apart = format!("{}m x\n", listed(9, 0));
+        assert_eq!(divide_listed(&apart, false, "c0", "m"), None);
+        let divided = divide_listed(&listed(9, 1), false, "c0", "c9").unwrap();
+        assert_eq!((divided.new.len(), divided.older), (9, vec!["c9".into()]));
+        // Behind its base: nothing new, and it goes on from head itself.
+        let divided = divide_listed(&listed(9, 1), false, "c5", "c0").unwrap();
+        assert_eq!((divided.new.len(), divided.older), (0, vec!["c5".into()]));
+
+        // main was merged in, and its commit `late`, made on `shared`, is
+        // dated so long ago that it's not listed yet: `shared` isn't new.
+        let mut listed = "merge feat main\nfeat shared\nmain late\nshared c0\n".to_string();
+        listed.extend((0..2_000).map(|n| format!("c{n} c{}\n", n + 1)));
+        assert_eq!(divide_listed(&listed, false, "merge", "main"), None);
+        listed.push_str("late shared\n");
+        let divided = divide_listed(&listed, false, "merge", "main").unwrap();
+        assert_eq!(divided.new, ["merge", "feat"]);
+        assert_eq!(divided.older, ["main", "shared"]);
+    }
+
+    /// Every parent dated after the commit made on it: once a scan of the
+    /// whole list per commit, which would make this test very slow.
+    #[test]
+    fn a_history_listed_backwards_is_divided_in_one_pass() {
+        let count = 50_000;
+        let mut listed = "c0\n".to_string();
+        listed.extend((1..count).map(|n| format!("c{n} c{}\n", n - 1)));
+        let head = format!("c{}", count - 1);
+        let divided = divide_listed(&listed, true, &head, "c0").unwrap();
+        assert_eq!(divided.new.len(), count - 1);
+        assert_eq!(divided.older, ["c0"]);
+    }
+
+    /// Made-up histories with made-up dates, listed as Git does and cut off
+    /// anywhere: the answer is right, or there's none yet.
+    #[test]
+    fn a_history_cut_off_anywhere_is_never_divided_wrong() {
+        let mut state = 1u64;
+        let mut random = |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % below
+        };
+        let mut answered = 0;
+        for round in 0..400 {
+            // Commit n's parents come before it. Some dates are wrong.
+            let count = 30;
+            let parents: Vec<Vec<usize>> = (0..count)
+                .map(|n| {
+                    let some = if n == 0 { 0 } else { 1 + random(5) / 4 };
+                    let set: HashSet<_> = (0..some).map(|_| n - 1 - random(n.min(4))).collect();
+                    set.into_iter().collect()
+                })
+                .collect();
+            let wrong = 2 + round % 10;
+            let dates: Vec<usize> = (0..count)
+                .map(|n| if random(wrong) == 0 { random(count) } else { n })
+                .collect();
+            let (head, base) = (count - 1, count - 2 - random(8));
+            let history = |tips: &[usize]| {
+                let mut waiting = tips.to_vec();
+                let (mut seen, mut listed) = (HashSet::new(), Vec::new());
+                while let Some(at) = (0..waiting.len()).max_by_key(|&i| dates[waiting[i]]) {
+                    let n = waiting.swap_remove(at);
+                    if seen.insert(n) {
+                        listed.push(n);
+                        waiting.extend(&parents[n]);
+                    }
+                }
+                listed
+            };
+            let theirs: HashSet<_> = history(&[base]).into_iter().collect();
+            let listed = history(&[head, base]);
+            let lines: Vec<String> = listed
+                .iter()
+                .map(|&n| {
+                    let ids = std::iter::once(&n).chain(&parents[n]);
+                    ids.map(|n| format!("c{n}")).collect::<Vec<_>>().join(" ") + "\n"
+                })
+                .collect();
+            let right: Vec<_> = listed
+                .iter()
+                .filter(|n| !theirs.contains(n))
+                .map(|n| format!("c{n}"))
+                .collect();
+            let (head, base) = (format!("c{head}"), format!("c{base}"));
+            for cut in 0..=lines.len() {
+                let all = cut == lines.len();
+                let divided = divide_listed(&lines[..cut].concat(), all, &head, &base);
+                assert!(divided.is_some() || !all);
+                if let Some(divided) = divided {
+                    assert_eq!(divided.new, right, "round {round}, cut at {cut}");
+                    answered += usize::from(!all);
+                }
+            }
+        }
+        assert!(answered > 1_000, "it hardly ever stops early: {answered}");
     }
 
     #[test]

@@ -3,6 +3,9 @@
 One page, built with [Astro](https://astro.build). The logo and the screenshot
 come from the repo's `assets` and `docs`, so there are no copies here.
 
+`public/llms.txt` tells AI assistants what Heatblast is. Change it when the app
+gains or loses something it lists.
+
 ```sh
 pnpm install
 pnpm dev     # http://localhost:4321

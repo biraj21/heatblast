@@ -49,7 +49,8 @@ jobs:
       # Nothing is released untested. If nothing CI looks at has changed since
       # it last passed, that's enough. If not, the tests run here, as in ci.yml:
       # in this job rather than one before it, so there's only one wait for a Mac.
-      # The paths are the ones in ci.yml.
+      # The paths are the ones in ci.yml. Heatblast's own version doesn't count,
+      # as scripts/release.py has just changed it.
       - name: See if CI passed for this code
         id: ci
         env:
@@ -59,7 +60,7 @@ jobs:
             --status success --limit 1 --json headSha --jq '.[0].headSha // ""') || last=
           passed=false
           if [[ -n $last ]] && git fetch --quiet --depth 1 origin "$last" &&
-            git diff --quiet "$last" HEAD -- src assets vendor 'Cargo.*' .cargo clippy.toml .github/workflows/ci.yml; then
+            git diff --quiet -I'^version = "[0-9.]+"$' "$last" HEAD -- src assets vendor 'Cargo.*' .cargo clippy.toml .github/workflows/ci.yml; then
             passed=true
           fi
           echo "CI last passed at ${last:-no commit}. The same code: $passed"

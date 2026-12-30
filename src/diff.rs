@@ -767,21 +767,30 @@ fn parse_with(output: &str, expanded: &HashSet<PathBuf>, limits: Limits) -> Vec<
     parser.files
 }
 
+/// Where a [`Parser`] is in `git diff` output.
+#[derive(Clone, Copy)]
+enum At {
+    /// Before the first file, or in a section that isn't a two-sided diff (a
+    /// conflict's combined diff): skipped to the next `diff --git`.
+    Skipped,
+    /// Before a file's first hunk: only there are lines like `+++` headers.
+    Headers {
+        /// The file is the second half of a type change (a file that became
+        /// a symlink, say), which Git shows as a deletion and then an
+        /// addition of the same path; the two are read as one change.
+        type_change: bool,
+    },
+    Hunk {
+        keep: bool,
+    },
+}
+
 /// Reads `git diff` output a line at a time, keeping what [`Limits`] allow.
 pub(crate) struct Parser<'a> {
     pub(crate) files: Vec<FileDiff>,
     old_line: u32,
     new_line: u32,
-    /// Header lines like `+++` only count as headers before the first hunk.
-    in_hunk: bool,
-    keep_hunk: bool,
-    /// The current file is the second half of a type change (a file that
-    /// became a symlink, say), which Git shows as a deletion and then an
-    /// addition of the same path; the two are read as one change.
-    type_change: bool,
-    /// In a section that isn't a two-sided diff (a conflict's combined
-    /// diff), skipped to the next `diff --git`.
-    skipping: bool,
+    at: At,
     /// Lines and bytes kept so far, in all files.
     kept: usize,
     kept_bytes: usize,
@@ -803,10 +812,7 @@ impl<'a> Parser<'a> {
             files: Vec::new(),
             old_line: 0,
             new_line: 0,
-            in_hunk: false,
-            keep_hunk: false,
-            type_change: false,
-            skipping: false,
+            at: At::Skipped,
             kept: 0,
             kept_bytes: 0,
             kept_shown: 0,
@@ -899,10 +905,7 @@ impl<'a> Parser<'a> {
                 git::path_from_bytes(&path),
                 FileStatus::Modified,
             ));
-            self.in_hunk = false;
-            self.keep_hunk = false;
-            self.type_change = false;
-            self.skipping = false;
+            self.at = At::Headers { type_change: false };
             return;
         }
         // A conflicted file: `diff --cc` in the working tree's diff, a
@@ -912,12 +915,10 @@ impl<'a> Parser<'a> {
             || line.starts_with(b"diff --combined ")
             || line.starts_with(b"* Unmerged path ")
         {
-            self.skipping = true;
-            self.in_hunk = false;
-            self.keep_hunk = false;
+            self.at = At::Skipped;
             return;
         }
-        if self.files.is_empty() || self.skipping {
+        if let At::Skipped = self.at {
             return;
         }
 
@@ -926,9 +927,9 @@ impl<'a> Parser<'a> {
             let (old, new) = parse_hunk_header(&header[2..]);
             self.old_line = old;
             self.new_line = new;
-            self.in_hunk = true;
-            self.keep_hunk = self.keep_line(header.len());
-            if self.keep_hunk {
+            let keep = self.keep_line(header.len());
+            self.at = At::Hunk { keep };
+            if keep {
                 self.account_bytes(header.len());
                 let file = self.files.last_mut().expect("keeping a hunk of a file");
                 file.hunks.push(Hunk {
@@ -944,7 +945,7 @@ impl<'a> Parser<'a> {
             return;
         }
 
-        if self.in_hunk {
+        if let At::Hunk { keep: keep_hunk } = self.at {
             let (kind, text) = match line.first() {
                 Some(b'+') => (LineKind::Added, &line[1..]),
                 Some(b'-') => (LineKind::Removed, &line[1..]),
@@ -971,7 +972,7 @@ impl<'a> Parser<'a> {
                 LineKind::Note => (None, None),
             };
             let text = String::from_utf8_lossy(text);
-            let keep = self.keep_hunk && self.keep_line(text.len());
+            let keep = keep_hunk && self.keep_line(text.len());
             if keep {
                 self.account_bytes(text.len());
             }
@@ -983,7 +984,7 @@ impl<'a> Parser<'a> {
             let Some(file) = self.files.last_mut() else {
                 return;
             };
-            if !self.keep_hunk && !file.collapsed && self.expanded.contains(&file.path) {
+            if !keep_hunk && !file.collapsed && self.expanded.contains(&file.path) {
                 file.hidden_lines += 1;
             }
             match kind {
@@ -1016,14 +1017,14 @@ impl<'a> Parser<'a> {
             // The addition half of a type change: read on into the deletion
             // before it, which becomes one modified file.
             self.files.pop();
-            self.type_change = true;
+            self.at = At::Headers { type_change: true };
             if let Some(file) = self.files.last_mut() {
                 file.status = FileStatus::Modified;
                 file.special = true;
             }
             return;
         }
-        let type_change = self.type_change;
+        let type_change = matches!(self.at, At::Headers { type_change: true });
         let Some(file) = self.files.last_mut() else {
             return;
         };
@@ -1090,10 +1091,7 @@ impl<'a> Parser<'a> {
         let asked = self.expanded.contains(&path);
         // This synthetic diff has no Git file header to end a preceding
         // combined diff, so reset its parser state explicitly.
-        self.skipping = false;
-        self.in_hunk = false;
-        self.keep_hunk = false;
-        self.type_change = false;
+        self.at = At::Headers { type_change: false };
         self.files.push(FileDiff::new(path, FileStatus::Untracked));
         let Ok(metadata) = fs::symlink_metadata(&full) else {
             return;

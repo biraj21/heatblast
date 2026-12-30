@@ -454,7 +454,6 @@ pub struct FindPanel {
     query: Query,
     found: Option<Found>,
     error: Option<SharedString>,
-    searching: bool,
     /// The search under way and its stop flag.
     task: Option<(Task<()>, Arc<AtomicBool>)>,
     collapsed: HashSet<usize>,
@@ -493,7 +492,6 @@ impl FindPanel {
             query: Query::default(),
             found: None,
             error: None,
-            searching: false,
             task: None,
             collapsed: HashSet::new(),
             rows: Vec::new(),
@@ -540,7 +538,7 @@ impl FindPanel {
 
     #[cfg(test)]
     pub fn is_searching(&self) -> bool {
-        self.searching
+        self.task.is_some()
     }
 
     #[cfg(test)]
@@ -589,14 +587,12 @@ impl FindPanel {
         if query.text.is_empty() {
             self.found = None;
             self.error = None;
-            self.searching = false;
             self.rows.clear();
             cx.notify();
             return;
         }
         let include = self.include.read(cx).text().to_string();
         let exclude = self.exclude.read(cx).text().to_string();
-        self.searching = true;
         let cancel = Arc::new(AtomicBool::new(false));
         let worktree = self.worktree.clone();
         let stop = cancel.clone();
@@ -624,7 +620,6 @@ impl FindPanel {
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         this.error = Some(error.into());
-                        this.searching = false;
                         this.task = None;
                         cx.notify();
                     });
@@ -649,7 +644,6 @@ impl FindPanel {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
-                this.searching = false;
                 this.task = None;
                 match result {
                     Ok(found) => {
@@ -702,7 +696,7 @@ impl FindPanel {
         if let Some(error) = &self.error {
             return Some((error.clone(), true));
         }
-        if self.searching && self.found.is_none() {
+        if self.task.is_some() && self.found.is_none() {
             return Some(("Searching…".into(), false));
         }
         let found = self.found.as_ref()?;

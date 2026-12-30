@@ -12,7 +12,7 @@ use crate::{icons::Icon, theme};
 
 impl Workspace {
     pub(super) fn is_starred(&self, project: &Project, worktree: &Path) -> bool {
-        if project.is_folder {
+        if project.is_folder() {
             return self.config.folder(&project.root).is_some_and(|f| f.starred);
         }
         self.config

@@ -213,7 +213,7 @@ async fn new_worktree_starts_where_chosen(cx: &mut TestAppContext) {
     cx.dispatch_action(NewWorktree);
     wait_for(&mut cx, "the branches", |cx| {
         workspace.read_with(cx, |w, _| {
-            matches!(&w.modal, Some(Modal::NewWorktree { branches, .. }) if branches.len() == 2)
+            matches!(&w.modal, Some(Modal::NewWorktree { refs: Some(refs), .. }) if refs.branches.len() == 2)
         })
     });
     let chosen = |cx: &mut VisualTestContext| {
@@ -285,14 +285,13 @@ async fn new_worktree_selects_a_fully_qualified_project_base(cx: &mut TestAppCon
     cx.dispatch_action(NewWorktree);
     wait_for(&mut cx, "the branch choices", |cx| {
         workspace.read_with(cx, |w, _| {
-            matches!(&w.modal, Some(Modal::NewWorktree { loaded: true, .. }))
+            matches!(&w.modal, Some(Modal::NewWorktree { refs: Some(_), .. }))
         })
     });
     workspace.read_with(&cx, |w, cx| {
         let Some(Modal::NewWorktree {
             start,
-            branches,
-            remotes,
+            refs: Some(Refs { branches, remotes }),
             ..
         }) = &w.modal
         else {
@@ -401,7 +400,7 @@ async fn full_worktree_flow(cx: &mut TestAppContext) {
     });
     workspace.read_with(&cx, |w, _| {
         assert_eq!(w.projects[0].worktrees.len(), 1);
-        assert_eq!(w.projects[0].base.as_deref(), Some("main"));
+        assert_eq!(w.projects[0].base().map(String::as_str), Some("main"));
     });
     assert_eq!(Config::load(&config_path).unwrap().projects[0].path, root);
 
@@ -513,7 +512,7 @@ async fn full_worktree_flow(cx: &mut TestAppContext) {
     wait_for(&mut cx, "the diff", |cx| {
         workspace.read_with(cx, |w, _| {
             let diff = &w.sessions[&worktree].diff;
-            diff.loaded && diff.files.len() == 2
+            diff.load == Load::Done && diff.files.len() == 2
         })
     });
     workspace.read_with(&cx, |w, _| {
@@ -663,7 +662,7 @@ async fn the_review_catches_up_with_what_happened_while_hidden(cx: &mut TestAppC
     let added = |cx: &mut VisualTestContext| {
         workspace.read_with(cx, |w, _| {
             let diff = &w.sessions.get(&worktree)?.diff;
-            (diff.loaded && !diff.loading)
+            (diff.load != Load::Never && diff.reading.is_idle())
                 .then(|| diff.files.iter().map(|f| f.additions).sum::<usize>())
         })
     };
@@ -711,7 +710,7 @@ async fn changes_show_as_a_tree_whose_folders_open_and_close(cx: &mut TestAppCon
     let rows = |cx: &mut VisualTestContext| {
         workspace.read_with(cx, |w, _| {
             let session = w.sessions.get(&worktree)?;
-            session.local.loaded.then(|| {
+            (session.local.load != Load::Never).then(|| {
                 session
                     .scm
                     .rows
@@ -758,12 +757,14 @@ fn local_parts(
         let session = w.sessions.get(worktree)?;
         let local = &session.local;
         let names = |files: &[FileDiff]| files.iter().map(|f| f.label()).collect::<Vec<_>>();
-        (local.loaded && !session.scm.running && !session.diff.loading).then(|| {
-            (
-                names(&local.files[..local.staged]),
-                names(&local.files[local.staged..]),
-            )
-        })
+        (local.load != Load::Never && !session.scm.running && session.diff.reading.is_idle()).then(
+            || {
+                (
+                    names(&local.files[..local.staged]),
+                    names(&local.files[local.staged..]),
+                )
+            },
+        )
     })
 }
 
@@ -1024,7 +1025,7 @@ async fn big_files_wait_behind_show_diff(cx: &mut TestAppContext) {
     let rows = |cx: &mut VisualTestContext| {
         workspace.read_with(cx, |w, _| {
             let diff = &w.sessions[&worktree].diff;
-            diff.loaded.then(|| {
+            (diff.load != Load::Never).then(|| {
                 diff.rows
                     .iter()
                     .map(|row| match row {
@@ -1267,7 +1268,9 @@ async fn the_file_tree_shows_the_worktree_as_it_changes(cx: &mut TestAppContext)
     wait_for(&mut cx, "the diff at the file", |cx| {
         workspace.read_with(cx, |w, _| {
             let session = &w.sessions[&worktree];
-            session.showing_changes() && session.diff.loaded && session.diff.reveal.is_none()
+            session.showing_changes()
+                && session.diff.load != Load::Never
+                && session.diff.reveal.is_none()
         })
     });
     assert_eq!(tab_kinds(&workspace, &worktree, &mut cx), "ESE");
@@ -1534,6 +1537,60 @@ async fn markdown_previews_keep_the_keyboard(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.simulate_input("y");
     assert_eq!(a.read_with(&cx, |e, cx| e.text(cx)).unwrap(), "yAlpha\n");
+}
+
+/// A tab that isn't shown renders nothing until it is, also once it's
+/// renamed to the other kind with a preview.
+#[gpui::test]
+async fn a_hidden_preview_renamed_waits_to_be_shown(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    fs::write(root.join("a.svg"), "Alpha\n").unwrap();
+    fs::write(root.join("b.txt"), "Beta\n").unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "load", |cx| {
+        workspace.read_with(cx, |w, _| w.projects[0].loaded)
+    });
+    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    let open_file = |name: &str, cx: &mut VisualTestContext| {
+        let editor = workspace.update_in(cx, |w, window, cx| {
+            w.select(main.clone(), window, cx);
+            w.open_file(&main, Path::new(name), window, cx);
+            match w.sessions[&main].active_item() {
+                Some(Item::Editor(editor)) => editor.clone(),
+                _ => panic!("{name} should open in a tab"),
+            }
+        });
+        wait_for(cx, "the text", |cx| {
+            editor.read_with(cx, |e, cx| e.text(cx)).is_some()
+        });
+        editor
+    };
+    let a = open_file("a.svg", &mut cx);
+    cx.dispatch_action(crate::editor::TogglePreview);
+    cx.run_until_parked();
+    open_file("b.txt", &mut cx);
+    cx.run_until_parked();
+
+    a.update(&mut cx, |e, cx| e.moved_to(root.join("a.md"), cx));
+    cx.run_until_parked();
+    assert!(a.read_with(&cx, |e, _| e.is_previewing() && !e.has_markdown()));
+    cx.dispatch_action(PreviousTab);
+    cx.run_until_parked();
+    assert!(a.read_with(&cx, |e, _| e.has_markdown()));
+    assert!(cx.debug_bounds("markdown-preview").is_some());
+
+    // It has the keyboard, without a click in it first.
+    let (all, copy) = if cfg!(target_os = "macos") {
+        ("cmd-a", "cmd-c")
+    } else {
+        ("ctrl-a", "ctrl-c")
+    };
+    cx.simulate_keystrokes(all);
+    cx.simulate_keystrokes(copy);
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("Alpha"));
 }
 
 /// Fn-E and the like on a Mac, or the Windows key with a letter: whatever
@@ -1845,7 +1902,7 @@ async fn files_open_in_tabs_and_follow_agents(cx: &mut TestAppContext) {
     assert!(editor.read_with(&cx, |e, _| e.is_dirty()));
     fs::write(wt.join("app.py"), "print('agent again')\n").unwrap();
     wait_for(&mut cx, "the conflict", |cx| {
-        editor.read_with(cx, |e, _| e.disk()) == Disk::Changed
+        editor.read_with(cx, |e, _| matches!(e.disk(), Disk::Changed(_)))
     });
     assert!(text(&mut cx).unwrap().starts_with("# mine"));
 
@@ -1859,7 +1916,7 @@ async fn files_open_in_tabs_and_follow_agents(cx: &mut TestAppContext) {
         "# mine\nprint('hi')\nprint('agent')\n"
     );
     assert!(!editor.read_with(&cx, |e, _| e.is_dirty()));
-    assert_eq!(editor.read_with(&cx, |e, _| e.disk()), Disk::Same);
+    assert!(editor.read_with(&cx, |e, _| *e.disk() == Disk::Same));
 
     // Closing a tab with edits asks; "Don't Save" closes it as it is.
     cx.simulate_input("x");
@@ -2016,7 +2073,7 @@ async fn saving_never_replaces_a_file_it_has_not_seen(cx: &mut TestAppContext) {
     // disk" can't take it, so the edits stay edits.
     fs::write(&file, b"caf\xe9\n").unwrap();
     wait_for(&mut cx, "the unreadable file", |cx| {
-        editor.read_with(cx, |e, _| e.disk()) == Disk::Unreadable
+        editor.read_with(cx, |e, _| matches!(e.disk(), Disk::Unreadable(_)))
     });
     editor.update(&mut cx, |e, cx| e.take_disk_version(cx));
     cx.run_until_parked();
@@ -3368,7 +3425,7 @@ async fn history_shows_a_page_at_a_time_and_follows_commits(cx: &mut TestAppCont
         workspace.read_with(cx, |w, _| {
             let history = &w.sessions[&main].history;
             let subjects: Vec<String> = history.commits.iter().map(|c| c.subject.clone()).collect();
-            (subjects, history.more)
+            (subjects, history.more())
         })
     };
     workspace.update_in(&mut cx, |w, window, cx| {
@@ -3393,6 +3450,25 @@ async fn history_shows_a_page_at_a_time_and_follows_commits(cx: &mut TestAppCont
     );
     wait_for(&mut cx, "the new commit", |cx| {
         subjects(cx).0.first().map(String::as_str) == Some("by an agent")
+    });
+    assert_eq!(subjects(&mut cx).0.len(), 15);
+
+    // A line under what its base doesn't have, which follows the base too.
+    let line = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| w.sessions[&main].history.line())
+    };
+    assert_eq!(line(&mut cx), None);
+    run_git(&root, &["branch", "-q", "old", "HEAD~2"]);
+    workspace.update(&mut cx, |w, cx| {
+        w.config.project_mut(&root).unwrap().base_branch = Some("refs/heads/old".into());
+        w.refresh_project(&root, cx);
+    });
+    wait_for(&mut cx, "the line", |cx| {
+        line(cx) == Some((2, "old".into()))
+    });
+    run_git(&root, &["branch", "-qf", "old", "HEAD~1"]);
+    wait_for(&mut cx, "the line to move", |cx| {
+        line(cx) == Some((1, "old".into()))
     });
     assert_eq!(subjects(&mut cx).0.len(), 15);
 }
@@ -4987,7 +5063,7 @@ fn bench_huge_diff() {
                 .unwrap()
                 .sessions
                 .get(&worktree)
-                .is_some_and(|s| s.diff.loaded)
+                .is_some_and(|s| s.diff.load != Load::Never)
         });
         if loaded {
             break;
@@ -5480,6 +5556,76 @@ fn welcome_screenshots() {
                 .save(out.join(format!("welcome-{step}-{name}.png")))
                 .unwrap();
         }
+    }
+}
+
+/// The History panel's line between a branch's commits and its base's, with
+/// messages long enough to reach under the base's name, in each theme.
+/// `cargo test history_screenshots -- --ignored`.
+#[test]
+#[ignore = "writes screenshots"]
+#[cfg(target_os = "macos")]
+fn history_screenshots() {
+    use gpui::{AppContext as _, HeadlessAppContext, size};
+
+    let out = std::env::var_os("HEATBLAST_SCREENSHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/screenshots"));
+    fs::create_dir_all(&out).unwrap();
+    let (dir, root) = repo();
+    let commit = |subject: &str| {
+        run_git(&root, &["commit", "-q", "--allow-empty", "-m", subject]);
+    };
+    for n in 1..=11 {
+        commit(&format!(
+            "Keep typing gg in step {n} of the sync when the remote is older"
+        ));
+    }
+    run_git(&root, &["switch", "-qc", "feat"]);
+    commit("Retry a sync once when the connection drops halfway through");
+    commit("Log each sync");
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+        Arc::new(crate::icons::Assets),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx.update(crate::init);
+    let config_path = dir.path().join("config.json");
+    let window = cx
+        .open_window(size(px(1000.), px(560.)), move |window, cx| {
+            cx.new(|cx| Workspace::new(config_path, window, cx))
+        })
+        .unwrap();
+    let update =
+        |cx: &mut HeadlessAppContext,
+         f: &mut dyn FnMut(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
+            cx.update(|app| {
+                window
+                    .update(app, |w, window, cx| f(w, window, cx))
+                    .unwrap()
+            });
+            let until = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < until {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+    update(&mut cx, &mut |w, _, cx| w.insert_project(root.clone(), cx));
+    update(&mut cx, &mut |w, window, cx| {
+        let path = w.projects[0].worktrees[0].entry.path.clone();
+        w.select(path, window, cx);
+        w.show_panel(Panel::History, window, cx);
+    });
+    for theme in theme::Theme::ALL {
+        update(&mut cx, &mut |w, _, cx| w.pick_theme(theme, cx));
+        cx.update_window(window.into(), |_, window, _| window.refresh())
+            .unwrap();
+        cx.run_until_parked();
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(out.join(format!("history-{}.png", theme.name())))
+            .unwrap();
     }
 }
 
@@ -6355,7 +6501,7 @@ fn a_partial_file_keeps_its_section_when_scrolling_and_review_errors_stay_local(
     assert_eq!(anchored_file(&session.local, &anchor), Some(1));
     anchor.staged = true;
     assert_eq!(anchored_file(&session.local, &anchor), Some(0));
-    session.diff.error = Some("comparison failed".into());
+    session.diff.load = Load::Failed("comparison failed".into());
     session.rebuild_panel();
     for file in 0..2 {
         assert!(
@@ -7219,7 +7365,7 @@ async fn projects_are_grouped_by_their_github_owner(cx: &mut TestAppContext) {
     ];
     workspace.update(&mut cx, |w, cx| w.refresh_all(cx));
     wait_for(&mut cx, "the owners", |cx| {
-        workspace.read_with(cx, |w, _| groups(w) == expected && !w.config_saving)
+        workspace.read_with(cx, |w, _| groups(w) == expected && w.config_save.is_idle())
     });
     workspace.read_with(&cx, |w, _| {
         assert_eq!(
@@ -7342,7 +7488,7 @@ async fn starred_worktrees_can_be_listed_alone(cx: &mut TestAppContext) {
     let config_path = dir.path().join("config.json");
     let saved = |cx: &mut VisualTestContext| {
         wait_for(cx, "the config to save", |cx| {
-            workspace.read_with(cx, |w, _| !w.config_saving)
+            workspace.read_with(cx, |w, _| w.config_save.is_idle())
         });
         Config::load(&config_path).unwrap()
     };
@@ -7455,7 +7601,7 @@ async fn each_list_keeps_its_place_however_its_switched(cx: &mut TestAppContext)
     });
     let at = |cx: &mut VisualTestContext| {
         wait_for(cx, "the config to save", |cx| {
-            workspace.read_with(cx, |w, _| !w.config_saving)
+            workspace.read_with(cx, |w, _| w.config_save.is_idle())
         });
         workspace.read_with(cx, |w, _| {
             (w.config.layout.starred, w.sidebar_scroll.offset().y)
@@ -7535,7 +7681,7 @@ async fn a_theme_and_font_are_picked_and_kept(cx: &mut TestAppContext) {
     assert!(!is_open(&cx));
 
     wait_for(&mut cx, "the config to save", |cx| {
-        workspace.read_with(cx, |w, _| !w.config_saving)
+        workspace.read_with(cx, |w, _| w.config_save.is_idle())
     });
     theme::set(Theme::default(), MonoFont::default());
     let (_again, _cx) = open(&mut cx, config_path);
@@ -7683,7 +7829,7 @@ async fn quitting_saves_a_theme_just_picked(cx: &mut TestAppContext) {
     let (window, mut cx) = open(cx, config_path.clone());
     let workspace = window.root(&mut cx).unwrap();
     wait_for(&mut cx, "the config to save", |cx| {
-        workspace.read_with(cx, |w, _| !w.config_saving)
+        workspace.read_with(cx, |w, _| w.config_save.is_idle())
     });
 
     let lock = fs::File::create(config_path.with_extension("json.lock")).unwrap();
@@ -7714,7 +7860,7 @@ async fn quitting_saves_a_theme_changed_back(cx: &mut TestAppContext) {
     let (window, mut cx) = open(cx, config_path.clone());
     let workspace = window.root(&mut cx).unwrap();
     wait_for(&mut cx, "the config to save", |cx| {
-        workspace.read_with(cx, |w, _| !w.config_saving)
+        workspace.read_with(cx, |w, _| w.config_save.is_idle())
     });
     workspace.update(&mut cx, |w, cx| {
         let mut theirs = w.config.clone();
@@ -7746,7 +7892,7 @@ async fn a_queued_save_never_undoes_the_one_at_quit(cx: &mut TestAppContext) {
     let (window, mut cx) = open(cx, config_path.clone());
     let workspace = window.root(&mut cx).unwrap();
     wait_for(&mut cx, "the config to save", |cx| {
-        workspace.read_with(cx, |w, _| !w.config_saving)
+        workspace.read_with(cx, |w, _| w.config_save.is_idle())
     });
     let queued = workspace.update(&mut cx, |w, cx| {
         w.pick_theme(Theme::HeatblastLight, cx);
@@ -7773,7 +7919,7 @@ async fn quitting_never_hangs_on_a_repositorys_rules(cx: &mut TestAppContext) {
     let workspace = window.root(&mut cx).unwrap();
     workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
     wait_for(&mut cx, "the project to save", |cx| {
-        workspace.read_with(cx, |w, _| !w.config_saving)
+        workspace.read_with(cx, |w, _| w.config_save.is_idle())
     });
     let root = workspace.read_with(&cx, |w, _| w.projects[0].root.clone());
     let share = |w: &mut Workspace, path: &str, cx: &mut Context<Workspace>| {
@@ -7892,7 +8038,7 @@ async fn tabs_move_to_the_sidebar_and_back(cx: &mut TestAppContext) {
 
     // It's remembered.
     wait_for(&mut cx, "the config to save", |cx| {
-        workspace.read_with(cx, |w, _| !w.config_saving)
+        workspace.read_with(cx, |w, _| w.config_save.is_idle())
     });
     assert!(Config::load(&config_path).unwrap().layout.side_tabs);
     click(&mut cx, "tabs-to-top");
@@ -8194,11 +8340,7 @@ async fn projects_of_one_owner_share_a_picture_downloaded_once(cx: &mut TestAppC
     all.sort();
     assert_eq!(all, ["acme", "missing"]);
     workspace.read_with(&cx, |w, _| {
-        let owners: Vec<_> = w
-            .projects
-            .iter()
-            .map(|p| p.origin.owner.as_deref())
-            .collect();
+        let owners: Vec<_> = w.projects.iter().map(Project::owner).collect();
         assert_eq!(owners, [Some("Acme"), Some("acme"), Some("missing")]);
         assert_eq!(w.avatars.pictures.len(), 1);
         assert_eq!(said(w), None);
@@ -8215,7 +8357,7 @@ async fn projects_of_one_owner_share_a_picture_downloaded_once(cx: &mut TestAppC
     });
     wait_for(&mut cx, "the kept picture", |cx| {
         workspace.read_with(cx, |w, _| {
-            w.avatars.pictures.contains_key("acme") && w.projects[1].origin.owner.is_none()
+            w.avatars.pictures.contains_key("acme") && w.projects[1].owner().is_none()
         }) && !asked.lock().unwrap().is_empty()
     });
     assert_eq!(*asked.lock().unwrap(), ["missing"]);
@@ -8271,7 +8413,7 @@ async fn cleaning_up_deletes_only_what_is_picked(cx: &mut TestAppContext) {
     let base = |cx: &mut VisualTestContext| {
         workspace.read_with(cx, |w, _| {
             let picked = w.config.project(&root).unwrap().base_branch.clone();
-            (picked, w.projects[0].base.clone())
+            (picked, w.projects[0].base().cloned())
         })
     };
     wait_for(&mut cx, "the branches to pick from", |cx| {
@@ -8868,7 +9010,7 @@ async fn long_diff_lines_wrap_and_a_reload_keeps_the_place(cx: &mut TestAppConte
     wait_for(&mut cx, "the shorter lines", |cx| {
         workspace.read_with(cx, |w, _| {
             let local = &w.sessions[&wt].local;
-            local.loaded && !local.files[0].hunks[0].lines[1].text.contains("word")
+            local.load != Load::Never && !local.files[0].hunks[0].lines[1].text.contains("word")
         })
     });
     workspace.read_with(&cx, |w, _| {
@@ -9026,7 +9168,7 @@ async fn removing_a_project_closes_worktrees_git_does_not_list_yet(cx: &mut Test
     });
     // As create_worktree leaves it: open, and Git's list not read again yet.
     workspace.update_in(&mut cx, |w, window, cx| {
-        w.projects[0].made.push(made.clone());
+        w.projects[0].repo_mut().unwrap().made.push(made.clone());
         w.select(made.clone(), window, cx);
         w.open_terminal(&made, window, cx);
     });
@@ -9184,7 +9326,7 @@ async fn a_worktree_left_lets_go_of_its_diff(cx: &mut TestAppContext) {
     let loaded = |cx: &mut VisualTestContext| {
         workspace.read_with(cx, |w, _| {
             let diff = &w.sessions[&wt].diff;
-            diff.loaded.then(|| diff.files.len())
+            (diff.load != Load::Never).then(|| diff.files.len())
         })
     };
     workspace.update_in(&mut cx, |w, window, cx| {
@@ -9195,7 +9337,7 @@ async fn a_worktree_left_lets_go_of_its_diff(cx: &mut TestAppContext) {
     workspace.update_in(&mut cx, |w, window, cx| w.select(main.clone(), window, cx));
     workspace.read_with(&cx, |w, _| {
         let diff = &w.sessions[&wt].diff;
-        assert!(!diff.loaded && diff.files.is_empty() && diff.rows.is_empty());
+        assert!(diff.load == Load::Never && diff.files.is_empty() && diff.rows.is_empty());
     });
     // Shown again, it's read again.
     workspace.update_in(&mut cx, |w, window, cx| w.select(wt.clone(), window, cx));
@@ -9526,7 +9668,7 @@ async fn a_diff_let_go_of_then_unreadable_doesnt_crash(cx: &mut TestAppContext) 
     fs::write(wt.join(".git"), "gitdir: /nowhere\n").unwrap();
     workspace.update_in(&mut cx, |w, window, cx| w.select(wt.clone(), window, cx));
     wait_for(&mut cx, "the failed read", |cx| {
-        workspace.read_with(cx, |w, _| w.sessions[&wt].local.error.is_some())
+        workspace.read_with(cx, |w, _| w.sessions[&wt].local.load.error().is_some())
     });
     workspace.update(&mut cx, |w, _| {
         let local = &mut w.sessions.get_mut(&wt).unwrap().local;

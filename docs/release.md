@@ -7,19 +7,25 @@
 
 ## Release a version
 
-Set the version in `Cargo.toml`, run `cargo check` so `Cargo.lock` has it
-too, and say what's new under that version in `CHANGELOG.md`: a few plain lines,
-which people see in the update window. Then commit and push. Once CI passes, tag
-that commit:
+As you build things, say what's new under `## Next` at the top of `CHANGELOG.md`,
+adding that heading if it isn't there: a few plain lines, which people see in the
+update window. Once it's merged and CI has passed, run this on an up-to-date
+`main`:
 
 ```sh
-git tag v0.2.0
-git push origin v0.2.0
+python3 scripts/release.py
 ```
+
+It shows the last version, the commits since and what's new, then asks for a
+patch, minor or major release. It puts the new version in `Cargo.toml`,
+`Cargo.lock` and `CHANGELOG.md`, and commits, tags and pushes that together. If
+the push fails, it undoes the commit and the tag. Afterwards, bring `dev` up to
+date with `main`.
 
 `.github/workflows/release.yml` then builds `Heatblast.dmg` for Apple silicon,
 signs and notarizes it, and publishes it as a GitHub release. It runs the tests
 first, unless CI already passed for the same code, so waiting for CI is quicker.
+The new version number doesn't count as a change to the code.
 Nothing is published if a test fails, if the tag isn't the version in
 `Cargo.toml`, or if `CHANGELOG.md` has nothing for it.
 

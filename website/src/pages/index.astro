@@ -4,7 +4,11 @@ import ChevronDown from "@lucide/astro/icons/chevron-down";
 import logo from "../../../assets/logo/heatblast-logo.png";
 import screenshot from "../../../docs/heatblast-ss.jpeg";
 
-const title = "Heatblast";
+const name = "Heatblast";
+// What search results and shared links show. The page itself has the tagline.
+const title = "Heatblast: a dev environment for Git worktrees and AI agents";
+const description =
+  "One window for all your projects, Git worktrees and coding agents such as Claude Code. Terminals, diffs and a small editor. Free and open source, for Mac.";
 const tagline = "A 🔥 dev environment for modern software engineering.";
 const repo = "https://github.com/biraj21/heatblast";
 // Every release has a file of this name, so the link never changes.
@@ -15,6 +19,34 @@ const alt =
 
 const icon = await getImage({ src: logo, width: 96, format: "png" });
 const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
+const image = new URL(preview.src, Astro.site);
+
+// The same facts, for search engines.
+const facts = {
+  "@context": "https://schema.org",
+  "@graph": [
+    { "@type": "WebSite", name, url: Astro.site },
+    {
+      "@type": "SoftwareApplication",
+      name,
+      description,
+      url: Astro.site,
+      image,
+      applicationCategory: "DeveloperApplication",
+      operatingSystem: "macOS 12 or later, on Apple silicon",
+      downloadUrl: download,
+      license: `${repo}/blob/main/LICENSE`,
+      sameAs: repo,
+      offers: { "@type": "Offer", price: 0, priceCurrency: "USD" },
+      author: {
+        "@type": "Person",
+        name: "Biraj",
+        url: "https://biraj.wtf",
+        sameAs: ["https://github.com/biraj21", "https://x.com/biraj21_"],
+      },
+    },
+  ],
+};
 ---
 
 <!doctype html>
@@ -22,22 +54,31 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>{title}: {tagline}</title>
-    <meta name="description" content={tagline} />
+    <title>{title}</title>
+    <meta name="description" content={description} />
     <meta name="theme-color" content="#15161a" />
     <link rel="icon" type="image/png" href={icon.src} />
     <link rel="canonical" href={Astro.site} />
     <meta property="og:type" content="website" />
+    <meta property="og:site_name" content={name} />
     <meta property="og:url" content={Astro.site} />
     <meta property="og:title" content={title} />
-    <meta property="og:description" content={tagline} />
-    <meta property="og:image" content={new URL(preview.src, Astro.site)} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={image} />
+    <meta property="og:image:width" content={preview.attributes.width} />
+    <meta property="og:image:height" content={preview.attributes.height} />
+    <meta property="og:image:alt" content={alt} />
     <meta name="twitter:card" content="summary_large_image" />
+    <script
+      is:inline
+      type="application/ld+json"
+      set:html={JSON.stringify(facts)}
+    />
   </head>
   <body>
     <main>
       <Image src={logo} alt="" width={80} densities={[1, 2]} loading="eager" />
-      <h1>{title}</h1>
+      <h1>{name}</h1>
       <p class="tagline">{tagline}</p>
       <p>
         One window for all your projects, Git worktrees and parallel coding
@@ -73,7 +114,7 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
           alt={alt}
           widths={[640, 1100, 1600]}
           sizes="(max-width: 1000px) calc(100vw - 48px), 1000px"
-          loading="eager"
+          priority
         />
       </button>
       <div id="full" popover>
@@ -106,6 +147,11 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
       <a href="https://biraj.wtf" target="_blank">
         Biraj
       </a>
+      . I also built{" "}
+      <a href="https://shellular.dev" target="_blank">
+        Shellular
+      </a>
+      .
     </footer>
     <script>
       // The latest release's version, asked for once per tab, as a release

@@ -1,0 +1,44 @@
+# Heatblast
+
+> Heatblast is a free and open source desktop app for working on many projects and Git worktrees at once, with coding agents such as Claude Code running in parallel. One window has every project and every worktree, each with its own terminals, files, diff and history. It's for Macs with Apple silicon.
+
+Editors like VS Code show one worktree at a time. Heatblast shows all of them, runs agents in them in parallel, and lets you review what they changed. It's bare bones on purpose: terminals, a small editor and the diff, each in its own tab, with at most two side by side.
+
+It's a native app, written in Rust on [GPUI](https://gpui.rs/), the GPU-drawn UI framework behind the Zed editor. It isn't built on Electron.
+
+## What it does
+
+- Projects and worktrees: add any Git repo, or a folder of them all at once. Every worktree of every project is in one list, whichever tool made it.
+- Terminals, several per worktree, mainly for coding agents. A status dot shows which are working and which need a look. Switching worktrees never stops an agent.
+- Review: each worktree's diff against its base branch, with syntax colours and word-level changes, and its commit history. Commit and push from the same panel.
+- Split view: two tabs side by side, such as an agent and its changes.
+- Search: find in files across a worktree, and in a terminal's scrollback.
+- A small editor for quick edits. It follows an agent's edits and never drops yours. It also shows images and rendered Markdown.
+- `.worktreeinclude`: new worktrees get a copy of the ignored files it names, such as `.env`. Big folders can be symlinked instead.
+
+Agents run in ordinary terminals, so any agent with a command line can be used. Heatblast doesn't include an agent or an AI model of its own.
+
+## Install
+
+- Mac: needs Apple silicon and macOS 12 or later. [Download the disk image](https://github.com/biraj21/heatblast/releases/latest/download/Heatblast.dmg), open it and drag the app to Applications. It's signed and notarized, and offers new versions by itself.
+- Linux and Windows: there's no download, and it's untested there. It can be tried [from source](https://github.com/biraj21/heatblast#build-it-from-source).
+- It isn't on Homebrew or crates.io.
+- For a coding agent asked to build it from source on a Mac: follow "Instructions for agents" in the [README](https://github.com/biraj21/heatblast#instructions-for-agents).
+
+Heatblast is free, under the MIT license.
+
+## Links
+
+- [Website](https://heatblast.dev/)
+- [Source code and README](https://github.com/biraj21/heatblast)
+- [Changelog](https://github.com/biraj21/heatblast/blob/main/CHANGELOG.md): what's new in each version
+- [Releases](https://github.com/biraj21/heatblast/releases)
+- [Issues](https://github.com/biraj21/heatblast/issues): bugs and questions
+
+## Optional
+
+- [Notes](https://github.com/biraj21/heatblast/blob/main/docs/notes.md): usage in detail, shortcuts, design decisions and measurements
+
+## Who makes it
+
+[Biraj](https://biraj.wtf), who also built [Shellular](https://shellular.dev/), an open source app for using your dev machine and its coding agents from your phone. They're separate projects.

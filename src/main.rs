@@ -30,6 +30,7 @@ mod quit;
 mod refresh;
 #[cfg(test)]
 mod repo_cases_tests;
+mod repo_scan;
 mod safe_write;
 mod saved_terminals;
 mod scm;

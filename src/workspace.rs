@@ -113,6 +113,9 @@ const SETTLE: Duration = Duration::from_millis(200);
 const SETTLE_AT_MOST: Duration = Duration::from_secs(1);
 
 struct Project {
+    /// A plain folder, not a repository: it's here for its terminals and
+    /// files, and has no changes or history. Its one worktree is itself.
+    is_folder: bool,
     reflogs: Arc<Mutex<git::Reflogs>>,
     root: PathBuf,
     name: SharedString,
@@ -676,6 +679,8 @@ enum Modal {
     },
     /// Worktrees and branches, to pick and delete.
     CleanUp(clean_up::CleanUp),
+    /// A plain folder being added, and which of its repositories with it.
+    AddFolder(folders::AddFolder),
     /// Go to File, in the selected worktree.
     GoToFile {
         worktree: PathBuf,
@@ -811,6 +816,13 @@ impl Workspace {
             .projects
             .iter()
             .map(|p| Project::new(p.path.clone(), !p.collapsed, p.owner.clone()))
+            .chain(
+                config
+                    .folders
+                    .iter()
+                    .filter(|f| config.project(&f.path).is_none())
+                    .map(Project::folder),
+            )
             .collect();
 
         // One timer keeps the status dots current, as terminals go quiet, and
@@ -1204,25 +1216,19 @@ impl Workspace {
     /// here stays, as removing it here would ask first, and goes back in
     /// the config from `ours`. Returns whether the config changed.
     fn reconcile_projects(&mut self, ours: &Config, cx: &mut Context<Self>) -> bool {
-        let added: Vec<PathBuf> = self
-            .config
-            .projects
-            .iter()
-            .filter(|p| self.project(&p.path).is_none())
-            .map(|p| p.path.clone())
-            .collect();
-        for root in &added {
-            let config = self.config.project(root);
-            let expanded = config.is_none_or(|p| !p.collapsed);
-            let owner = config.and_then(|p| p.owner.clone());
-            self.projects
-                .push(Project::new(root.clone(), expanded, owner));
-            self.refresh_project(root, cx);
-        }
+        // A folder that's a repository now, and was added there as one, has
+        // its tabs kept: only what it's listed as changes.
+        let config = &self.config;
+        self.projects
+            .retain(|p| !p.is_folder || config.project(&p.root).is_none());
+        // Those first, so one that's a repository now is added below.
         let removed: Vec<PathBuf> = self
             .projects
             .iter()
-            .filter(|p| self.config.project(&p.root).is_none())
+            .filter(|p| match p.is_folder {
+                true => self.config.folder(&p.root).is_none(),
+                false => self.config.project(&p.root).is_none(),
+            })
             .map(|p| p.root.clone())
             .collect();
         let mut changed = false;
@@ -1231,12 +1237,47 @@ impl Workspace {
                 .sessions
                 .iter()
                 .any(|(path, s)| !s.items.is_empty() && self.project_of(path) == Some(root));
-            match ours.project(root) {
-                Some(project) if in_use => {
+            match (ours.project(root), ours.folder(root)) {
+                (Some(project), _) if in_use => {
                     self.config.projects.push(project.clone());
                     changed = true;
                 }
-                _ => self.drop_project(root, cx),
+                (None, Some(folder)) if in_use => {
+                    self.config.folders.push(folder.clone());
+                    changed = true;
+                }
+                _ => {
+                    // Added again there as a plain folder, it stays one.
+                    let folder = self.config.folder(root).cloned();
+                    self.drop_project(root, cx);
+                    self.config.folders.extend(folder);
+                }
+            }
+        }
+        let new = |path: &Path| self.project(path).is_none();
+        let projects = self.config.projects.iter().filter(|p| new(&p.path));
+        let folders = self.config.folders.iter().filter(|f| new(&f.path));
+        let added: Vec<Project> = projects
+            .map(|p| Project::new(p.path.clone(), !p.collapsed, p.owner.clone()))
+            .chain(folders.map(Project::folder))
+            .collect();
+        let added: Vec<PathBuf> = added
+            .into_iter()
+            .map(|project| {
+                let root = project.root.clone();
+                if project.is_folder {
+                    self.make_way_for_folder(&root, cx);
+                }
+                self.projects.push(project);
+                self.refresh_project(&root, cx);
+                root
+            })
+            .collect();
+        // One moved to another owner there is moved here.
+        for folder in &self.config.folders {
+            let listed = self.projects.iter_mut().find(|p| p.root == folder.path);
+            if let Some(project) = listed.filter(|p| p.is_folder) {
+                project.origin.owner.clone_from(&folder.owner);
             }
         }
         if !added.is_empty() || !removed.is_empty() {
@@ -1269,6 +1310,7 @@ impl Workspace {
         self.forget_saved_project(root, &worktrees, cx);
         // Its settings first, so its stars aren't taken off one by one.
         self.config.projects.retain(|p| p.path != root);
+        self.config.folders.retain(|f| f.path != root);
         // Everything open in it goes: its worktrees, its root (a bare
         // repository's, which Git doesn't list), and worktrees just made
         // that Git doesn't list yet. Left behind, their terminals would run
@@ -1284,41 +1326,80 @@ impl Workspace {
         self.projects.retain(|p| p.root != root);
     }
 
-    fn add_project(&mut self, _: &AddProject, _window: &mut Window, cx: &mut Context<Self>) {
+    fn add_project(&mut self, _: &AddProject, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: true,
             prompt: Some("Add".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
             };
+            // Folders that aren't repositories, to ask about once the ones
+            // that are have been added.
+            let mut folders = Vec::new();
             for path in paths {
+                let task_path = path.clone();
                 let root = cx
-                    .background_spawn(async move { git::main_worktree(&path) })
+                    .background_spawn(async move { git::project_at(&task_path) })
                     .await;
-                let _ = this.update(cx, |this, cx| match root {
-                    Ok(root) => this.insert_project(root, cx),
-                    Err(error) => {
-                        this.show_error(format!("{error:#}"));
-                        cx.notify();
+                match root {
+                    Ok(None) => folders.push(path),
+                    Ok(Some(root)) => {
+                        let _ = this.update(cx, |this, cx| this.insert_project(root, cx));
                     }
-                });
+                    Err(error) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.show_error(format!("{error:#}"));
+                            cx.notify();
+                        });
+                    }
+                }
             }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.ask_about_folders(folders, window, cx)
+            });
         })
         .detach();
     }
 
+    /// Whether `path` can be added, and an error if not. The config is JSON,
+    /// which can't hold one that isn't UTF-8: saving it would fail, and
+    /// every other setting with it.
+    fn can_be_saved(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let can = path.to_str().is_some();
+        if !can {
+            let path = crate::paths::display(path);
+            self.show_error(format!("Can't add {path}: its path isn't valid UTF-8."));
+            cx.notify();
+        }
+        can
+    }
+
     fn insert_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if !self.can_be_saved(&root, cx) {
+            return;
+        }
         self.show_starred(false, cx);
+        // A folder that has been made a repository since it was added. Its
+        // tabs and star stay.
+        let folder = self.config.folder(&root).cloned();
+        if folder.is_some() {
+            self.config.folders.retain(|f| f.path != root);
+            self.projects.retain(|p| p.root != root);
+        }
         if self.project(&root).is_some() {
             self.set_expanded(&root, true, cx);
         } else {
             // Another copy of Heatblast may have added it already.
             if self.config.project(&root).is_none() {
-                self.config.projects.push(ProjectConfig::new(root.clone()));
+                let mut project = ProjectConfig::new(root.clone());
+                if folder.is_some_and(|folder| folder.starred) {
+                    project.starred.insert(root.clone());
+                }
+                self.config.projects.push(project);
             }
             self.projects.push(Project::new(root.clone(), true, None));
             self.save_config(cx);
@@ -1329,13 +1410,13 @@ impl Workspace {
 
     fn remove_project(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let stops = self.what_would_stop(|path| self.project_of(path) == Some(root), cx);
-        let detail = if stops.is_empty() {
-            "This only removes it from Heatblast. Your project files aren't deleted.".to_string()
+        let stays = if self.is_folder(root) {
+            "This only removes the folder from Heatblast. Its files aren't deleted, and the \
+             projects in it stay in the list."
         } else {
-            format!(
-                "This only removes it from Heatblast. Your project files aren't deleted.{stops}"
-            )
+            "This only removes it from Heatblast. Your project files aren't deleted."
         };
+        let detail = format!("{stays}{stops}");
         let name = self
             .project(root)
             .map(|p| p.name.clone())
@@ -1394,10 +1475,25 @@ impl Workspace {
         cx.notify();
     }
 
+    /// What the right sidebar shows when it's open: the panel picked, or in
+    /// a folder, which has no Git to show, its files. The pick is kept, and
+    /// is back with the next worktree.
+    fn panel(&self) -> Panel {
+        match self.selected_folder() {
+            Some(_) => Panel::Files,
+            None => self.config.layout.panel,
+        }
+    }
+
     /// Shows `panel` in the right sidebar, opening it if it's closed.
+    /// A folder only has the Files panel, so there it's shown without
+    /// changing which one worktrees show.
     fn show_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
-        let layout = &mut self.config.layout;
-        if layout.right.open && layout.panel == panel {
+        let in_folder = self.selected_folder().is_some();
+        if in_folder && panel != Panel::Files {
+            return;
+        }
+        if self.config.layout.right.open && self.panel() == panel {
             return;
         }
         if self.panel_has_focus(window, cx) {
@@ -1405,7 +1501,9 @@ impl Workspace {
         }
         let layout = &mut self.config.layout;
         layout.right.open = true;
-        layout.panel = panel;
+        if !in_folder {
+            layout.panel = panel;
+        }
         self.save_config(cx);
         self.right_panel_shown(window, cx);
         cx.notify();
@@ -1428,9 +1526,8 @@ impl Workspace {
     /// Reads the worktree's history if the History panel shows it and it's
     /// out of date: never read, or its HEAD moved.
     fn follow_history(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let layout = self.config.layout;
-        if !layout.right.open
-            || layout.panel != Panel::History
+        if !self.config.layout.right.open
+            || self.panel() != Panel::History
             || self.selected.as_deref() != Some(path)
         {
             return;
@@ -1492,8 +1589,7 @@ impl Workspace {
     }
 
     fn changes_panel_open(&self) -> bool {
-        let layout = self.config.layout;
-        layout.right.open && layout.panel == Panel::Changes
+        self.config.layout.right.open && self.panel() == Panel::Changes
     }
 
     /// Lets go of the diffs of worktrees not shown, so each worktree
@@ -1553,8 +1649,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<FindPanel>> {
-        let layout = self.config.layout;
-        if !layout.right.open || layout.panel != Panel::Search {
+        if !self.config.layout.right.open || self.panel() != Panel::Search {
             return None;
         }
         let session = self.sessions.get_mut(path)?;
@@ -1573,6 +1668,9 @@ impl Workspace {
 
     /// Find in Files: shows the Search panel with its field ready to type in.
     fn find_in_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.needs_repository("search its files", cx) {
+            return;
+        }
         let Some(path) = self.selected.clone() else {
             return;
         };
@@ -1607,8 +1705,7 @@ impl Workspace {
     }
 
     fn ensure_tree(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let layout = self.config.layout;
-        if !layout.right.open || layout.panel != Panel::Files {
+        if !self.config.layout.right.open || self.panel() != Panel::Files {
             return;
         }
         let statuses = self
@@ -1730,6 +1827,9 @@ impl Workspace {
     fn refresh_all(&mut self, cx: &mut Context<Self>) {
         for project in &self.projects {
             self.queue.request(Job::Project(project.root.clone()));
+            if project.is_folder {
+                continue;
+            }
             for worktree in project.worktrees.iter().filter(|w| w.is_live()) {
                 let path = worktree.entry.path.clone();
                 self.triggers.insert(path.clone(), None);
@@ -1757,7 +1857,7 @@ impl Workspace {
     /// Asks for a worktree's changes to be re-read. With `changed`, only if
     /// one of those files isn't ignored by Git.
     fn refresh_worktree(&mut self, path: PathBuf, changed: Option<Vec<PathBuf>>) {
-        if self.deleting.contains(&path) {
+        if self.deleting.contains(&path) || self.is_folder(&path) {
             return;
         }
         match (self.triggers.get_mut(&path), changed) {
@@ -1794,10 +1894,14 @@ impl Workspace {
             .config
             .project(&root)
             .and_then(|p| p.base_branch.clone());
+        let is_folder = self.is_folder(&root);
         cx.spawn(async move |this, cx| {
             let task_root = root.clone();
             let result = cx
                 .background_spawn(async move {
+                    if is_folder {
+                        return folders::load(&task_root, origin);
+                    }
                     load_project(
                         &task_root,
                         base_override,
@@ -1892,8 +1996,11 @@ impl Workspace {
         project.base = state.base;
         project.base_commit = state.base_commit;
         project.git_dir = state.git_dir;
-        let owner = state.origin.owner.clone();
-        project.origin = state.origin;
+        // Whose a folder is was picked, maybe since this job began.
+        if !project.is_folder {
+            project.origin = state.origin;
+        }
+        let owner = project.origin.owner.clone();
         let listed: HashSet<PathBuf> = project
             .worktrees
             .iter()
@@ -1923,6 +2030,7 @@ impl Workspace {
         for gone in forget {
             self.forget_worktree_state(&gone, cx);
         }
+        self.settle_rows(root, cx);
         if first_list {
             self.forget_old_stars(root, &listed, cx);
         }
@@ -2027,7 +2135,13 @@ impl Workspace {
     fn watch_worktrees(&mut self) {
         let mut places = Places::default();
         let mut folders = BTreeSet::new();
+        let home = dirs::home_dir();
         for project in &self.projects {
+            // Something in the home folder changes all the time, so a folder
+            // that has it all isn't watched: Refresh reads its files again.
+            if project.is_folder && home.as_ref().is_some_and(|h| h.starts_with(&project.root)) {
+                continue;
+            }
             for worktree in &project.worktrees {
                 if worktree.is_live() {
                     places.add_worktree(&worktree.entry.path, &project.root);
@@ -2185,6 +2299,7 @@ impl Workspace {
             self.invalidate_file_list(&worktree, cx);
         }
         self.files_changed_under_editors(&changed, cx);
+        self.files_changed_in_folders(&changed, cx);
         for (worktree, mut paths) in changed {
             // The tree shows ignored files too, so it hears of every change.
             if let Some(session) = self.sessions.get(&worktree)
@@ -4253,6 +4368,9 @@ impl Workspace {
     /// Go to File: the list read last is searched at once, and read again in
     /// the background when files may have come or gone since.
     fn go_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.needs_repository("find its files", cx) {
+            return;
+        }
         let Some(worktree) = self.selected.clone() else {
             return;
         };
@@ -4738,8 +4856,9 @@ impl Workspace {
 
     fn worktree_label(&self, path: &Path) -> String {
         match self.worktree(path) {
-            Some(worktree) => worktree.entry.label(),
-            None => path
+            // A folder has no branch: it goes by its name.
+            Some(worktree) if !self.is_folder(path) => worktree.entry.label(),
+            _ => path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| crate::paths::display(path)),
@@ -4750,8 +4869,8 @@ impl Workspace {
     fn worktree_title(&self, path: &Path) -> String {
         let label = self.worktree_label(path);
         match self.project_of(path).and_then(|root| self.project(root)) {
-            Some(project) => format!("{} / {label}", project.name),
-            None => label,
+            Some(project) if !project.is_folder => format!("{} / {label}", project.name),
+            _ => label,
         }
     }
 
@@ -4816,6 +4935,7 @@ impl Project {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| crate::paths::display(&root));
         Self {
+            is_folder: false,
             root,
             name: name.into(),
             expanded,
@@ -4855,13 +4975,17 @@ fn load_project(
     if !root.exists() {
         anyhow::bail!("{} no longer exists", crate::paths::display(root));
     }
+    let git_dir = git::common_dir(root).ok();
+    let is_ours = |entry: &WorktreeEntry| {
+        let git_dir = git_dir.as_deref();
+        entry.is_main || git_dir.is_none_or(|dir| !git::is_anothers(&entry.path, dir))
+    };
     let worktrees: Vec<WorktreeEntry> = git::list_worktrees(root)?
         .into_iter()
-        .filter(|entry| !entry.is_bare)
+        .filter(|entry| !entry.is_bare && is_ours(entry))
         .collect();
     let base = base_override.or_else(|| git::detect_base(root));
     let base_commit = base.as_deref().and_then(|base| git::resolve(root, base));
-    let git_dir = git::common_dir(root).ok();
     let bases = git::worktree_bases(
         root,
         &worktrees,
@@ -5719,6 +5843,31 @@ fn worktree_details(terminals: usize, changes: Option<usize>) -> Option<String> 
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// That line, led by the status dot while a terminal is working or needs a
+/// look.
+fn row_details(id: impl Into<gpui::ElementId>, dot: Dot, details: String) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_xs()
+        .text_color(theme::muted())
+        .when_some(dot_meaning(dot), |el, meaning| {
+            el.child(
+                div()
+                    .id(id)
+                    .flex_none()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(dot_color(dot))
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(meaning).build(window, cx)
+                    }),
+            )
+        })
+        .child(div().min_w_0().truncate().child(details))
+}
+
 fn dot_meaning(dot: Dot) -> Option<&'static str> {
     match dot {
         Dot::None | Dot::Idle => None,
@@ -5823,7 +5972,9 @@ impl Render for Workspace {
             session.seen_at = Instant::now();
             session.bell = false;
         }
-        if let Some(path) = self.selected.clone() {
+        if let Some(path) = self.selected.clone()
+            && !self.is_folder(&path)
+        {
             self.ensure_commit_box(&path, window, cx);
         }
         // Terminals off screen then redraw only when their status dot would
@@ -5876,6 +6027,9 @@ impl Render for Workspace {
             .when(self.modal.is_none(), |el| {
                 el.on_action(cx.listener(Self::add_project))
                     .on_action(cx.listener(|this, _: &NewWorktree, window, cx| {
+                        if this.needs_repository("make another beside it", cx) {
+                            return;
+                        }
                         let project = this
                             .selected
                             .as_deref()
@@ -5883,7 +6037,8 @@ impl Render for Workspace {
                             .map(Path::to_path_buf)
                             .or_else(|| {
                                 let groups = this.projects_by_owner();
-                                let (_, first) = groups.first()?.projects.first()?;
+                                let mut all = groups.iter().flat_map(|group| &group.projects);
+                                let (_, first) = all.find(|(_, project)| !project.is_folder)?;
                                 Some(first.root.clone())
                             });
                         if let Some(project) = project {
@@ -5935,13 +6090,18 @@ impl Render for Workspace {
                         this.close_gone_worktree(action.path.clone(), window, cx)
                     }))
                     .on_action(cx.listener(|this, _: &ShowChanges, window, cx| {
+                        if this.needs_repository("see its changes", cx) {
+                            return;
+                        }
                         this.show_panel(Panel::Changes, window, cx);
                         if let Some(path) = this.selected.clone() {
                             this.open_review(&path, Review::Local, None, window, cx);
                         }
                     }))
                     .on_action(cx.listener(|this, _: &ShowHistory, window, cx| {
-                        this.show_panel(Panel::History, window, cx)
+                        if !this.needs_repository("see its history", cx) {
+                            this.show_panel(Panel::History, window, cx)
+                        }
                     }))
                     .on_action(
                         cx.listener(|this, _: &GoToFile, window, cx| this.go_to_file(window, cx)),
@@ -6069,7 +6229,8 @@ impl Workspace {
     }
 
     fn render_right_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = self.config.layout.panel;
+        let panel = self.panel();
+        let folder = self.selected_folder().map(|project| project.name.clone());
         let changes = self
             .selected
             .as_ref()
@@ -6093,6 +6254,16 @@ impl Workspace {
                          this: Panel,
                          cx: &mut Context<Self>| {
             let active = panel == this;
+            // They stay where they are in a folder, so nothing moves.
+            let off = folder.as_ref().filter(|_| this != Panel::Files);
+            let tip = match off {
+                Some(folder) => {
+                    let name = tip.split("  ").next().unwrap_or_default();
+                    format!("{name}: {folder} isn't a Git repository")
+                }
+                None => tip,
+            };
+            let off = off.is_some();
             let color = if active {
                 theme::text()
             } else {
@@ -6107,13 +6278,13 @@ impl Workspace {
                 .gap_1()
                 .px_2()
                 .rounded_md()
-                .cursor_pointer()
+                .when(off, |el| el.opacity(0.4))
+                .when(!off, |el| el.cursor_pointer())
                 .when(active, |el| el.bg(theme::selected()))
-                .when(!active, |el| el.hover(|s| s.bg(theme::hover())))
-                .child(
-                    icon.sized(px(16.), color)
-                        .group_hover(id, |s| s.text_color(theme::text())),
-                )
+                .when(!active && !off, |el| el.hover(|s| s.bg(theme::hover())))
+                .child(icon.sized(px(16.), color).when(!off, |el| {
+                    el.group_hover(id, |s| s.text_color(theme::text()))
+                }))
                 .when_some(badge, |el, n| {
                     el.child(
                         div()
@@ -6654,45 +6825,7 @@ impl Workspace {
             })
         };
         let menu_open = self.worktree_menu.as_ref() == Some(&path);
-        let options = {
-            let workspace = cx.entity().downgrade();
-            let open_path = path.clone();
-            // Over the row's right end, where the count is, so showing it
-            // moves nothing. Its background covers what's beneath.
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right(px(4.))
-                .flex()
-                .items_center()
-                .rounded_md()
-                .bg(if is_selected {
-                    theme::selected()
-                } else {
-                    theme::hover()
-                })
-                .when(!menu_open, |el| {
-                    el.invisible().group_hover("worktree-row", |s| s.visible())
-                })
-                .child(
-                    Button::new(("worktree-options", ix))
-                        .ghost()
-                        .xsmall()
-                        .icon(gpui_component::Icon::empty().path(Icon::EllipsisVertical.path()))
-                        .dropdown_menu_with_anchor(gpui::Anchor::TopRight, menu.clone())
-                        // Kept visible while its menu is open, though the
-                        // pointer has left the row.
-                        .on_open_change(move |open, _, cx| {
-                            let open_path = open_path.clone();
-                            let open = *open;
-                            let _ = workspace.update(cx, |w, cx| {
-                                w.worktree_menu = open.then_some(open_path);
-                                cx.notify();
-                            });
-                        }),
-                )
-        };
+        let options = self.row_options(("worktree-options", ix), &path, menu.clone(), cx);
 
         let terminals = self
             .sessions
@@ -6759,35 +6892,61 @@ impl Workspace {
             // the status dot while one is working or needs a look, and how
             // many files changed.
             .when_some(details, |el, details| {
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .text_xs()
-                        .text_color(theme::muted())
-                        .when_some(dot_meaning(dot), |el, meaning| {
-                            el.child(
-                                div()
-                                    .id(("worktree-status", ix))
-                                    .flex_none()
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(dot_color(dot))
-                                    .tooltip(move |window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(meaning)
-                                            .build(window, cx)
-                                    }),
-                            )
-                        })
-                        .child(div().min_w_0().truncate().child(details)),
-                )
+                el.child(row_details(("worktree-status", ix), dot, details))
             })
             .child(options)
             .on_click(
                 cx.listener(move |this, _, window, cx| this.select(path.clone(), window, cx)),
             );
         row.context_menu(menu).into_any_element()
+    }
+
+    /// The ⋮ of a worktree's or folder's row, which opens `menu`.
+    fn row_options(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        path: &Path,
+        menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let menu_open = self.worktree_menu.as_deref() == Some(path);
+        let workspace = cx.entity().downgrade();
+        let open_path = path.to_path_buf();
+        // Over the row's right end, where the count is, so showing it
+        // moves nothing. Its background covers what's beneath.
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right(px(4.))
+            .flex()
+            .items_center()
+            .rounded_md()
+            .bg(if self.selected.as_deref() == Some(path) {
+                theme::selected()
+            } else {
+                theme::hover()
+            })
+            .when(!menu_open, |el| {
+                el.invisible().group_hover("worktree-row", |s| s.visible())
+            })
+            .child(
+                Button::new(id)
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_component::Icon::empty().path(Icon::EllipsisVertical.path()))
+                    .dropdown_menu_with_anchor(gpui::Anchor::TopRight, menu)
+                    // Kept visible while its menu is open, though the
+                    // pointer has left the row.
+                    .on_open_change(move |open, _, cx| {
+                        let open_path = open_path.clone();
+                        let open = *open;
+                        let _ = workspace.update(cx, |w, cx| {
+                            w.worktree_menu = open.then_some(open_path);
+                            cx.notify();
+                        });
+                    }),
+            )
     }
 
     /// The middle of the window, `width` wide.
@@ -6916,6 +7075,7 @@ impl Workspace {
         let project = self
             .project_of(&path)
             .and_then(|root| self.project(root))
+            .filter(|p| !p.is_folder)
             .map(|p| p.name.clone());
 
         let header = div()
@@ -7059,6 +7219,7 @@ impl Workspace {
             Some(Item::Since) => self.render_changes(path, Review::Since, cx),
             None => {
                 let (terminal_path, changes_path) = (path.to_path_buf(), path.to_path_buf());
+                let is_folder = self.is_folder(path);
                 div()
                     .size_full()
                     .flex()
@@ -7067,7 +7228,11 @@ impl Workspace {
                     .justify_center()
                     .gap_2()
                     .text_color(theme::muted())
-                    .child("Nothing open in this worktree.")
+                    .child(if is_folder {
+                        "Nothing open in this folder."
+                    } else {
+                        "Nothing open in this worktree."
+                    })
                     .child(
                         button(
                             "first-terminal",
@@ -7080,18 +7245,20 @@ impl Workspace {
                             },
                         )),
                     )
-                    .child(
-                        button(
-                            "first-changes",
-                            format!("See the changes ({})", shortcut_shift("G")),
+                    .when(!is_folder, |el| {
+                        el.child(
+                            button(
+                                "first-changes",
+                                format!("See the changes ({})", shortcut_shift("G")),
+                            )
+                            .text_color(theme::accent())
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.open_review(&changes_path, Review::Local, None, window, cx)
+                                },
+                            )),
                         )
-                        .text_color(theme::accent())
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.open_review(&changes_path, Review::Local, None, window, cx)
-                            },
-                        )),
-                    )
+                    })
                     .into_any_element()
             }
         }
@@ -8163,6 +8330,7 @@ impl Workspace {
                     .into_any_element()
             }
             Some(Modal::CleanUp(clean_up)) => self.render_clean_up(clean_up, viewport_height, cx),
+            Some(Modal::AddFolder(adding)) => self.render_add_folder(adding, viewport_height, cx),
             Some(Modal::GoToFile { .. } | Modal::AppSettings { .. }) | None => {
                 div().into_any_element()
             }
@@ -8200,7 +8368,7 @@ impl Workspace {
         // Dialogs that can be taller than the window scroll their middle.
         let (width, height) = match self.modal {
             Some(Modal::Settings { .. }) => (560., 760.),
-            Some(Modal::CleanUp(_)) => (620., 760.),
+            Some(Modal::CleanUp(_) | Modal::AddFolder(_)) => (620., 760.),
             _ => (520., 640.),
         };
         div()
@@ -8212,7 +8380,10 @@ impl Workspace {
             .justify_center()
             .bg(theme::overlay())
             .occlude()
-            .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx)))
+            .on_click(cx.listener(|this, _, window, cx| match this.modal {
+                Some(Modal::AddFolder(_)) => this.close_add_folder(window, cx),
+                _ => this.close_modal(window, cx),
+            }))
             .child(
                 div()
                     .id("modal")
@@ -8358,6 +8529,9 @@ mod scm_panel;
 
 #[path = "workspace_cleanup.rs"]
 mod clean_up;
+
+#[path = "workspace_folders.rs"]
+mod folders;
 
 #[path = "workspace_appearance.rs"]
 mod appearance;

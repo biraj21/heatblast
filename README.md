@@ -14,7 +14,7 @@ Editors like VS Code show one worktree at a time. Heatblast shows all of them, r
 
 ## What it does
 
-- **Projects and worktrees.** Add any Git repo; every worktree of every project shows up in one list, whoever made it.
+- **Projects and worktrees.** Add any Git repo, or a folder of them all at once; every worktree of every project shows up in one list, whoever made it.
 - **Terminals, several per worktree,** mainly for coding agents. A status dot shows which are working and which need a look. Switching worktrees never stops an agent.
 - **Review.** Each worktree's diff against its base branch, with syntax colours and word-level changes, plus its commit history. Commit and push from the Changes panel, which counts the commits a push would send.
 - **Search.** Find in Files across a worktree (Cmd-Shift-F), and find in a terminal's scrollback (Cmd-F).

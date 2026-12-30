@@ -12,6 +12,9 @@ use crate::{icons::Icon, theme};
 
 impl Workspace {
     pub(super) fn is_starred(&self, project: &Project, worktree: &Path) -> bool {
+        if project.is_folder {
+            return self.config.folder(&project.root).is_some_and(|f| f.starred);
+        }
         self.config
             .project(&project.root)
             .is_some_and(|p| p.starred.contains(worktree))
@@ -69,7 +72,10 @@ impl Workspace {
         let Some(root) = self.project_of(worktree).map(Path::to_path_buf) else {
             return;
         };
-        if let Some(project) = self.config.project_mut(&root) {
+        if let Some(folder) = self.config.folder_mut(&root) {
+            folder.starred = !folder.starred;
+            self.save_config(cx);
+        } else if let Some(project) = self.config.project_mut(&root) {
             if !project.starred.remove(worktree) {
                 project.starred.insert(worktree.to_path_buf());
             }

@@ -967,6 +967,25 @@ pub fn main_worktree(path: &Path) -> Result<PathBuf> {
     Ok(main.path.clone())
 }
 
+/// The project a folder someone picked is of: its repository's main
+/// worktree, or `None` for a plain folder, which is in no repository. One
+/// Git can't read is an error, so a broken repository, or one another user
+/// owns, is never taken for a plain folder.
+pub fn project_at(path: &Path) -> Result<Option<PathBuf>> {
+    let Err(error) = run(path, &["rev-parse", "--git-dir"]) else {
+        return main_worktree(path).map(Some);
+    };
+    // Git says this of an empty or half-deleted `.git` too.
+    let none = format!("{error:#}").contains("not a git repository (or any");
+    if none && std::fs::symlink_metadata(path.join(".git")).is_err() {
+        return Ok(None);
+    }
+    Err(error.context(format!(
+        "Git can't read the repository in {}",
+        crate::paths::display(path)
+    )))
+}
+
 /// The branch new worktrees start from and diffs compare against:
 /// `origin`'s default branch if known, else a local main, master or trunk,
 /// else one of those on `origin`. A remembered default that no longer
@@ -3659,6 +3678,20 @@ pub fn linked_git_dir(worktree: &Path) -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
+/// Whether what's at `worktree`, which the repository whose shared `.git`
+/// folder is `common` lists as a linked worktree, is another repository's.
+/// Git only looks for a `.git` there, so it goes on listing one that was
+/// deleted by hand once something else is cloned or checked out in its place.
+pub fn is_anothers(worktree: &Path, common: &Path) -> bool {
+    if worktree.join(".git").is_dir() {
+        return true;
+    }
+    let own = common.join("worktrees").canonicalize();
+    let dir = linked_git_dir(worktree).and_then(|dir| dir.canonicalize().ok());
+    // One that can't be read is left to Git, which says what's wrong.
+    matches!((own, dir), (Ok(own), Some(dir)) if dir.parent() != Some(&own))
+}
+
 /// Every file that differs from the compare point, committed or not, plus
 /// new files Git doesn't ignore: the same set the Changes view shows.
 pub fn changed_files(worktree: &Path, base: Option<&str>) -> Result<BTreeMap<PathBuf, FileStatus>> {
@@ -4202,6 +4235,22 @@ pub mod tests {
         assert!(home.ends_with("heatblast/workspaces"), "{home:?}");
         let path = default_worktree_path(&home, Path::new("/src/app"), "feat/login");
         assert_eq!(path, home.join("app").join("feat-login"));
+    }
+
+    #[test]
+    fn a_plain_folder_is_told_from_a_broken_repository() {
+        let (dir, repo) = repo();
+        std::fs::create_dir(repo.join("src")).unwrap();
+        assert_eq!(project_at(&repo.join("src")).unwrap(), Some(repo.clone()));
+        let plain = dir.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(project_at(&plain).unwrap(), None);
+        // An empty `.git`, and one that names a folder that's gone.
+        std::fs::create_dir(plain.join(".git")).unwrap();
+        assert!(project_at(&plain).is_err());
+        std::fs::remove_dir(plain.join(".git")).unwrap();
+        std::fs::write(plain.join(".git"), "gitdir: /gone\n").unwrap();
+        assert!(project_at(&plain).is_err());
     }
 
     #[test]
@@ -6338,5 +6387,28 @@ pub mod tests {
         assert_eq!(index_path(&linked), None);
         std::fs::write(&dot_git, "not a pointer\n").unwrap();
         assert_eq!(linked_git_dir(&linked), None);
+    }
+
+    #[test]
+    fn a_worktrees_path_can_be_another_repositorys_since() {
+        let (dir, repo) = repo();
+        let common = common_dir(&repo).unwrap();
+        let other = dir.path().join("other");
+        let path = dir.path().canonicalize().unwrap().join("feat");
+        let at = path.to_str().unwrap();
+        git(&repo, &["worktree", "add", "-q", "-b", "feat", at]);
+        assert!(!is_anothers(&path, &common));
+        std::fs::remove_dir_all(&path).unwrap();
+        assert!(!is_anothers(&path, &common), "it's gone");
+
+        let from = repo.to_str().unwrap();
+        git(&repo, &["clone", "-q", from, other.to_str().unwrap()]);
+        git(&other, &["worktree", "add", "-q", "-b", "theirs", at]);
+        assert!(is_anothers(&path, &common));
+        assert!(!is_anothers(&path, &common_dir(&other).unwrap()));
+
+        std::fs::remove_dir_all(&path).unwrap();
+        git(&repo, &["clone", "-q", from, at]);
+        assert!(is_anothers(&path, &common));
     }
 }

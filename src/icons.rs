@@ -46,6 +46,7 @@ icons! {
     FilePlus => "file-plus",
     FileText => "file-text",
     Files => "files",
+    Folder => "folder",
     FolderOpen => "folder-open",
     FolderPlus => "folder-plus",
     GitBranch => "git-branch",

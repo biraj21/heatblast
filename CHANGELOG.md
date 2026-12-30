@@ -5,6 +5,7 @@ What's new in each version, for the people who use Heatblast. The app's update w
 ## 0.3.0
 
 - See two tabs side by side, such as an agent and its changes. Click the button beside **+**, press Cmd-\ or drag a tab to a side of the window. Two terminals side by side come back that way after a restart.
+- Add a folder that isn't a Git repository, such as the one your repositories are in, and open terminals in it. Heatblast finds the repositories inside, up to two folders deep, and adds the ones you leave checked.
 - Heatblast tells you when there's a new version, with a button at the bottom left. It downloads and installs it when you say so.
 - The version is in the settings menu and in About Heatblast.
 - Needs macOS 12 or later.

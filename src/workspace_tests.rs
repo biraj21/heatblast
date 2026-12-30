@@ -9724,3 +9724,6 @@ async fn find_scrolls_sideways_to_the_whole_match(cx: &mut TestAppContext) {
 
 #[path = "split_tests.rs"]
 mod side_by_side;
+
+#[path = "folder_tests.rs"]
+mod plain_folders;

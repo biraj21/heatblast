@@ -24,7 +24,10 @@ static MARK: LazyLock<Arc<Image>> = LazyLock::new(|| {
 const REPOSITORY: &str = "https://github.com/biraj21/heatblast";
 
 const STEPS: [(&str, &str); 3] = [
-    ("Add your projects", "As many Git repositories as you like."),
+    (
+        "Add your projects",
+        "As many Git repositories as you like, or a folder of them.",
+    ),
     (
         "Create worktrees in each",
         "One per feature or fix: a branch in its own folder.",
@@ -75,7 +78,7 @@ impl Workspace {
     /// several, which one a new worktree would be in is a guess, so that's
     /// left to the + beside each.
     fn render_welcome_buttons(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let one = self.projects.len() == 1;
+        let one = self.projects.iter().filter(|p| !p.is_folder).count() == 1;
         div()
             .flex_none()
             .max_w_full()

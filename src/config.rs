@@ -30,6 +30,8 @@ pub struct Config {
     /// as version 1, and read as 0.
     pub version: u32,
     pub projects: Vec<ProjectConfig>,
+    /// Folders that aren't repositories, added for their terminals.
+    pub folders: Vec<FolderConfig>,
     pub layout: Layout,
     pub theme: Theme,
     /// The font of terminals, the editor and diffs.
@@ -47,6 +49,10 @@ struct ConfigFile {
     version: u32,
     #[serde(default)]
     projects: Vec<ProjectConfig>,
+    /// Apart from the projects, so a Heatblast from before it leaves these
+    /// alone instead of taking them for repositories.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folders: Vec<FolderConfig>,
     #[serde(default)]
     layout: LayoutFile,
     #[serde(
@@ -82,6 +88,7 @@ impl From<ConfigFile> for Config {
         Self {
             version: file.version,
             projects: file.projects,
+            folders: file.folders,
             layout: file.layout.layout,
             theme: file.theme,
             font: file.font,
@@ -96,6 +103,7 @@ impl From<Config> for ConfigFile {
         Self {
             version: config.version,
             projects: config.projects,
+            folders: config.folders,
             layout: LayoutFile {
                 layout: config.layout,
                 extra: config.layout_extra,
@@ -225,6 +233,31 @@ impl ProjectConfig {
     }
 }
 
+/// A folder that isn't a repository, such as the one several are cloned in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderConfig {
+    pub path: PathBuf,
+    /// The GitHub owner it's listed under, as picked when it was added or
+    /// since. `None` puts it with the projects that aren't on GitHub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starred: bool,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl FolderConfig {
+    pub fn new(path: PathBuf, owner: Option<String>) -> Self {
+        Self {
+            path,
+            owner,
+            starred: false,
+            extra: Extra::new(),
+        }
+    }
+}
+
 /// The version this Heatblast writes. It goes up only when an older
 /// Heatblast would misread the file, such as a field changing meaning. A new
 /// field with a default, like `layout.panel`, doesn't need it: an older copy
@@ -325,6 +358,14 @@ impl Config {
     pub fn project_mut(&mut self, path: &Path) -> Option<&mut ProjectConfig> {
         self.projects.iter_mut().find(|p| p.path == path)
     }
+
+    pub fn folder(&self, path: &Path) -> Option<&FolderConfig> {
+        self.folders.iter().find(|f| f.path == path)
+    }
+
+    pub fn folder_mut(&mut self, path: &Path) -> Option<&mut FolderConfig> {
+        self.folders.iter_mut().find(|f| f.path == path)
+    }
 }
 
 /// A three-way merge: `ours` and `theirs` both started from `base`. Each
@@ -355,6 +396,7 @@ pub fn merge(base: &Config, ours: &Config, theirs: &Config) -> Config {
     Config {
         version: VERSION,
         projects,
+        folders: merge_folders(&base.folders, &ours.folders, &theirs.folders),
         layout: merge_layout(&base.layout, &ours.layout, &theirs.layout),
         theme: pick(base.theme, ours.theme, theirs.theme),
         font: pick(base.font, ours.font, theirs.font),
@@ -378,6 +420,41 @@ fn merge_layout(base: &Layout, ours: &Layout, theirs: &Layout) -> Layout {
         starred: pick(base.starred, ours.starred, theirs.starred),
         side_tabs: pick(base.side_tabs, ours.side_tabs, theirs.side_tabs),
     }
+}
+
+/// As the projects are: ones added or removed here are, and what changed in
+/// one here wins.
+fn merge_folders(
+    base: &[FolderConfig],
+    ours: &[FolderConfig],
+    theirs: &[FolderConfig],
+) -> Vec<FolderConfig> {
+    fn find<'a>(list: &'a [FolderConfig], folder: &FolderConfig) -> Option<&'a FolderConfig> {
+        list.iter().find(|f| f.path == folder.path)
+    }
+    let mut merged = theirs.to_vec();
+    merged.retain(|f| find(base, f).is_none() || find(ours, f).is_some());
+    for folder in ours {
+        let before = find(base, folder);
+        if before == Some(folder) {
+            continue;
+        }
+        match merged.iter_mut().find(|f| f.path == folder.path) {
+            None => merged.push(folder.clone()),
+            Some(theirs) => {
+                // Added by both copies: each changed what isn't as it's added.
+                let added = FolderConfig::new(folder.path.clone(), None);
+                let before = before.unwrap_or(&added);
+                *theirs = FolderConfig {
+                    path: folder.path.clone(),
+                    owner: pick(&before.owner, &folder.owner, &theirs.owner).clone(),
+                    starred: pick(before.starred, folder.starred, theirs.starred),
+                    extra: merge_extra(&before.extra, &folder.extra, &theirs.extra),
+                };
+            }
+        }
+    }
+    merged
 }
 
 fn merge_project(base: &ProjectConfig, ours: &ProjectConfig, theirs: &mut ProjectConfig) {
@@ -497,6 +574,37 @@ mod tests {
         // A broken file is never saved over.
         assert!(config.save_merged(&Config::default(), &path, None).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "not json");
+    }
+
+    #[test]
+    fn folders_are_kept_and_merged_as_projects_are() {
+        let folder = |path: &str, owner: Option<&str>| {
+            FolderConfig::new(path.into(), owner.map(String::from))
+        };
+        // A file without any has no trace of them.
+        let text = serde_json::to_string(&Config::default()).unwrap();
+        assert!(!text.contains("folders"), "{text}");
+
+        let start = Config {
+            folders: vec![folder("/work", Some("acme")), folder("/old", None)],
+            ..Config::default()
+        };
+        let text = serde_json::to_string(&start).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), start);
+
+        // One copy moves /work, removes /old and adds /mine; the other stars
+        // /work and adds /theirs.
+        let (mut ours, mut theirs) = (start.clone(), start.clone());
+        ours.folders[0].owner = None;
+        ours.folders[1] = folder("/mine", None);
+        theirs.folders[0].starred = true;
+        theirs.folders.push(folder("/theirs", Some("acme")));
+        let mut work = folder("/work", None);
+        work.starred = true;
+        assert_eq!(
+            merge(&start, &ours, &theirs).folders,
+            [work, folder("/theirs", Some("acme")), folder("/mine", None)]
+        );
     }
 
     #[test]

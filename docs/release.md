@@ -8,7 +8,9 @@
 ## Release a version
 
 Set the version in `Cargo.toml`, run `cargo check` so `Cargo.lock` has it
-too, then commit and push. Once CI passes, tag that commit:
+too, and say what's new under that version in `CHANGELOG.md`: a few plain lines,
+which people see in the update window. Then commit and push. Once CI passes, tag
+that commit:
 
 ```sh
 git tag v0.2.0
@@ -18,14 +20,19 @@ git push origin v0.2.0
 `.github/workflows/release.yml` then builds `Heatblast.dmg` for Apple silicon,
 signs and notarizes it, and publishes it as a GitHub release. It runs the tests
 first, unless CI already passed for the same code, so waiting for CI is quicker.
-Nothing is published if a test fails, or if the tag isn't the version in
-`Cargo.toml`.
+Nothing is published if a test fails, if the tag isn't the version in
+`Cargo.toml`, or if `CHANGELOG.md` has nothing for it.
+
+Within about four hours, every open copy from 0.3.0 on offers the new version.
+So a bad release is best followed by a fixed one with a higher version: Sparkle
+never goes back to a lower one.
 
 To try it without publishing, use Actions → Release → Run workflow: the disk
-image is kept with the run.
+image and the appcast are kept with the run.
 
 `scripts/release-macos.sh` does the same on this Mac, without the tests, up to
-`target/release/Heatblast.dmg`. If Apple refuses it, the script prints why.
+`target/release/Heatblast.dmg` and `appcast.xml`. If Apple refuses it, the
+script prints why.
 
 ## Keys and accounts
 
@@ -221,6 +228,44 @@ refuses them unless the app has the entitlement, and macOS kills an app that
 asks without a reason in `Info.plist` (`NSMicrophoneUsageDescription` and
 the others). Everything else Heatblast does, running shells and Git as
 ordinary child processes and drawing with Metal, needs none.
+
+### Updates
+
+The app updates itself with [Sparkle](https://sparkle-project.org). Each release
+has two files: the disk image, and `appcast.xml`, which `scripts/make-appcast.sh`
+writes with Sparkle's own tool. It says which version the release is, what's new
+in it, and where its disk image is. The app reads the one in the latest release,
+at the address in `Info.plist`. Copies people already have keep asking there, so
+don't move the repository without leaving GitHub's redirect in place, and don't
+publish a release without an appcast.
+
+`scripts/sign-macos.sh` puts Sparkle in the app, without the parts only sandboxed
+apps need, and signs it from the inside out. `scripts/get-sparkle.sh` downloads
+it, at a fixed version and checksum. Builds of my own skip all this, so they
+never replace themselves with a release.
+
+**An update is trusted because it's signed with my Apple certificate**: Sparkle
+installs only an app that satisfies the signature of the one it replaces. A
+renewed certificate from the same Apple team does. Sparkle can also check a
+signing key of its own, which Heatblast goes without: it would be one more secret,
+kept in the same place as the certificate. Two things to know:
+
+- Moving to another Apple team, such as a company's, would leave every copy
+  unable to update. Before that, release a version with Sparkle's key
+  (`generate_keys`, then `SUPublicEDKey` in `Info.plist`): copies without one
+  accept an update that adds it. After that, the team can change, with two
+  things done from then on:
+  - Sign every release with that key, that version included, or copies refuse
+    it. It's all that vouches for the new team's first release, so don't change
+    the key and the team together. The workflow needs it as a secret, for
+    `generate_appcast --ed-key-file -`.
+  - A copy that missed that version would refuse the new team's. So keep that
+    version in the appcast beside the newest, keep its GitHub release, and pass
+    `--minimum-update-version` with it to `generate_appcast`: older copies are
+    then offered that one first. `make-appcast.sh` only ever lists the newest
+    version, so it has to change for this.
+- Sparkle 2.11.1 logs that going without its key is deprecated. Check that
+  before moving to a newer Sparkle, and add the key if it's needed by then.
 
 ### The disk image
 

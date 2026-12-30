@@ -5,9 +5,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, div, prelude::*, px};
+use gpui::{Context, prelude::*};
 
-use super::{Dot, Project, Workspace, Worktree, dot_color, icon_button_tinted};
+use super::{Dot, Project, Workspace, Worktree, corner_dot, dot_color, icon_button_tinted};
 use crate::{icons::Icon, theme};
 
 impl Workspace {
@@ -157,14 +157,8 @@ impl Workspace {
             .when(on, |el| el.bg(theme::selected()))
             .when(hidden, |el| {
                 el.child(
-                    div()
-                        .debug_selector(|| "hidden-needs-look".into())
-                        .absolute()
-                        .top(px(1.))
-                        .right(px(1.))
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(dot_color(Dot::NeedsYou)),
+                    corner_dot(dot_color(Dot::NeedsYou))
+                        .debug_selector(|| "hidden-needs-look".into()),
                 )
             })
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))

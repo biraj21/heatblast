@@ -1,5 +1,6 @@
 # Pushing a tag such as v0.2.0 builds Heatblast.dmg, signed and notarized, and
-# publishes it as a GitHub release. The tests run first, unless CI already
+# publishes it as a GitHub release, with the appcast.xml that tells the copies
+# people have about it. The tests run first, unless CI already
 # passed for the same code. Run by hand (Actions → Release → Run workflow), it
 # does everything but publish, and keeps the disk image with the run. The
 # secrets it needs are in docs/release.md.
@@ -39,6 +40,11 @@ jobs:
             echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version."
             exit 1
           fi
+      - name: Check that CHANGELOG.md says what's new
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          scripts/release-notes.sh "$version" > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
 
       # Nothing is released untested. If nothing CI looks at has changed since
       # it last passed, that's enough. If not, the tests run here, as in ci.yml:
@@ -122,11 +128,21 @@ jobs:
           path: target/release/Heatblast.dmg
           archive: false
           if-no-files-found: error
+      - name: Keep the appcast with the run
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/release/appcast.xml
+          archive: false
+          if-no-files-found: error
 
+      # Both files at once: the app looks for the appcast in the latest release,
+      # so there's never one without it.
       - name: Publish the release
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" target/release/Heatblast.dmg \
-            --verify-tag --title "Heatblast ${GITHUB_REF_NAME#v}" --generate-notes
+          gh release create "$GITHUB_REF_NAME" \
+            target/release/Heatblast.dmg target/release/appcast.xml \
+            --verify-tag --title "Heatblast ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md"

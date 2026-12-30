@@ -21,13 +21,23 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>11.0</string>
+	<string>12.0</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
+	<!-- Finding updates, for Sparkle, which only a release has. It looks as
+	     Heatblast opens and every 4 hours, without asking first whether it
+	     may, and downloads nothing until it's told to. The feed is a file in
+	     the latest GitHub release: scripts/make-appcast.sh. -->
+	<key>SUFeedURL</key>
+	<string>https://github.com/biraj21/heatblast/releases/latest/download/appcast.xml</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>14400</integer>
 	<!-- macOS asks the user on behalf of the app that started a program, so
 	     a program run in Heatblast's terminals that wants these is asked
 	     about as Heatblast. Without a reason here, it's refused or killed. -->

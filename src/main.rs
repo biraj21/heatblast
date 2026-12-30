@@ -40,6 +40,7 @@ mod text;
 mod text_input;
 mod theme;
 mod truncated;
+mod updates;
 mod watch;
 mod workspace;
 mod worktree_include;
@@ -58,7 +59,10 @@ use workspace::{
     ShowHistory, ShowSettings, ToggleLeftSidebar, ToggleRightSidebar, Workspace, Zoom,
 };
 
-actions!(heatblast, [Hide, HideOthers, ShowAll]);
+actions!(
+    heatblast,
+    [About, CheckForUpdates, Hide, HideOthers, ShowAll]
+);
 
 /// Shortcuts use Cmd on macOS. Elsewhere they use Ctrl+Shift, because plain
 /// Ctrl+letter belongs to the programs running in the terminal.
@@ -148,9 +152,16 @@ fn init(cx: &mut App) {
 /// so the native panels (Add Project's folder picker) get Cut, Copy, Paste
 /// and Undo too; in Heatblast's own views they send the code editor's
 /// actions, which the terminal and text fields also take.
-fn menus() -> Vec<Menu> {
+///
+/// A copy that can't update itself has no Check for Updates.
+fn menus(updates: bool) -> Vec<Menu> {
+    let mut about = vec![MenuItem::action("About Heatblast", About)];
+    if updates {
+        about.push(MenuItem::action("Check for Updates…", CheckForUpdates));
+    }
     vec![
-        Menu::new("Heatblast").items([
+        Menu::new("Heatblast").items(about.into_iter().chain([
+            MenuItem::separator(),
             MenuItem::action("Settings…", ShowSettings),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -160,7 +171,7 @@ fn menus() -> Vec<Menu> {
             MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
             MenuItem::action("Quit Heatblast", Quit),
-        ]),
+        ])),
         Menu::new("File").items([
             MenuItem::action("Add Project…", AddProject),
             MenuItem::action("New Worktree…", NewWorktree),
@@ -250,10 +261,14 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
             init(cx);
-            cx.set_menus(menus());
+            updates::install(cx);
+            cx.set_menus(menus(updates::can_check(cx)));
             system_keys::install(cx, system_keys::to_menu_bar);
             // With no window focused, menu items still need somewhere to go.
             cx.on_action(|_: &Quit, cx| quit_from_anywhere(cx));
+            #[cfg(target_os = "macos")]
+            cx.on_action(|_: &About, cx| updates::about(cx));
+            cx.on_action(|_: &CheckForUpdates, cx| updates::check(cx));
             cx.on_action(|_: &Hide, cx| cx.hide());
             cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
             cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());

@@ -5717,7 +5717,10 @@ fn theme_screenshots() {
                 terminal.read(cx).type_text(line);
                 w.toggle_app_settings(window, cx);
             })
-            .unwrap()
+            .unwrap();
+        // As a release looks when there's a newer one.
+        updates::install_with(Some(std::rc::Rc::new(|| true)), app);
+        updates::offer(Some("9.9.9".into()), app);
     });
     settle(&mut cx);
     for (font, name) in [
@@ -7511,6 +7514,105 @@ async fn a_theme_and_font_are_picked_and_kept(cx: &mut TestAppContext) {
     let (_again, _cx) = open(&mut cx, config_path);
     assert_eq!(theme::current(), Theme::CatppuccinLatte);
     assert_eq!(theme::mono_font(), MonoFont::System.family());
+}
+
+/// A new version is a button by the settings', or a dot on the button that
+/// shows the sidebar while it's hidden, and either way opens the updater only
+/// when clicked. The settings say which version this is.
+#[gpui::test]
+async fn an_update_is_offered_and_opened_only_when_asked(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let dir = tempfile::tempdir().unwrap();
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    let shown = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.run_until_parked();
+        cx.debug_bounds(selector).is_some()
+    };
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+
+    // Built from source: the version, and nothing to check with.
+    click(&mut cx, "app-settings");
+    assert!(shown(&mut cx, "version"));
+    assert!(!shown(&mut cx, "check-for-updates"));
+    cx.simulate_keystrokes("escape");
+
+    let opened = Rc::new(Cell::new(0));
+    let check = opened.clone();
+    cx.update(|_, cx| {
+        let check = move || {
+            check.set(check.get() + 1);
+            true
+        };
+        updates::install_with(Some(Rc::new(check)), cx);
+    });
+    assert!(!shown(&mut cx, "update"));
+    cx.update(|_, cx| updates::offer(Some("9.9.9".into()), cx));
+    assert!(shown(&mut cx, "update"));
+    assert!(!shown(&mut cx, "hidden-update"));
+    assert_eq!(opened.get(), 0, "it opened by itself");
+    click(&mut cx, "update");
+    assert_eq!(opened.get(), 1);
+
+    cx.dispatch_action(ToggleLeftSidebar);
+    assert!(!shown(&mut cx, "update"));
+    assert!(shown(&mut cx, "hidden-update"));
+    click(&mut cx, "toggle-left");
+    assert!(shown(&mut cx, "update"));
+
+    // Put off or skipped.
+    cx.update(|_, cx| updates::offer(None, cx));
+    assert!(!shown(&mut cx, "update"));
+
+    // The settings make way for the updater's window.
+    click(&mut cx, "app-settings");
+    click(&mut cx, "check-for-updates");
+    assert_eq!(opened.get(), 2);
+    workspace.read_with(&cx, |w, _| assert!(w.modal.is_none()));
+}
+
+/// Asked for updates while the updater is already looking by itself, it
+/// opens the updater's window once that's done, and only once, however many
+/// times it was asked.
+#[gpui::test]
+fn a_check_for_updates_waits_for_one_under_way(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let busy = Rc::new(Cell::new(true));
+    let opened = Rc::new(Cell::new(0));
+    let (is_busy, opens) = (busy.clone(), opened.clone());
+    cx.update(|cx| {
+        let check = move || {
+            if !is_busy.get() {
+                opens.set(opens.get() + 1);
+            }
+            !is_busy.get()
+        };
+        updates::install_with(Some(Rc::new(check)), cx);
+        updates::check(cx);
+    });
+    let wait = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+    };
+    wait(cx);
+    cx.update(updates::check);
+    wait(cx);
+    assert_eq!(opened.get(), 0);
+    busy.set(false);
+    wait(cx);
+    assert_eq!(opened.get(), 1, "once, for both");
+    wait(cx);
+    assert_eq!(opened.get(), 1, "it opened again");
+    cx.update(updates::check);
+    wait(cx);
+    assert_eq!(opened.get(), 2, "asked again later");
 }
 
 /// The settings work from the keyboard alone: their shortcut, the arrow

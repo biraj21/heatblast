@@ -25,7 +25,13 @@ It stays bare bones on purpose: terminals, a small editor and the diff, each in 
 
 ## Install
 
-Heatblast runs on macOS and is built from source. It isn't on Homebrew, and there's no download yet. It also compiles for Linux and Windows, but hasn't been run there.
+On a Mac with Apple silicon and macOS 12 or later, [download Heatblast](https://github.com/biraj21/heatblast/releases/latest/download/Heatblast.dmg), open it and drag the app to Applications. It checks for new versions by itself, and shows a button when there's one. It isn't on Homebrew.
+
+It also compiles for Linux and Windows, but hasn't been run there.
+
+## Build it from source
+
+A copy you build doesn't update itself.
 
 ### With a coding agent
 

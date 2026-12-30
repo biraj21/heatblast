@@ -57,6 +57,7 @@ use crate::terminal::{self, TerminalEvent, TerminalView};
 use crate::text_input::{FocusNext, FocusPrev, TextInput, TextInputEvent};
 use crate::theme;
 use crate::truncated;
+use crate::updates;
 use crate::watch::{self, Change, FileWatcher, Places, WatchEvent};
 use crate::worktree_include;
 
@@ -5561,6 +5562,18 @@ fn icon_button_tinted(
         .children(label)
 }
 
+/// A dot in the corner of an icon button, for something it hides. The button
+/// has to be `relative`.
+fn corner_dot(color: Hsla) -> gpui::Div {
+    div()
+        .absolute()
+        .top(px(1.))
+        .right(px(1.))
+        .size(px(6.))
+        .rounded_full()
+        .bg(color)
+}
+
 /// What the push button says beside its arrow, and on hover: how many
 /// commits a push would send, and where.
 fn push_label(unpushed: &scm::Unpushed, pushing: bool) -> (Option<SharedString>, SharedString) {
@@ -7008,7 +7021,18 @@ impl Workspace {
             Edge::Left => Icon::PanelLeft,
             Edge::Right => Icon::PanelRight,
         };
+        // The button that installs an update is in the left sidebar.
+        let hides_update = edge == Edge::Left && !open && updates::on_offer(cx).is_some();
         icon_button_tinted(id, icon, None, color)
+            .debug_selector(move || id.into())
+            .relative()
+            .when(hides_update, |el| {
+                el.child(corner_dot(theme::accent()).debug_selector(|| "hidden-update".into()))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new("Show the sidebar: there's an update")
+                            .build(window, cx)
+                    })
+            })
             .on_click(cx.listener(move |this, _, window, cx| this.toggle_sidebar(edge, window, cx)))
     }
 

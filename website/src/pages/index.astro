@@ -46,10 +46,15 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
       <nav>
         <button class="button download" popovertarget="downloads">
           Download
+          <span id="version"></span>
           <ChevronDown size={18} />
         </button>
         <div id="downloads" popover>
           <a href={download}>Mac (Apple silicon)</a>
+          <a href={`${repo}#build-it-from-source`} target="_blank">
+            Linux and Windows
+            <small>from source, untested</small>
+          </a>
         </div>
         <a class="button secondary" href={repo} target="_blank">
           <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
@@ -61,7 +66,7 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
           GitHub
         </a>
       </nav>
-      <p class="note">Free and open source. Needs a Mac with Apple silicon.</p>
+      <p class="note">Free and open source, under the MIT license.</p>
       <button class="screenshot" popovertarget="full" title="Enlarge">
         <Image
           src={screenshot}
@@ -102,6 +107,22 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
         Biraj
       </a>
     </footer>
+    <script>
+      // The latest release's version, asked for once per tab, as a release
+      // doesn't rebuild the site. If GitHub doesn't answer, it isn't shown.
+      let version = sessionStorage.getItem("version");
+      if (!version) {
+        const response = await fetch(
+          "https://api.github.com/repos/biraj21/heatblast/releases/latest",
+        ).catch(() => null);
+        if (response?.ok) {
+          const release: { tag_name: string } = await response.json();
+          version = release.tag_name.replace(/^v/, "");
+          sessionStorage.setItem("version", version);
+        }
+      }
+      document.querySelector("#version")!.textContent = version;
+    </script>
   </body>
 </html>
 
@@ -197,6 +218,14 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
     anchor-name: --download;
   }
 
+  #version {
+    font-weight: 400;
+  }
+
+  #version:empty {
+    display: none;
+  }
+
   /* Under the button. A browser that can't do that shows it mid-screen. */
   #downloads {
     position-anchor: --download;
@@ -217,6 +246,7 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
 
   #downloads a {
     display: block;
+    text-align: left;
     padding: 9px 14px;
     border-radius: 6px;
     text-decoration: none;
@@ -224,6 +254,11 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
 
   #downloads a:hover {
     background: #2f333d;
+  }
+
+  #downloads small {
+    display: block;
+    color: var(--muted);
   }
 
   .secondary {
@@ -296,6 +331,33 @@ const preview = await getImage({ src: screenshot, width: 1200, format: "jpg" });
 
   :root:has(#full:popover-open) {
     overflow: hidden;
+  }
+
+  /* Phones: both buttons in one row, and the screenshot in view. */
+  @media (max-width: 480px) {
+    main {
+      padding-top: 16px;
+    }
+
+    main > img {
+      width: 64px;
+      height: auto;
+    }
+
+    nav {
+      gap: 8px;
+      margin-top: 18px;
+    }
+
+    .button {
+      gap: 6px;
+      padding-inline: clamp(10px, 3.2vw, 18px);
+      font-size: 16px;
+    }
+
+    .screenshot {
+      margin-top: 20px;
+    }
   }
 
   section {

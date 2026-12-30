@@ -27,7 +27,7 @@ It stays bare bones on purpose: terminals, a small editor and the diff, each in 
 
 On a Mac with Apple silicon and macOS 12 or later, [download Heatblast](https://github.com/biraj21/heatblast/releases/latest/download/Heatblast.dmg), open it and drag the app to Applications. It checks for new versions by itself, and shows a button when there's one. It isn't on Homebrew.
 
-It also compiles for Linux and Windows, but hasn't been run there.
+There's no download for [Linux and Windows](#linux-and-windows), only the source.
 
 ## Build it from source
 
@@ -52,6 +52,18 @@ scripts/install-macos.sh
 ```
 
 This builds `Heatblast.app`, puts it in `/Applications` and opens it. To update, run `git pull` and then the script again.
+
+### Linux and Windows
+
+Untested: the code is checked against both, but I've never built or run it there. If you'd like to try, you need Rust 1.91 or newer and what Zed's guide lists for [Linux](https://zed.dev/docs/development/linux) or [Windows](https://zed.dev/docs/development/windows), as both apps use GPUI. Then:
+
+```sh
+git clone https://github.com/biraj21/heatblast.git
+cd heatblast
+cargo run --release
+```
+
+[Open an issue](https://github.com/biraj21/heatblast/issues) to say how it went.
 
 ### Instructions for agents
 

@@ -56,7 +56,7 @@ const facts = {
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
-    <meta name="theme-color" content="#15161a" />
+    <meta name="theme-color" content="#161412" />
     <link rel="icon" type="image/png" href={icon.src} />
     <link rel="canonical" href={Astro.site} />
     <meta property="og:type" content="website" />
@@ -196,14 +196,16 @@ const facts = {
 </html>
 
 <style>
-  /* The colours of the app's own dark theme (src/theme.rs), and its logo's orange. */
+  /* The colours of Heatblast Dark, the app's own theme (src/theme.rs). */
   :root {
     color-scheme: dark;
-    --bg: #15161a;
-    --border: #2c2e35;
-    --text: #d5d7dd;
-    --muted: #8b8f9a;
-    --flame: #ff8a00;
+    --bg: #161412;
+    --panel: #231f1b;
+    --selected: #3a2e26;
+    --border: #332c27;
+    --text: #e6dfd8;
+    --muted: #a89d93;
+    --flame: #ff8a3d;
   }
 
   body {
@@ -253,6 +255,7 @@ const facts = {
 
   a {
     color: var(--text);
+    text-decoration-color: var(--flame);
     text-underline-offset: 4px;
   }
 
@@ -280,7 +283,7 @@ const facts = {
   }
 
   .button:hover {
-    background: #ffa033;
+    background: #ffa261;
   }
 
   .download {
@@ -301,7 +304,7 @@ const facts = {
     padding: 6px;
     border: 1px solid var(--border);
     border-radius: 10px;
-    background: #202227;
+    background: var(--panel);
     box-shadow: 0 12px 32px #0008;
   }
 
@@ -322,7 +325,7 @@ const facts = {
   }
 
   #downloads a:hover {
-    background: #2f333d;
+    background: var(--selected);
   }
 
   #downloads small {
@@ -332,12 +335,12 @@ const facts = {
 
   .secondary {
     border-color: var(--border);
-    background: #202227;
+    background: var(--panel);
     color: var(--text);
   }
 
   .secondary:hover {
-    background: #2f333d;
+    background: var(--selected);
   }
 
   .note {
@@ -358,7 +361,7 @@ const facts = {
   }
 
   .screenshot:hover {
-    border-color: var(--muted);
+    border-color: var(--flame);
   }
 
   .screenshot img {
@@ -376,7 +379,7 @@ const facts = {
     max-height: none;
     padding: 0;
     border: 0;
-    background: #0e0f12f2;
+    background: #100e0cf2;
   }
 
   #full button {

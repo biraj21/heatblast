@@ -9,7 +9,7 @@ It's a native app, written in Rust on [GPUI](https://gpui.rs/), the GPU-drawn UI
 ## What it does
 
 - Projects and worktrees: add any Git repo, or a folder of them all at once. Every worktree of every project is in one list, whichever tool made it.
-- Terminals, several per worktree, mainly for coding agents. A status dot shows which are working and which need a look. Switching worktrees never stops an agent.
+- Terminals, several per worktree, mainly for coding agents. A flame shows which agents are working, which are done and which need you. Switching worktrees never stops an agent.
 - Review: each worktree's diff against its base branch, with syntax colours and word-level changes, and its commit history. Commit and push from the same panel.
 - Split view: two tabs side by side, such as an agent and its changes.
 - Search: find in files across a worktree, and in a terminal's scrollback.

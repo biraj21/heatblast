@@ -742,6 +742,8 @@ pub struct Workspace {
     starred_folded: HashSet<PathBuf>,
     /// The worktree whose options menu is open, so its button stays shown.
     worktree_menu: Option<PathBuf>,
+    /// The worktree whose name is being typed, if one is.
+    renaming: Option<rename::Renaming>,
     /// While one of the tabs is dragged.
     tab_drag: Option<split::TabDrag>,
     /// Where the shown tabs' content was last drawn in the window.
@@ -954,6 +956,7 @@ impl Workspace {
             removing: HashSet::new(),
             worktrees_home,
             worktree_menu: None,
+            renaming: None,
             cut_labels: Default::default(),
             sidebar_scroll: gpui::ScrollHandle::new(),
             other_scroll: gpui::ScrollHandle::new(),
@@ -3078,6 +3081,13 @@ impl Workspace {
     }
 
     fn push(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        // It could go to `origin` by the old name, and the new one track that.
+        if self.is_being_renamed(&path) {
+            let name = self.worktree_title(&path);
+            self.show_error(format!("{name} is being renamed. Push again after that."));
+            cx.notify();
+            return;
+        }
         if !self.pushing.insert(path.clone()) {
             return;
         }
@@ -3779,8 +3789,8 @@ impl Workspace {
     }
 
     /// Forgets everything kept about a worktree that's going: its tabs,
-    /// diff and tree, refreshes waiting for it, what it ignores, whether
-    /// it's being deleted or pushed, its star, and the selection. Every way a
+    /// diff and tree, refreshes waiting for it, what it ignores, whether it's
+    /// being deleted, pushed or renamed, its star, and the selection. Every way a
     /// worktree goes comes here, so none leaves part of it behind. Its row
     /// and its saved terminals are for the caller: a worktree Git stopped
     /// listing keeps both while it has tabs.
@@ -3794,6 +3804,9 @@ impl Workspace {
         self.forget_star(worktree, cx);
         if self.worktree_menu.as_deref() == Some(worktree) {
             self.worktree_menu = None;
+        }
+        if self.renaming_of(worktree).is_some() {
+            self.renaming = None;
         }
         if self.selected.as_deref() == Some(worktree) {
             self.selected = None;
@@ -6876,6 +6889,8 @@ impl Workspace {
         } else {
             "Star Worktree"
         };
+        let can_rename = Self::branch_to_rename(worktree).is_some();
+        let renaming = self.renaming_of(&path);
         let menu_path = path.clone();
         let menu_label = label.clone();
         let menu_workspace = cx.entity().downgrade();
@@ -6887,6 +6902,7 @@ impl Workspace {
             let full = path.to_string_lossy().into_owned();
             let copy_icon = || gpui_component::Icon::new(gpui_component::IconName::Copy);
             let (workspace, star_path) = (menu_workspace.clone(), path.clone());
+            let (rename_in, rename_path) = (menu_workspace.clone(), path.clone());
             let menu = menu
                 .item(
                     PopupMenuItem::new(star_label)
@@ -6895,6 +6911,16 @@ impl Workspace {
                             let _ = workspace.update(cx, |w, cx| w.toggle_star(&star_path, cx));
                         }),
                 )
+                .when(can_rename, |menu| {
+                    menu.item(
+                        PopupMenuItem::new("Rename…")
+                            .icon(gpui_component::Icon::empty().path(Icon::Pencil.path()))
+                            .on_click(move |_, window, cx| {
+                                let _ = rename_in
+                                    .update(cx, |w, cx| w.start_rename(&rename_path, window, cx));
+                            }),
+                    )
+                })
                 .separator()
                 .item(
                     PopupMenuItem::new("Copy Worktree Name")
@@ -6960,7 +6986,6 @@ impl Workspace {
             .py_1()
             .relative()
             .rounded_md()
-            .cursor_pointer()
             .when(is_selected, |el| el.bg(theme::selected()))
             .when(!is_selected && !menu_open, |el| {
                 el.hover(|s| s.bg(theme::hover()))
@@ -6969,37 +6994,72 @@ impl Workspace {
             // The name, its whole self on hover when it doesn't fit, then its
             // marks just after it, so every name starts in the same place.
             .child(
-                div().flex().items_center().child(
-                    truncated::label(
-                        ("worktree-name", ix),
-                        crate::paths::display(&path).into(),
-                        label.into(),
-                        (!marks.is_empty()).then(|| {
-                            const GAP: f32 = 6.;
-                            const SIZE: f32 = 13.;
-                            let width = px((GAP + SIZE) * marks.len() as f32);
-                            let marks = marks.into_iter().map(|(icon, color)| {
-                                icon.sized(px(SIZE), color).ml(px(GAP)).into_any_element()
-                            });
-                            let marks = div().flex_none().flex().children(marks);
-                            (marks.into_any_element(), width)
-                        }),
-                        &self.cut_labels,
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .child(
+                        truncated::label(
+                            ("worktree-name", ix),
+                            crate::paths::display(&path).into(),
+                            label.into(),
+                            (!marks.is_empty()).then(|| {
+                                const GAP: f32 = 6.;
+                                const SIZE: f32 = 13.;
+                                let width = px((GAP + SIZE) * marks.len() as f32);
+                                let marks = marks.into_iter().map(|(icon, color)| {
+                                    icon.sized(px(SIZE), color).ml(px(GAP)).into_any_element()
+                                });
+                                let marks = div().flex_none().flex().children(marks);
+                                (marks.into_any_element(), width)
+                            }),
+                            &self.cut_labels,
+                        )
+                        .when(missing, |el| el.text_color(theme::faint()).line_through())
+                        .when(renaming.is_some(), |el| el.invisible()),
                     )
-                    .when(missing, |el| el.text_color(theme::faint()).line_through()),
-                ),
-            )
-            // What's in it, smaller, under the name: its terminals, led by
-            // the status dot while one is working or needs a look, and how
-            // many files changed.
-            .when_some(details, |el, details| {
-                el.child(row_details(("worktree-status", ix), dot, details))
-            })
-            .child(options)
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.select(path.clone(), window, cx)),
+                    // Over the name, which still takes its room, and wider by
+                    // its own edge, so typing starts where the name did and
+                    // nothing moves.
+                    .when_some(renaming, |el, renaming| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(-5.))
+                                .right(px(-5.))
+                                .flex()
+                                .items_center()
+                                .child(renaming.input.clone()),
+                        )
+                    }),
             );
-        row.context_menu(menu).into_any_element()
+        // Why the name typed won't do, in place of the details, on as many
+        // lines as it takes.
+        if let Some(error) = renaming.and_then(|renaming| renaming.error.clone()) {
+            let error = div()
+                .debug_selector(|| "rename-error".into())
+                .text_xs()
+                .text_color(theme::red())
+                .child(error);
+            return row.child(error).into_any_element();
+        }
+        // What's in it, smaller, under the name: its terminals, led by
+        // the status dot while one is working or needs a look, and how
+        // many files changed.
+        let row = row.when_some(details, |el, details| {
+            el.child(row_details(("worktree-status", ix), dot, details))
+        });
+        // A click in the field is for its text, not to open the worktree.
+        if renaming.is_some() {
+            return row.into_any_element();
+        }
+        row.cursor_pointer()
+            .child(options)
+            .on_click(cx.listener(move |this, _, window, cx| this.select(path.clone(), window, cx)))
+            .context_menu(menu)
+            .into_any_element()
     }
 
     /// The ⋮ of a worktree's or folder's row, which opens `menu`.
@@ -8648,6 +8708,9 @@ mod project_avatars;
 
 #[path = "workspace_settings.rs"]
 mod settings;
+
+#[path = "workspace_rename.rs"]
+mod rename;
 
 #[path = "workspace_starred.rs"]
 mod starred;

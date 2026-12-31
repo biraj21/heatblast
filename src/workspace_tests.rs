@@ -8377,6 +8377,201 @@ async fn a_star_goes_with_its_worktree(cx: &mut TestAppContext) {
     });
 }
 
+/// The name being typed in a worktree's row, and what's wrong with it.
+fn rename_field(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Option<(String, Option<String>)> {
+    cx.run_until_parked();
+    workspace.read_with(cx, |w, cx| {
+        let renaming = w.renaming.as_ref()?;
+        let typed = renaming.input.read(cx).text().to_string();
+        Some((typed, renaming.error.as_ref().map(|e| e.to_string())))
+    })
+}
+
+/// Rename, in a worktree's menu, turns its name into a field where it was,
+/// and Enter renames its branch. The folder and all that's kept by it stay.
+#[gpui::test]
+async fn a_worktree_is_renamed_in_its_row(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "feat");
+    cx.update(|window, _| window.activate_window());
+    let config_path = dir.path().join("config.json");
+    run_git(&root, &["update-ref", "refs/remotes/origin/feat", "main"]);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.select(wt.clone(), window, cx);
+        w.toggle_star(&wt, cx);
+        w.save_base_branch(&root, Some("refs/heads/feat"), cx);
+    });
+    cx.run_until_parked();
+    let branch = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| w.worktree(&wt).unwrap().entry.branch.clone())
+    };
+
+    let row = cx.debug_bounds("worktree-feat").unwrap();
+    let none = gpui::Modifiers::none();
+    cx.simulate_mouse_down(row.center(), MouseButton::Right, none);
+    cx.simulate_mouse_up(row.center(), MouseButton::Right, none);
+    cx.run_until_parked();
+    // After Unstar.
+    cx.simulate_keystrokes("down down enter");
+    assert_eq!(
+        rename_field(&workspace, &mut cx),
+        Some(("feat".into(), None))
+    );
+    assert_eq!(cx.debug_bounds("worktree-feat").unwrap(), row);
+
+    // Esc leaves it alone, and so does the name it has.
+    cx.simulate_input("nothing");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(rename_field(&workspace, &mut cx), None);
+    let rename = |cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |w, window, cx| w.start_rename(&wt, window, cx));
+        cx.run_until_parked();
+    };
+    rename(&mut cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(rename_field(&workspace, &mut cx), None);
+    assert!(has_branch(&root, "feat"));
+
+    // A name that won't do is said, and stays to fix it. It's all picked, so
+    // typing replaces it.
+    rename(&mut cx);
+    cx.simulate_input("main");
+    cx.simulate_keystrokes("enter");
+    wait_for(&mut cx, "the refusal", |cx| {
+        rename_field(&workspace, cx).is_some_and(|(_, error)| error.is_some())
+    });
+    let (typed, error) = rename_field(&workspace, &mut cx).unwrap();
+    assert_eq!(typed, "main");
+    assert_eq!(error.as_deref(), Some("another branch has this name"));
+    let one_line = cx.debug_bounds("rename-error").unwrap().size.height;
+    // A longer reason is all there, on more lines.
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("a name that is much too long to be said on one line of its row");
+    cx.simulate_keystrokes("enter");
+    wait_for(&mut cx, "the longer refusal", |cx| {
+        rename_field(&workspace, cx).is_some_and(|(_, error)| error.is_some())
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rename-error").unwrap().size.height >= one_line * 2.);
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("login");
+    assert_eq!(
+        rename_field(&workspace, &mut cx),
+        Some(("login".into(), None))
+    );
+    cx.simulate_keystrokes("enter");
+    wait_for(&mut cx, "the new name", |cx| {
+        branch(cx).as_deref() == Some("login")
+    });
+    assert_eq!(rename_field(&workspace, &mut cx), None);
+    assert!(has_branch(&root, "login") && !has_branch(&root, "feat"));
+    assert!(cx.debug_bounds("worktree-login").is_some());
+    let text = workspace.read_with(&cx, |w, _| {
+        assert_eq!(w.selected.as_ref(), Some(&wt));
+        assert_eq!(w.worktree_title(&wt), "app / login");
+        said(w).unwrap()
+    });
+    assert!(text.contains("origin still has feat"), "{text}");
+    wait_for(&mut cx, "the config", |_| {
+        let project = &Config::load(&config_path).unwrap().projects[0];
+        project.base_branch.as_deref() == Some("refs/heads/login") && project.starred.contains(&wt)
+    });
+
+    // The main worktree's name isn't one to change.
+    let main = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[0].entry.path.clone());
+    workspace.update_in(&mut cx, |w, window, cx| w.start_rename(&main, window, cx));
+    assert_eq!(rename_field(&workspace, &mut cx), None);
+}
+
+/// As in the file tree, a click elsewhere keeps the name typed. With no
+/// field left to say it under, a notice says why it couldn't be used.
+#[gpui::test]
+async fn clicking_away_renames_a_worktree(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, _) = load_with_worktree(cx, &dir, &root, "feat");
+    cx.update(|window, _| window.activate_window());
+    let none = gpui::Modifiers::none();
+    let type_and_leave = |name: &str, cx: &mut VisualTestContext| {
+        // From the ⋮ at its row's end this time.
+        cx.run_until_parked();
+        let row = cx.debug_bounds("worktree-feat").unwrap();
+        let options = gpui::point(row.right() - px(14.), row.center().y);
+        cx.simulate_mouse_move(options, None, none);
+        cx.simulate_click(options, none);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down down enter");
+        assert_eq!(rename_field(&workspace, cx), Some(("feat".into(), None)));
+        assert!(workspace.read_with(cx, |w, _| w.worktree_menu.is_none()));
+        cx.simulate_input(name);
+        // A click in the field is for its text.
+        let field = cx.debug_bounds("worktree-feat").unwrap();
+        cx.simulate_click(field.origin + gpui::point(px(30.), px(14.)), none);
+        assert_eq!(rename_field(&workspace, cx), Some((name.into(), None)));
+        let main = cx.debug_bounds("worktree-main").unwrap().center();
+        cx.simulate_click(main, none);
+    };
+    type_and_leave("main", &mut cx);
+    wait_for(&mut cx, "the notice", |cx| {
+        workspace.read_with(cx, |w, _| said(w).is_some())
+    });
+    let text = workspace.read_with(&cx, |w, _| said(w).unwrap());
+    assert_eq!(
+        text,
+        "Couldn't rename feat to main: another branch has this name"
+    );
+    assert_eq!(rename_field(&workspace, &mut cx), None);
+    assert!(has_branch(&root, "feat"));
+
+    type_and_leave("login", &mut cx);
+    wait_for(&mut cx, "the new name", |_| has_branch(&root, "login"));
+    wait_for(&mut cx, "its row", |cx| {
+        cx.debug_bounds("worktree-login").is_some()
+    });
+    assert!(!has_branch(&root, "feat"));
+}
+
+/// A push sends the branch by the name it has as it starts, and has that
+/// tracked, so neither starts while the other is under way.
+#[gpui::test]
+async fn a_worktree_isnt_pushed_while_its_renamed(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    let (workspace, mut cx, wt) = load_with_worktree(cx, &dir, &root, "feat");
+    cx.update(|window, _| window.activate_window());
+    let type_name = |cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |w, window, cx| w.start_rename(&wt, window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("login");
+    };
+    type_name(&mut cx);
+    workspace.update(&mut cx, |w, _| w.pushing.insert(wt.clone()));
+    cx.simulate_keystrokes("enter");
+    let (_, error) = rename_field(&workspace, &mut cx).unwrap();
+    assert!(error.unwrap().contains("being pushed"));
+    cx.simulate_keystrokes("escape");
+    workspace.update(&mut cx, |w, _| w.pushing.remove(&wt));
+
+    type_name(&mut cx);
+    workspace.update_in(&mut cx, |w, window, cx| {
+        w.commit_rename(window, cx);
+        // Too late to call off, so it doesn't let a push through.
+        let input = w.renaming.as_ref().unwrap().input.clone();
+        input.update(cx, |_, cx| cx.emit(TextInputEvent::Cancel));
+    });
+    workspace.update(&mut cx, |w, cx| {
+        assert!(w.is_being_renamed(&wt));
+        w.push(wt.clone(), cx);
+        assert!(w.pushing.is_empty());
+        assert!(said(w).unwrap().contains("is being renamed"));
+    });
+    wait_for(&mut cx, "the new name", |cx| {
+        workspace.read_with(cx, |w, _| w.renaming.is_none())
+    });
+    assert!(has_branch(&root, "login") && !has_branch(&root, "feat"));
+}
+
 /// An owner's picture is downloaded once for all of their projects and kept
 /// on disk; without one, nothing is said.
 #[gpui::test]

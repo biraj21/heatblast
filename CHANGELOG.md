@@ -2,6 +2,10 @@
 
 What's new in each version, for the people who use Heatblast. The app's update window and the GitHub release both show a version's part of this file.
 
+## Next
+
+- Rename a worktree from its menu, in the list. That renames its branch; its folder stays where it is, and everything open in it keeps running.
+
 ## 0.3.1
 
 - History has a line between a branch's own commits and the ones its base branch already has, so you can see what's new at a glance.

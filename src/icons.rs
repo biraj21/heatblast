@@ -59,6 +59,7 @@ icons! {
     PanelLeft => "panel-left",
     PanelRight => "panel-right",
     PanelTop => "panel-top",
+    Pencil => "pencil",
     Plus => "plus",
     RefreshCw => "refresh-cw",
     Search => "search",

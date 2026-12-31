@@ -5995,8 +5995,8 @@ fn theme_screenshots() {
     shoot(&mut cx, "many-top-tabs".into());
     // A program that sets only the background, to each theme's text colour.
     for (theme, color) in [
-        (theme::Theme::HeatblastLight, "#24272e"),
-        (theme::Theme::HeatblastDark, "#d5d7dd"),
+        (theme::Theme::HeatblastLight, "#2e241d"),
+        (theme::Theme::HeatblastDark, "#e6dfd8"),
     ] {
         cx.update(|app| {
             window
@@ -7875,7 +7875,7 @@ async fn settings_are_picked_with_the_keyboard(cx: &mut TestAppContext) {
     let workspace = window.root(&mut cx).unwrap();
     cx.dispatch_action(ShowSettings);
     // From the theme that's on, and no further than the first or last.
-    cx.simulate_keystrokes("up down down");
+    cx.simulate_keystrokes("up down down down");
     assert_eq!(
         theme::current(),
         Theme::HeatblastDark,

@@ -4,6 +4,7 @@ What's new in each version, for the people who use Heatblast. The app's update w
 
 ## Next
 
+- A new look: Heatblast Dark and Heatblast Light are now warm, with the logo's orange. If you never picked a theme, you'll see the dark one after updating. The old dark colours are still in the settings, as One Dark.
 - Rename a worktree from its menu, in the list. That renames its branch; its folder stays where it is, and everything open in it keeps running.
 
 ## 0.3.1

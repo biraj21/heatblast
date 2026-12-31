@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn builds_the_256_colour_table() {
-        assert_eq!(default_color(1), rgb(0xe06c75));
+        assert_eq!(default_color(1), rgb(theme::palette().ansi[1]));
         assert_eq!(default_color(16), Rgb { r: 0, g: 0, b: 0 });
         assert_eq!(
             default_color(231),
@@ -195,7 +195,7 @@ mod tests {
         let mut colors = Colors::default();
         assert_eq!(
             resolve(Color::Named(NamedColor::Red), &colors),
-            rgb(0xe06c75)
+            rgb(theme::palette().ansi[1])
         );
         colors[NamedColor::Red as usize] = Some(rgb(0x123456));
         assert_eq!(

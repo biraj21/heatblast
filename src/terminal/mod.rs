@@ -22,6 +22,8 @@ pub mod mouse;
 mod scheme;
 pub mod shell_history;
 pub mod snapshot;
+pub mod status;
+mod watched;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -66,12 +68,13 @@ use unicode_width::UnicodeWidthStr;
 use foreground::{children, open_file};
 pub use shell_history::ShellHistory;
 
-use crate::agents::{self, Running};
+use crate::agents::{self, Agent, Running};
 use crate::file_tree::DraggedFile;
 use crate::icons::Icon;
 use crate::text::{clamp_utf16, utf16_len, utf16_slice};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::{paths, theme};
+use status::{Heat, Reports};
 
 const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 1.35;
@@ -80,8 +83,6 @@ const PADDING: f32 = 8.;
 /// the size it had (see `prepare_frame`).
 const MIN_COLS: usize = 20;
 const MIN_ROWS: usize = 2;
-/// Output within this long counts as "working" for the status dots.
-pub const ACTIVE_FOR: Duration = Duration::from_secs(2);
 /// A shell that ends this soon after starting never got going, whatever its
 /// exit code says, so its tab stays open to show what it printed.
 const STARTUP: Duration = Duration::from_secs(3);
@@ -256,7 +257,16 @@ pub enum TerminalEvent {
     /// ended as soon as it started, stays open with its exit code shown, so
     /// what it printed can be read.
     Exited,
-    Bell,
+    /// Its flame, or the program it runs, isn't what it was.
+    Changed,
+}
+
+/// What a terminal's agent is doing, by what the agent itself reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Flame {
+    pub heat: Heat,
+    /// Whose it is, for a sentence: `Claude`.
+    pub who: SharedString,
 }
 
 pub struct TerminalView {
@@ -268,9 +278,16 @@ pub struct TerminalView {
     started: Instant,
     exit_status: Option<ExitStatus>,
     last_output: Option<Instant>,
-    /// Whether the terminal is the tab on screen. One that isn't redraws
-    /// only when its status dot would change.
+    /// Whether the terminal is the tab on screen. One that isn't doesn't
+    /// redraw for output.
     on_screen: bool,
+    /// What its program reported, which the PTY thread writes down, and what
+    /// that comes to, as last worked out.
+    reports: Arc<FairMutex<Reports>>,
+    flame: Option<Flame>,
+    /// The last command typed, as the shell tells it just before running it,
+    /// also written down by the PTY thread. Empty if it doesn't tell.
+    typed: Arc<FairMutex<String>>,
     replies: Arc<AtomicUsize>,
     asked_scheme: scheme::Asked,
     reply_budget: ReplyBudget,
@@ -354,6 +371,8 @@ pub struct Foreground {
     /// `None` for a program that can't be typed back, such as one whose
     /// arguments aren't text.
     pub running: Option<Running>,
+    /// The last command typed when this was worked out.
+    typed: String,
 }
 
 /// How long a restored terminal waits for its shell's line editor before
@@ -411,6 +430,8 @@ pub struct Spawned {
     events: mpsc::UnboundedReceiver<TermEvent>,
     replies: Arc<AtomicUsize>,
     asked_scheme: scheme::Asked,
+    reports: Arc<FairMutex<Reports>>,
+    typed: Arc<FairMutex<String>>,
     #[cfg(unix)]
     process: (i32, std::fs::File),
     history: Option<ShellHistory>,
@@ -427,7 +448,7 @@ impl Spawned {
 /// The PTY thread, which hands back the PTY when it stops.
 #[cfg(unix)]
 type PtyThread = std::thread::JoinHandle<(
-    EventLoop<scheme::Watched, EventProxy>,
+    EventLoop<watched::Watched, EventProxy>,
     alacritty_terminal::event_loop::State,
 )>;
 
@@ -623,7 +644,15 @@ fn spawn_with(
     let process = (pty.child().id() as i32, pty.file().try_clone()?);
 
     let asked_scheme = scheme::Asked::default();
-    let pty = scheme::Watched::new(pty, asked_scheme.clone());
+    let reports = Arc::new(FairMutex::new(Reports::default()));
+    let typed = Arc::new(FairMutex::new(String::new()));
+    let pty = watched::Watched::new(
+        pty,
+        asked_scheme.clone(),
+        reports.clone(),
+        typed.clone(),
+        proxy.clone(),
+    );
     let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
     let sender = event_loop.channel();
     let thread = event_loop.spawn();
@@ -643,6 +672,8 @@ fn spawn_with(
         events,
         replies,
         asked_scheme,
+        reports,
+        typed,
         #[cfg(unix)]
         process,
         history,
@@ -658,6 +689,8 @@ impl TerminalView {
             mut events,
             replies,
             asked_scheme,
+            reports,
+            typed,
             #[cfg(unix)]
             process,
             history,
@@ -703,6 +736,9 @@ impl TerminalView {
             exit_status: None,
             last_output: None,
             on_screen: true,
+            reports,
+            flame: None,
+            typed,
             replies,
             asked_scheme,
             reply_budget: ReplyBudget::new(),
@@ -753,8 +789,48 @@ impl TerminalView {
         self.last_output
     }
 
-    pub fn is_active(&self) -> bool {
-        self.last_output.is_some_and(|at| at.elapsed() < ACTIVE_FOR)
+    /// What its agent is doing, or `None` if no agent is open in it.
+    pub fn flame(&self) -> Option<&Flame> {
+        self.flame.as_ref()
+    }
+
+    /// The terminal is on screen, in the window being used: what finished in
+    /// it has been seen.
+    pub fn look(&mut self) {
+        self.reports.lock().look();
+        self.flame = self.work_out_flame();
+    }
+
+    fn work_out_flame(&self) -> Option<Flame> {
+        let running = self.foreground.as_ref().and_then(|f| f.running.as_ref());
+        let agent = match running {
+            Some(Running::Agent { agent, .. }) => Some(*agent),
+            _ => None,
+        };
+        let reports = self.reports.lock();
+        // An agent that reports nothing, as an old version doesn't, is only
+        // known to be open.
+        let (heat, app) = reports
+            .heat()
+            .or_else(|| agent.map(|_| (Heat::Quiet, None)))?;
+        let who = match (app, agent) {
+            (Some(app), _) => match Agent::from_app(app) {
+                Some(agent) => agent.name().into(),
+                None => app.to_string().into(),
+            },
+            (None, Some(agent)) => agent.name().into(),
+            (None, None) => "A program".into(),
+        };
+        Some(Flame { heat, who })
+    }
+
+    /// Works the flame out again, and tells the workspace if it changed.
+    fn update_flame(&mut self, cx: &mut Context<Self>) {
+        let flame = self.work_out_flame();
+        if self.flame != flame {
+            self.flame = flame;
+            cx.emit(TerminalEvent::Changed);
+        }
     }
 
     /// Whether something other than the shell, like an agent, is running:
@@ -828,13 +904,32 @@ impl TerminalView {
     /// Looks at what's in the foreground again. A program seen before costs
     /// three system calls; a new one is read and classed once. Returns whether
     /// it changed, and draws the view again then: what runs shows in it,
-    /// such as the find bar's note for an agent.
+    /// such as the find bar's note for an agent. What a program that's gone
+    /// reported goes with it.
     pub fn poll_foreground(&mut self, cx: &mut Context<Self>) -> bool {
         let changed = self.read_foreground();
         if changed {
+            cx.emit(TerminalEvent::Changed);
             cx.notify();
         }
+        self.reports.lock().only_from(self.program_in_front());
+        self.update_flame(cx);
         changed
+    }
+
+    /// The process group in front, or `None` at the shell's prompt, and on
+    /// Windows, which has no such thing.
+    fn program_in_front(&self) -> Option<i32> {
+        if self.exited {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            let (shell, file) = &self.process;
+            foreground::foreground_group(file).filter(|group| group != shell)
+        }
+        #[cfg(not(unix))]
+        None
     }
 
     fn read_foreground(&mut self) -> bool {
@@ -843,15 +938,19 @@ impl TerminalView {
             let (shell, file) = &self.process;
             if let Some(group) = foreground::foreground_group(file).filter(|g| g != shell) {
                 // Never clone a long argv or environment for an unchanged job.
+                // One seen before the shell's word of it was read is looked
+                // at again.
+                let typed = self.typed.lock().clone();
                 if let Some(known) = &self.foreground
                     && known.process.id.pid == group
                     && known.process.id.is_current()
+                    && known.typed == typed
                 {
                     return false;
                 }
                 if let Some(process) = foreground::process(group) {
                     let running = agents::classify(
-                        &process.argv,
+                        &agents::as_typed(&process.argv, &typed),
                         process.exe.as_deref(),
                         process.env("PATH").map(|p| p.as_os_str()),
                     )
@@ -861,7 +960,11 @@ impl TerminalView {
                             || foreground::current_dir(process.id.pid),
                         )
                     });
-                    self.foreground = Some(Foreground { process, running });
+                    self.foreground = Some(Foreground {
+                        process,
+                        running,
+                        typed,
+                    });
                     return true;
                 }
             }
@@ -880,6 +983,7 @@ impl TerminalView {
         if let Some(Foreground {
             process,
             running: Some(Running::Agent { agent, session, .. }),
+            ..
         }) = &mut self.foreground
             && process.id == program
             && agent.valid_session(&id)
@@ -1335,12 +1439,10 @@ impl TerminalView {
         }
         match event {
             TermEvent::Wakeup => {
-                let was_active = self.is_active();
                 self.last_output = Some(Instant::now());
                 self.find_after_output(cx);
-                // Off screen, output only shows as the status dot turning on.
-                // The workspace's timer turns it off again.
-                if self.on_screen || !was_active {
+                self.update_flame(cx);
+                if self.on_screen {
                     cx.notify();
                 }
             }
@@ -1351,7 +1453,6 @@ impl TerminalView {
                 self.set_title((!title.is_empty()).then(|| title.to_string().into()), cx);
             }
             TermEvent::ResetTitle => self.set_title(None, cx),
-            TermEvent::Bell => cx.emit(TerminalEvent::Bell),
             // Replies to programs that ask the terminal a question, such as
             // where the cursor is. Some programs wait for the answer.
             TermEvent::PtyWrite(text) => {
@@ -1393,10 +1494,11 @@ impl TerminalView {
                         Some(message) => self.show_message(&message),
                         None => cx.emit(TerminalEvent::Exited),
                     }
+                    self.poll_foreground(cx);
                     cx.notify();
                 }
             }
-            TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {}
+            TermEvent::Bell | TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {}
         }
     }
 
@@ -4581,6 +4683,160 @@ mod tests {
             "it ignores SIGHUP"
         );
         assert!(gone_within(pid, HANGUP_GRACE + Duration::from_secs(5)));
+    }
+
+    /// Stands in for an agent: it reports each line typed to it.
+    #[gpui::test]
+    async fn its_flame_is_what_the_program_reports(cx: &mut TestAppContext) {
+        let (view, mut cx) = open(cx).await;
+        let wait_for_flame = |cx: &mut VisualTestContext, expected: Option<(Heat, &str)>| {
+            let started = Instant::now();
+            loop {
+                cx.run_until_parked();
+                let flame = view.update(cx, |view, cx| {
+                    view.poll_foreground(cx);
+                    view.flame().map(|flame| (flame.heat, flame.who.clone()))
+                });
+                if flame == expected.map(|(heat, who)| (heat, who.to_string().into())) {
+                    return;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "{flame:?}, not {expected:?}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        };
+        let say = |cx: &mut VisualTestContext, text: &str| {
+            view.update(cx, |view, _| view.type_text(&format!("{text}\r")))
+        };
+        // Output alone, and another program, light nothing.
+        say(&mut cx, "echo hello-$((40+2))");
+        wait_for_screen(&view, &mut cx, "the output", |s| s.contains("hello-42"));
+        wait_for_flame(&mut cx, None);
+
+        let agent = r#"sh -c 'stty -echo; echo start-$((40+2)); while read -r l; do printf "\033]7501;%s\033\\" "$l"; done'"#;
+        say(&mut cx, agent);
+        wait_for_screen(&view, &mut cx, "the agent", |s| s.contains("start-42"));
+        wait_for_flame(&mut cx, None);
+        say(&mut cx, "state=idle:app=claude-code");
+        wait_for_flame(&mut cx, Some((Heat::Quiet, "Claude")));
+        say(&mut cx, "state=working:app=claude-code");
+        wait_for_flame(&mut cx, Some((Heat::Working, "Claude")));
+        // Silence isn't the end of it.
+        std::thread::sleep(Duration::from_millis(2500));
+        wait_for_flame(&mut cx, Some((Heat::Working, "Claude")));
+        view.update(&mut cx, |view, _| view.look());
+        say(&mut cx, "state=blocked:kind=permission:app=claude-code");
+        wait_for_flame(&mut cx, Some((Heat::NeedsYou, "Claude")));
+        view.update(&mut cx, |view, _| view.look());
+        wait_for_flame(&mut cx, Some((Heat::NeedsYou, "Claude")));
+        // Declined, which isn't done.
+        say(&mut cx, "state=idle:app=claude-code");
+        wait_for_flame(&mut cx, Some((Heat::Quiet, "Claude")));
+        say(&mut cx, "state=done:app=claude-code");
+        wait_for_flame(&mut cx, Some((Heat::Done, "Claude")));
+        view.update(&mut cx, |view, _| view.look());
+        wait_for_flame(&mut cx, Some((Heat::Quiet, "Claude")));
+
+        // Killed while it works, it can't say so.
+        say(&mut cx, "state=working:app=codex");
+        wait_for_flame(&mut cx, Some((Heat::Working, "Codex")));
+        view.update(&mut cx, |view, _| view.type_keys("\x03"));
+        wait_for_flame(&mut cx, None);
+    }
+
+    /// An agent stops waiting for the answer once a later question, which
+    /// every terminal knows, is answered.
+    #[gpui::test]
+    async fn answers_whether_reports_are_understood_first(cx: &mut TestAppContext) {
+        let (view, mut cx) = open(cx).await;
+        view.update(&mut cx, |view, _| {
+            view.type_text("clear; sh -c 'printf \"\\033]7501;?\\033\\134\\033[c\"; cat'\r")
+        });
+        let screen = wait_for_screen(&view, &mut cx, "the answers", |s| s.contains("[?6c"));
+        let screen: String = screen.lines().map(str::trim_end).collect();
+        assert!(
+            screen.contains(r"^[]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth^[\^[[?6c"),
+            "{screen}"
+        );
+        view.update(&mut cx, |view, _| view.type_keys("\x03"));
+    }
+
+    /// A launcher that hands over by a full path, as pnpm's does, comes back
+    /// as it was typed. The same program by its path comes back by that.
+    #[gpui::test]
+    async fn a_launcher_comes_back_as_it_was_typed(cx: &mut TestAppContext) {
+        if !user_shell().ends_with("/zsh") {
+            return;
+        }
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("bin/hb-tool");
+        std::fs::create_dir(tool.parent().unwrap()).unwrap();
+        let program = dir.path().join("bin/../global/v1/hb-tool");
+        let program = program.to_str().unwrap();
+        std::fs::create_dir_all(dir.path().join("global/v1")).unwrap();
+        std::os::unix::fs::symlink("/bin/sleep", program).unwrap();
+        std::fs::write(&tool, format!("#!/bin/sh\nexec '{program}' \"$@\"\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let history = ShellHistory::open(&dir.path().join("history"), None);
+        let spawned = spawn(dir.path(), Some(history)).unwrap();
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), move |window, cx| {
+                    cx.new(|cx| TerminalView::new(spawned, window, cx))
+                })
+            })
+            .await
+            .unwrap();
+        let view = window.root(cx).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let bin = tool.parent().unwrap().display();
+        view.update(&mut cx, |view, _| {
+            view.type_text(&format!(
+                "path=('{bin}' $path); setopt hist_ignore_space hist_ignore_dups\r"
+            ))
+        });
+        let mut runs = |typed: &str, expected: &str| {
+            view.update(&mut cx, |view, _| view.type_text(&format!("{typed}\r")));
+            let started = Instant::now();
+            loop {
+                cx.run_until_parked();
+                let running = view.update(&mut cx, |view, cx| view.running_to_save(cx));
+                // Not the launcher, which is there first.
+                let handed_over = view.read_with(&cx, |view, _| {
+                    let argv = view.foreground().map(|f| &f.process.argv);
+                    argv.is_some_and(|argv| argv[0] == *program)
+                });
+                if handed_over {
+                    assert_eq!(running, Some(command(expected)));
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "{running:?}, not {expected}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            view.update(&mut cx, |view, _| view.type_keys("\x03"));
+            // Gone before the next, which can look just like it.
+            while view.update(&mut cx, |view, cx| {
+                view.poll_foreground(cx);
+                view.foreground().is_some()
+            }) {
+                assert!(started.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        };
+        // Twice, though zsh's history only has the first.
+        runs("hb-tool 30", "hb-tool 30");
+        runs("hb-tool 30", "hb-tool 30");
+        // The history leaves this out, for the space before it.
+        let by_path = shlex::try_join([program, "30"]).unwrap();
+        runs(&format!(" '{program}' 30"), &by_path);
+        runs("hb-tool 30", "hb-tool 30");
     }
 
     #[gpui::test]

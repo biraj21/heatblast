@@ -16,8 +16,8 @@ use gpui::{
 
 use super::split::{Place, Side};
 use super::{
-    CHANGES_ICON, Dot, DraggedTab, DropOnto, Item, Session, TabLabel, Workspace, close_icon,
-    dot_element, icon_button, shortcut, sidebar_hint, tab_folder_hint, unsaved_dot,
+    CHANGES_ICON, DraggedTab, DropOnto, Item, Session, TabLabel, Workspace, close_icon, flames,
+    icon_button, shortcut, sidebar_hint, tab_folder_hint, unsaved_dot,
 };
 use crate::editor::Disk;
 use crate::icons::Icon;
@@ -37,7 +37,8 @@ const TOP_MAX_WIDTH: f32 = 240.;
 
 /// What a tab says, wherever it's drawn.
 struct Tab {
-    marker: AnyElement,
+    /// An icon before the title. A terminal has none without an agent.
+    marker: Option<AnyElement>,
     title: SharedString,
     /// Tells it from another with the same title.
     detail: Option<String>,
@@ -85,13 +86,12 @@ impl Workspace {
         match item {
             Item::Terminal { view, number } => {
                 let view = view.read(cx);
-                let dot = if view.is_active() {
-                    Dot::Working
-                } else {
-                    Dot::Idle
-                };
+                let flame = view.flame().map(|flame| {
+                    let id = ("tab-flame", *number);
+                    self.render_flame(id, flame.heat, flames::sentence(flame.heat, &flame.who, 1))
+                });
                 Tab {
-                    marker: dot_element(dot).into_any_element(),
+                    marker: flame.map(|flame| flame.into_any_element()),
                     title: view
                         .title()
                         .unwrap_or_else(|| format!("Terminal {number}").into()),
@@ -110,7 +110,7 @@ impl Workspace {
                 let within = editor.path().strip_prefix(path).unwrap_or(editor.path());
                 let marker = file_icons::file_icon(editor.path()).into_any_element();
                 Tab {
-                    marker,
+                    marker: Some(marker),
                     title: name.into(),
                     detail,
                     whole: Some(paths::display(within).into()),
@@ -121,7 +121,7 @@ impl Workspace {
             Item::Local => {
                 let n = session.scm.changed_files;
                 Tab {
-                    marker: CHANGES_ICON.view(theme::yellow()).into_any_element(),
+                    marker: Some(CHANGES_ICON.view(theme::yellow()).into_any_element()),
                     title: match n {
                         0 => "Changes".into(),
                         n => format!("Changes ({n})").into(),
@@ -136,7 +136,7 @@ impl Workspace {
                 let since = session.diff.since();
                 let changes = self.worktree(path).and_then(|w| w.changes());
                 Tab {
-                    marker: CHANGES_ICON.view(theme::muted()).into_any_element(),
+                    marker: Some(CHANGES_ICON.view(theme::muted()).into_any_element()),
                     title: match changes {
                         Some(n) if n > 0 => format!("Since {since} ({n})").into(),
                         _ => format!("Since {since}").into(),
@@ -276,13 +276,15 @@ impl Workspace {
                 .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
                     this.drop_tab(dragged, DropOnto::Tab(drop_item.clone()), window, cx)
                 }))
-                .child(
-                    // As wide as an icon, so titles line up in the list.
-                    div()
-                        .flex_none()
-                        .when(side, |el| el.w(px(16.)).flex().justify_center())
-                        .child(marker),
-                )
+                .when(side || marker.is_some(), |el| {
+                    el.child(
+                        // As wide as an icon, so titles line up in the list.
+                        div()
+                            .flex_none()
+                            .when(side, |el| el.w(px(16.)).flex().justify_center())
+                            .children(marker),
+                    )
+                })
                 .child(
                     div()
                         .debug_selector(|| format!("tab-title-{ix}"))

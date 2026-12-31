@@ -21,7 +21,7 @@ use gpui_component::{Disableable as _, Sizable as _};
 
 use super::{
     Job, Modal, Notice, Project, ProjectKind, ProjectState, Workspace, Worktree, button,
-    outlined_button, plural, row_details, scm_panel, scrolling, sticky, worktree_details,
+    outlined_button, plural, scm_panel, scrolling, sticky,
 };
 use crate::config::FolderConfig;
 use crate::git::{self, WorktreeEntry};
@@ -486,9 +486,7 @@ impl Workspace {
         let is_selected = self.selected.as_ref() == Some(&path);
         let menu_open = self.worktree_menu.as_ref() == Some(&path);
         let starred = self.is_starred(project, &path);
-        let session = self.sessions.get(&path);
-        let terminals = session.map_or(0, |s| s.terminals().count());
-        let dot = self.dot(&path, cx);
+        let under_name = self.render_under_name(("folder-status", ix), &path, None, cx);
         let menu = self.folder_menu(project, cx);
         let options = self.row_options(("folder-options", ix), &path, menu.clone(), cx);
         let name = project.name.clone();
@@ -533,9 +531,7 @@ impl Workspace {
                             }),
                         ),
                 )
-                .when_some(worktree_details(terminals, None), |el, details| {
-                    el.child(under().child(row_details(("folder-status", ix), dot, details)))
-                })
+                .children(under_name.map(|line| under().child(line)))
                 .when_some(project.error.clone(), |el, error| {
                     el.child(under().text_xs().text_color(theme::red()).child(error))
                 })

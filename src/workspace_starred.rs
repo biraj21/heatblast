@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use gpui::{Context, prelude::*};
 
-use super::{Dot, Project, Workspace, Worktree, corner_dot, dot_color, icon_button_tinted};
+use super::{Project, Workspace, Worktree, corner_dot, icon_button_tinted};
+use crate::terminal::status::Heat;
 use crate::{icons::Icon, theme};
 
 impl Workspace {
@@ -136,8 +137,8 @@ impl Workspace {
         std::mem::swap(&mut self.sidebar_scroll, &mut self.other_scroll);
     }
 
-    /// The button that does, with a dot when a worktree it hides needs a
-    /// look.
+    /// The button that does, with a dot when an agent in a worktree it hides
+    /// finished or needs you.
     pub(super) fn render_starred_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let on = self.config.layout.starred;
         let hidden = on
@@ -147,7 +148,9 @@ impl Workspace {
                 .flat_map(|project| project.worktrees.iter().map(move |w| (project, w)))
                 .map(|(project, w)| (project, &w.entry.path))
                 .any(|(project, path)| {
-                    self.dot(path, cx) == Dot::NeedsYou && !self.is_starred(project, path)
+                    let flame = self.flame_in(path, cx);
+                    flame.is_some_and(|(heat, _)| heat >= Heat::Done)
+                        && !self.is_starred(project, path)
                 });
         let (color, tip) = match (on, hidden) {
             (false, _) => (theme::muted(), "Show only starred worktrees"),
@@ -162,10 +165,7 @@ impl Workspace {
             .relative()
             .when(on, |el| el.bg(theme::selected()))
             .when(hidden, |el| {
-                el.child(
-                    corner_dot(dot_color(Dot::NeedsYou))
-                        .debug_selector(|| "hidden-needs-look".into()),
-                )
+                el.child(corner_dot(theme::yellow()).debug_selector(|| "hidden-needs-look".into()))
             })
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| this.show_starred(!on, cx)))

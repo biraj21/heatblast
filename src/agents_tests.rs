@@ -129,6 +129,37 @@ fn scripts_started_through_their_shebang_are_named_as_typed() {
     assert_eq!(typed, os(&["/bin/sh", "./nope.sh"]));
 }
 
+/// As pnpm installs itself: what runs is a path with a version in it, which
+/// an update removes. Only what was typed says it was by name.
+#[test]
+fn a_program_is_named_as_it_was_typed() {
+    let path = "/Users/me/Library/pnpm/bin/../global/v11/8285/node_modules/pnpm/pnpm";
+    let line = |argv: &[&str], typed: &str| {
+        let argv = os(argv);
+        let running = classify(&as_typed(&argv, typed), None, None).unwrap();
+        shlex::split(&running.command_line().unwrap()).unwrap()
+    };
+    let ran = [path, "run", "dev", "a b"];
+    for typed in ["pnpm run dev 'a b'", "  pnpm  run dev a\\ b "] {
+        assert_eq!(line(&ran, typed), ["pnpm", "run", "dev", "a b"]);
+    }
+    let by_path = format!("{path} run dev 'a b'");
+    for typed in [
+        "",
+        by_path.as_str(),
+        // Another command, or not the whole of it.
+        "pnpm run build 'a b'",
+        "pnpm run dev",
+        "pnpm run dev 'a b' c",
+        "npm run dev 'a b'",
+        "cd web && pnpm run dev 'a b'",
+        "pnpm run dev 'a b",
+    ] {
+        assert_eq!(line(&ran, typed), ran, "{typed:?}");
+    }
+    assert_eq!(line(&["git", "pull"], "git pull"), ["git", "pull"]);
+}
+
 // ---------- Agents ----------
 
 #[test]
@@ -1369,4 +1400,31 @@ fn an_interpreter_on_a_relative_path_folder_is_the_one_that_ran() {
         saved(&format!("rel:{}", abs.display()), None),
         "codex resume"
     );
+}
+
+/// A launcher runs its program by a path nobody typed, so what's shown has
+/// only its name. What's typed back keeps the path, which is sure to run.
+#[test]
+fn a_program_is_shown_without_its_folder() {
+    for (line, shown) in [
+        (
+            "/Users/me/Library/pnpm/bin/../global/v11/8285/node_modules/pnpm/pnpm run dev",
+            "pnpm run dev",
+        ),
+        (
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/git pull",
+            "git pull",
+        ),
+        (
+            "'/Users/me/My Tools/serve' --port 3000",
+            "serve --port 3000",
+        ),
+        ("git pull", "git pull"),
+        ("./dev.sh", "./dev.sh"),
+        ("vim /Users/me/notes.md", "vim /Users/me/notes.md"),
+    ] {
+        let running = Running::Command { line: line.into() };
+        assert_eq!(running.label(), shown);
+        assert_eq!(running.command_line().as_deref(), Some(line));
+    }
 }

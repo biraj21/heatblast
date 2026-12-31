@@ -1,4 +1,4 @@
-//! Colours and fonts for the whole app, in one place: the four themes, the
+//! Colours and fonts for the whole app, in one place: the five themes, the
 //! two fonts code is shown in, and which of them are on.
 
 use std::borrow::Cow;
@@ -75,14 +75,17 @@ pub enum Theme {
     #[default]
     HeatblastDark,
     HeatblastLight,
+    /// The default up to 0.3.1, when it was called Heatblast Dark.
+    OneDark,
     CatppuccinMocha,
     CatppuccinLatte,
 }
 
 impl Theme {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::HeatblastDark,
         Self::HeatblastLight,
+        Self::OneDark,
         Self::CatppuccinMocha,
         Self::CatppuccinLatte,
     ];
@@ -91,6 +94,7 @@ impl Theme {
         match self {
             Self::HeatblastDark => "Heatblast Dark",
             Self::HeatblastLight => "Heatblast Light",
+            Self::OneDark => "One Dark",
             Self::CatppuccinMocha => "Catppuccin Mocha",
             Self::CatppuccinLatte => "Catppuccin Latte",
         }
@@ -113,6 +117,7 @@ impl Theme {
         match self {
             Self::HeatblastDark => &HEATBLAST_DARK,
             Self::HeatblastLight => &HEATBLAST_LIGHT,
+            Self::OneDark => &ONE_DARK,
             Self::CatppuccinMocha => &CATPPUCCIN_MOCHA,
             Self::CatppuccinLatte => &CATPPUCCIN_LATTE,
         }
@@ -135,6 +140,8 @@ pub struct Palette {
     pub green: u32,
     pub yellow: u32,
     pub red: u32,
+    /// An agent's flame: orange, whatever the accent is.
+    pub flame: u32,
     pub added_bg: u32,
     pub removed_bg: u32,
     pub added_word_bg: u32,
@@ -156,7 +163,47 @@ pub struct Palette {
     pub ansi: [u32; 16],
 }
 
+/// The logo's flame on warm charcoal. Orange is the accent, so numbers in
+/// code, orange in most themes, are a pale clay here, and red leans to pink.
 const HEATBLAST_DARK: Palette = Palette {
+    app_bg: 0x161412,
+    sidebar_bg: 0x1c1917,
+    panel_bg: 0x231f1b,
+    border: 0x332c27,
+    hover: 0x29231f,
+    selected: 0x3a2e26,
+    text: 0xe6dfd8,
+    muted: 0xa89d93,
+    faint: 0x736960,
+    accent: 0xff8a3d,
+    green: 0xa8c77e,
+    yellow: 0xf0c674,
+    red: 0xf07178,
+    flame: 0xff8a3d,
+    added_bg: 0xa8c77e1f,
+    removed_bg: 0xf071781f,
+    added_word_bg: 0xa8c77e4d,
+    removed_word_bg: 0xf0717855,
+    hunk_bg: 0xff8a3d14,
+    overlay: 0x000000a0,
+    syntax_keyword: 0xd8a0d0,
+    syntax_comment: 0x948a80,
+    syntax_cyan: 0x82c4bc,
+    syntax_number: 0xe3a88a,
+    terminal_bg: 0x100e0c,
+    terminal_fg: 0xe6dfd8,
+    terminal_selection: 0x4a3a2e,
+    find_match: 0x5c4a1e,
+    terminal_find_current: 0xa86b12,
+    editor_find_selection: 0xc2926f4d,
+    ansi: [
+        0x2a2420, 0xf07178, 0xa8c77e, 0xf0c674, 0x82aee0, 0xd8a0d0, 0x82c4bc, 0xc4bab0, //
+        0x73685f, 0xf78b91, 0xbad892, 0xf8d58f, 0x9cc1ec, 0xe6b6df, 0x9ad6ce, 0xf2ece6,
+    ],
+};
+
+/// Atom's One Dark colours, on a darker background than Atom's.
+const ONE_DARK: Palette = Palette {
     app_bg: 0x15161a,
     sidebar_bg: 0x1b1c21,
     panel_bg: 0x202227,
@@ -170,6 +217,7 @@ const HEATBLAST_DARK: Palette = Palette {
     green: 0x98c379,
     yellow: 0xe5c07b,
     red: 0xe06c75,
+    flame: 0xd19a66,
     added_bg: 0x98c3791f,
     removed_bg: 0xe06c751f,
     added_word_bg: 0x98c37955,
@@ -192,41 +240,43 @@ const HEATBLAST_DARK: Palette = Palette {
     ],
 };
 
-/// Its terminal's "white" is a grey: programs write text in it, and white
-/// on white couldn't be read.
+/// The same flame on warm paper, its orange burnt dark enough to read. Its
+/// terminal's "white" is a grey: programs write text in it, and white on
+/// white couldn't be read.
 const HEATBLAST_LIGHT: Palette = Palette {
-    app_bg: 0xfbfbfc,
-    sidebar_bg: 0xf2f3f5,
-    panel_bg: 0xffffff,
-    border: 0xdcdfe4,
-    hover: 0xe8ebf0,
-    selected: 0xdfe3ea,
-    text: 0x24272e,
-    muted: 0x5f6470,
-    faint: 0x868c98,
-    accent: 0x2467bd,
-    green: 0x38762a,
-    yellow: 0x8f5f00,
-    red: 0xbd323c,
-    added_bg: 0x38762a1c,
-    removed_bg: 0xbd323c18,
-    added_word_bg: 0x38762a45,
-    removed_word_bg: 0xbd323c3d,
-    hunk_bg: 0x2467bd12,
+    app_bg: 0xfdfaf6,
+    sidebar_bg: 0xf7f0e8,
+    panel_bg: 0xfffdfa,
+    border: 0xe8dccf,
+    hover: 0xf1e5d8,
+    selected: 0xfadcc4,
+    text: 0x2e241d,
+    muted: 0x6e5f53,
+    faint: 0x958678,
+    accent: 0xc2410c,
+    green: 0x4a7020,
+    yellow: 0x8a5c00,
+    red: 0xb4233f,
+    flame: 0xc2410c,
+    added_bg: 0x4a70201c,
+    removed_bg: 0xb4233f18,
+    added_word_bg: 0x4a702045,
+    removed_word_bg: 0xb4233f3d,
+    hunk_bg: 0xc2410c12,
     overlay: 0x00000059,
-    syntax_keyword: 0x8a3fb0,
-    syntax_comment: 0x6b717d,
-    syntax_cyan: 0x0e7280,
-    syntax_number: 0xa04d10,
-    terminal_bg: 0xffffff,
-    terminal_fg: 0x24272e,
-    terminal_selection: 0xc9dcf5,
-    find_match: 0xf7e3a1,
+    syntax_keyword: 0x8c3a84,
+    syntax_comment: 0x7a6c60,
+    syntax_cyan: 0x17706a,
+    syntax_number: 0x9a4f38,
+    terminal_bg: 0xfffdfa,
+    terminal_fg: 0x2e241d,
+    terminal_selection: 0xf7d9bf,
+    find_match: 0xf9e2a0,
     terminal_find_current: 0xf2b63d,
-    editor_find_selection: 0x2467bd3d,
+    editor_find_selection: 0xe4700f3d,
     ansi: [
-        0x24272e, 0xbd323c, 0x38762a, 0x8f5f00, 0x2467bd, 0x8a3fb0, 0x0e7280, 0x6b717d, //
-        0x5f6470, 0xa8242e, 0x2c6320, 0x7a5000, 0x1a56a3, 0x763099, 0x0a5f6b, 0x868c98,
+        0x2e241d, 0xb4233f, 0x4a7020, 0x8a5c00, 0x2f66a8, 0x8c3a84, 0x17706a, 0x7a6c60, //
+        0x6e5f53, 0x9c1b34, 0x3c5d18, 0x744c00, 0x255590, 0x762f70, 0x105c57, 0x958678,
     ],
 };
 
@@ -245,6 +295,7 @@ const CATPPUCCIN_MOCHA: Palette = Palette {
     green: 0xa6e3a1,
     yellow: 0xf9e2af,
     red: 0xf38ba8,
+    flame: 0xfab387,
     added_bg: 0xa6e3a11f,
     removed_bg: 0xf38ba81f,
     added_word_bg: 0xa6e3a14d,
@@ -284,6 +335,7 @@ const CATPPUCCIN_LATTE: Palette = Palette {
     green: 0x2c7a1c,
     yellow: 0x925800,
     red: 0xd20f39,
+    flame: 0xb04400,
     added_bg: 0x40a02b24,
     removed_bg: 0xd20f391a,
     added_word_bg: 0x40a02b52,
@@ -400,6 +452,9 @@ pub fn yellow() -> Hsla {
 pub fn red() -> Hsla {
     hex(palette().red)
 }
+pub fn flame() -> Hsla {
+    hex(palette().flame)
+}
 /// Behind an owner's initials: one of a few quiet colours, always the same
 /// for the same name.
 pub fn initials_bg(name: &str) -> Hsla {
@@ -495,6 +550,7 @@ mod tests {
                     ("green", p.green),
                     ("yellow", p.yellow),
                     ("red", p.red),
+                    ("flame", p.flame),
                 ] {
                     check(&format!("{what} on {on}"), color, bg, 4.2);
                 }
@@ -519,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dark_and_a_light_of_each() {
+    fn themes_are_as_dark_or_light_as_they_say() {
         let light = Theme::ALL.iter().filter(|theme| theme.is_light());
         assert_eq!(light.count(), 2);
         for theme in Theme::ALL {

@@ -1068,15 +1068,20 @@ impl Reflogs {
             self.sources.clear();
             self.manifest = manifest;
         }
-        let missing: Vec<_> = branches
+        let mut missing: Vec<_> = branches
             .iter()
             .filter(|b| !self.sources.contains_key(*b))
             .map(|b| format!("refs/heads/{b}"))
             .collect();
+        missing.sort_unstable();
+        missing.dedup();
         for batch in argument_batches(&missing) {
             let mut cmd = command(repo);
             let args = ["reflog", "show", "--format=%gD%x00%gs"];
-            cmd.args(args).args(batch).arg("--");
+            cmd.args(["-c", "core.precomposeunicode=false"])
+                .args(args)
+                .args(batch)
+                .arg("--");
             let mut oldest: HashMap<String, (u64, Option<String>)> = HashMap::new();
             // Each log's oldest entry has the highest `@{n}`, wherever Git
             // prints it.
@@ -1324,7 +1329,10 @@ pub fn check_branch_name(repo: &Path, branch: &str) -> Result<()> {
     if branch.trim().is_empty() {
         bail!("enter a branch name");
     }
-    if branch.starts_with('-') || !succeeds(repo, &["check-ref-format", "--branch", branch]) {
+    // Git prints the name it takes it for: `@{-1}` is the branch before this
+    // one, so what's checked here wouldn't be what's made.
+    let taken_as = run(repo, &["check-ref-format", "--branch", branch]);
+    if branch.starts_with('-') || !taken_as.is_ok_and(|name| name.trim_end() == branch) {
         bail!("\"{branch}\" isn't a valid branch name");
     }
     Ok(())
@@ -1717,6 +1725,228 @@ pub fn listed_path(repo: &Path, path: &Path) -> PathBuf {
                 .find(|p| wanted.is_some() && p.canonicalize().ok() == wanted)
         })
         .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// What renaming a branch leaves to say.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BranchRenamed {
+    /// `origin` still has it by its old name.
+    pub on_origin: bool,
+    /// Branches made from it for which its new name couldn't be recorded.
+    pub lost: Vec<String>,
+}
+
+/// Renames the branch `worktree` is on from `old` to `new`, never over
+/// another. `git branch -m` does it, and other branches made from this one are
+/// told its new name, which Git doesn't know to do.
+///
+/// It's refused where Git could take another branch for this one, and undone
+/// if something else, such as an agent's Git, kept it from finishing.
+pub fn rename_branch(repo: &Path, worktree: &Path, old: &str, new: &str) -> Result<BranchRenamed> {
+    check_branch_name(repo, new)?;
+    if let Some(remote) = remotes(repo)?
+        .into_iter()
+        .find(|remote| new.starts_with(&format!("{remote}/")))
+    {
+        let hides = Checkout::HidesRemote(remote);
+        bail!("{}", hides.problem(new).unwrap_or_default());
+    }
+    let worktrees = list_worktrees(repo)?;
+    let on_it = |w: &WorktreeEntry| w.path == worktree && w.branch.as_deref() == Some(old);
+    if !worktrees.iter().any(on_it) {
+        bail!("{old} isn't checked out here any more");
+    }
+    // Git lists a worktree by its folder even once another repository has one
+    // there.
+    if common_dir(worktree)?.canonicalize()? != common_dir(repo)?.canonicalize()? {
+        bail!("this folder belongs to another repository now");
+    }
+    let mut others = local_branches(repo)?;
+    let Some(tip) = others.remove(old) else {
+        bail!("Git has no commits for {old}, or has it by another spelling");
+    };
+    // A worktree can be on a branch that has no commits yet, which Git doesn't
+    // list, and would put this one on too.
+    let checked_out = worktrees.into_iter().filter_map(|w| w.branch);
+    let others: Vec<_> = others.into_keys().chain(checked_out).collect();
+    if others.iter().any(|other| other == new) {
+        bail!("another branch has this name");
+    }
+    refuse_lookalikes(repo, old, new, &others)?;
+
+    // Read while `old` still exists: a branch Heatblast didn't make has only
+    // Git's log to say what it was made from, by a name that's about to go.
+    let made_from_it = made_from(repo, old, &others);
+    move_branch(repo, old, new, &tip)?;
+
+    let base = format!("refs/heads/{new}");
+    let lost = made_from_it
+        .into_iter()
+        .filter(|branch| {
+            // As it's spelled: Git otherwise joins its accents to their letters.
+            let spelled = ["-c", "core.precomposeunicode=false"];
+            let key = format!("branch.{branch}.{BASE_KEY}");
+            let recorded = run(repo, &[&spelled[..], &["config", &key, &base]].concat());
+            if let Err(error) = &recorded {
+                log::warn!("couldn't record that {branch} was made from {new}: {error:#}");
+            }
+            recorded.is_err()
+        })
+        .collect();
+    Ok(BranchRenamed {
+        on_origin: ref_exists(repo, &format!("refs/remotes/origin/{old}")),
+        lost,
+    })
+}
+
+/// Has Git rename `old`, last seen at `tip`, to `new`, a name that was free.
+/// If something else gets in the way, it's put back.
+fn move_branch(repo: &Path, old: &str, new: &str, tip: &str) -> Result<()> {
+    // Whether Git moved the branch, which it may have even if it then failed.
+    let rename = |from: &str, to: &str| -> (bool, Result<()>) {
+        let args = ["branch", "-m", "--end-of-options", from, to];
+        let output = match execute(command(repo).args(args), None, TIMEOUT) {
+            Ok(output) => output,
+            Err(error) => return (false, Err(error)),
+        };
+        if output.status.success() {
+            return (true, Ok(()));
+        }
+        // Its last words when a worktree's HEAD or the settings were locked.
+        // Older ones begin with a capital.
+        let moved = String::from_utf8_lossy(&output.stderr)
+            .to_lowercase()
+            .lines()
+            .any(|line| {
+                line.starts_with("fatal: branch renamed to ")
+                    || line.starts_with("fatal: branch is renamed, but ")
+            });
+        let reason = git_reason(&output, "git branch failed");
+        (moved, Err(anyhow::anyhow!(reason)))
+    };
+    let (moved, renamed) = rename(old, new);
+    // Git moves the branch, then the worktrees on it, then its settings, and
+    // stops at whichever another Git has locked.
+    let now = local_branches(repo)?;
+    let checked_out = |name: &str| -> Result<bool> {
+        let worktrees = list_worktrees(repo)?;
+        Ok(worktrees.iter().any(|w| w.branch.as_deref() == Some(name)))
+    };
+    if renamed.is_err() || !now.contains_key(new) || checked_out(old)? {
+        let reason = renamed.err().map_or_else(
+            || "something else changed the branch meanwhile".to_string(),
+            |error| {
+                let said = format!("{error:#}");
+                // Git names the lock's file, which is long and no help here.
+                if said.contains(".lock': File exists") || said.contains("could not lock config") {
+                    log::warn!("couldn't rename {old} to {new}: {said}");
+                    return "another Git has this branch locked, so try again".to_string();
+                }
+                said
+            },
+        );
+        if !now.contains_key(old) {
+            // Something else did, so a `new` that's there now is its own.
+            if !moved {
+                bail!("something else changed {old} meanwhile. It was at commit {tip}: {reason}");
+            }
+            // It fails too if the settings are what's locked, but they never
+            // left. What counts is where the branch is.
+            let (_, undone) = rename(new, old);
+            if !local_branches(repo)?.contains_key(old) || checked_out(new)? {
+                log::warn!("couldn't undo renaming {old} to {new}: {undone:?}");
+                bail!("Git stopped halfway, so {old} may be called {new} now: {reason}");
+            }
+        }
+        bail!("{reason}");
+    }
+    let has_tip = [
+        "merge-base",
+        "--is-ancestor",
+        tip,
+        &format!("refs/heads/{new}"),
+    ];
+    if !succeeds(repo, &has_tip) {
+        bail!("something else changed {new} meanwhile. {old} was at commit {tip}");
+    }
+    Ok(())
+}
+
+/// The local branches and their commits, spelled exactly as they are: on a
+/// Mac, Git otherwise lists two as one if they differ only in whether an
+/// accent is part of its letter.
+fn local_branches(repo: &Path) -> Result<HashMap<String, String>> {
+    let args = [
+        "-c",
+        "core.precomposeunicode=false",
+        "for-each-ref",
+        "--format=%(refname)%00%(objectname)",
+        "refs/heads",
+    ];
+    let refs = run(repo, &args)?;
+    let branches = refs.lines().filter_map(|line| {
+        let (name, commit) = line.strip_prefix("refs/heads/")?.split_once('\0')?;
+        Some((name.to_string(), commit.to_string()))
+    });
+    Ok(branches.collect())
+}
+
+/// Refuses names that Git could take for another branch's.
+///
+/// Git keeps a branch in a file by its name, or packed with others in one. So
+/// on a disk that ignores case, as a Mac's does, `login` can be packed while
+/// `LOGIN` has the file, and Git then takes that file for either: renaming
+/// `login` would move `LOGIN`'s commit and drop both. The disk itself is asked
+/// which names it takes for the same, with files in a temporary folder.
+fn refuse_lookalikes(repo: &Path, old: &str, new: &str, others: &[String]) -> Result<()> {
+    let common = common_dir(repo)?;
+    for name in [old, new] {
+        // Git joins accents to their letters in the names it's given, so it
+        // wouldn't find this one.
+        let format = format!("--format={}", name.replace('%', "%%"));
+        let given = run(repo, &["for-each-ref", "--count=1", &format])?;
+        if given.trim_end() != name {
+            bail!("{name} has an accent apart from its letter, which Git can mix up");
+        }
+        let probe = tempfile::Builder::new()
+            .prefix(Staging::Copy.prefix())
+            .tempdir_in(&common)?;
+        let file = probe.path().join(name);
+        std::fs::create_dir_all(file.parent().unwrap_or(probe.path()))?;
+        std::fs::File::create(file)?;
+        let others = others.iter().map(String::as_str).chain([old, new]);
+        for other in others.filter(|other| *other != name) {
+            if probe.path().join(other).is_file() {
+                bail!("this disk can't tell {other} and {name} apart");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Which of `branches`, with a worktree or not, were made from `from`.
+fn made_from(repo: &Path, from: &str, branches: &[String]) -> Vec<String> {
+    let entries: Vec<_> = branches
+        .iter()
+        .map(|branch| WorktreeEntry {
+            path: branch.into(),
+            branch: Some(branch.clone()),
+            head: None,
+            is_main: false,
+            is_bare: false,
+            locked: None,
+            prunable: false,
+        })
+        .collect();
+    let common = common_dir(repo).ok();
+    let mut reflogs = Reflogs::default();
+    let bases = worktree_bases(repo, &entries, None, common.as_deref(), &mut reflogs);
+    let from = format!("refs/heads/{from}");
+    let made = bases
+        .into_iter()
+        .filter(|(_, base)| base.base.as_ref() == Some(&from));
+    made.filter_map(|(branch, _)| branch.into_os_string().into_string().ok())
+        .collect()
 }
 
 /// Deletes a worktree's folder and Git's record of it. Without `force`, Git
@@ -4719,6 +4949,289 @@ pub mod tests {
         let from_commit = create_worktree(&repo, &home, "pinned", Some(&commit)).unwrap();
         assert!(!recorded_bases(&repo).contains_key("pinned"));
         let _ = from_commit;
+    }
+
+    /// Every branch, with its commit, and the worktrees' branches.
+    fn names(repo: &Path) -> (String, Vec<Option<String>>) {
+        let refs = ["for-each-ref", "--format=%(refname) %(objectname)"];
+        let worktrees = list_worktrees(repo).unwrap().into_iter();
+        (
+            run(repo, &refs).unwrap(),
+            worktrees.map(|w| w.branch).collect(),
+        )
+    }
+
+    #[test]
+    fn renaming_a_branch_tells_the_ones_made_from_it() {
+        let (dir, repo) = repo();
+        let home = dir.path().join("worktrees");
+        let make = |branch: &str, start: &str| {
+            let start = format!("refs/heads/{start}");
+            create_worktree(&repo, &home, branch, Some(&start))
+                .unwrap()
+                .path
+        };
+        let feat = make("feat", "main");
+        let child = make("child", "feat");
+        // Made from it by hand, which only Git's log says, and one recorded
+        // whose worktree is gone.
+        let by_hand = repo.with_file_name("by-hand");
+        let at = by_hand.to_str().unwrap();
+        git(&repo, &["worktree", "add", "-q", "-b", "hand", at, "feat"]);
+        git(&repo, &["branch", "bare", "feat"]);
+        record_base(&repo, "bare", "refs/heads/feat").unwrap();
+        // And one by hand that never had a worktree.
+        git(&repo, &["branch", "quiet", "feat"]);
+
+        let renamed = rename_branch(&repo, &feat, "feat", "ui/login").unwrap();
+        assert_eq!(renamed.lost, [""; 0]);
+        assert!(!renamed.on_origin);
+        let entry = worktree_entry(&repo, &feat).unwrap().unwrap();
+        assert_eq!(entry.branch.as_deref(), Some("ui/login"));
+        assert!(!ref_exists(&repo, "refs/heads/feat"));
+        for path in [&child, &by_hand] {
+            let base = base_for(&repo, path);
+            assert_eq!(base.base.as_deref(), Some("refs/heads/ui/login"));
+            assert_eq!(base.note, None);
+        }
+        for branch in ["bare", "quiet"] {
+            assert_eq!(recorded_bases(&repo)[branch], "refs/heads/ui/login");
+        }
+        // Its own is as it was, and so is one made from another branch.
+        let base = base_for(&repo, &feat);
+        assert_eq!(base.base.as_deref(), Some("refs/heads/main"));
+
+        git(
+            &repo,
+            &["update-ref", "refs/remotes/origin/ui/login", "main"],
+        );
+        let renamed = rename_branch(&repo, &feat, "ui/login", "login").unwrap();
+        assert!(renamed.on_origin);
+        assert!(ref_exists(&repo, "refs/remotes/origin/ui/login"));
+    }
+
+    #[test]
+    fn renaming_a_branch_never_replaces_another() {
+        let (_dir, repo) = repo();
+        let feat = worktree_path(&repo, "feat");
+        add_worktree(&repo, &feat, "feat", Some("main")).unwrap();
+        let feat = listed_path(&repo, &feat);
+        empty_commit(&feat, "only on feat");
+        git(&repo, &["branch", "taken"]);
+        git(&repo, &["remote", "add", "origin", "nowhere"]);
+        // Then `@{-1}` is short for `gone`, which is free.
+        git(&repo, &["switch", "-qc", "gone"]);
+        git(&repo, &["switch", "-q", "main"]);
+        git(&repo, &["branch", "-qD", "gone"]);
+        // One without commits yet is only in its worktree's HEAD.
+        let spare = worktree_path(&repo, "spare");
+        git(
+            &repo,
+            &["worktree", "add", "-q", "--detach", spare.to_str().unwrap()],
+        );
+        git(&spare, &["switch", "-q", "--orphan", "empty"]);
+        let before = names(&repo);
+        let refused = |old: &str, new: &str| {
+            let error = rename_branch(&repo, &feat, old, new).unwrap_err();
+            assert_eq!(names(&repo), before, "{new}");
+            format!("{error:#}")
+        };
+        let said = refused("feat", "taken");
+        assert_eq!(said, "another branch has this name");
+        let said = refused("feat", "taken/more");
+        assert!(said.contains("cannot create"), "{said}");
+        let said = refused("feat", "two words");
+        assert!(said.contains("isn't a valid branch name"), "{said}");
+        let said = refused("feat", "@{-1}");
+        assert!(said.contains("isn't a valid branch name"), "{said}");
+        let said = refused("feat", "origin/feat");
+        assert!(said.contains("would hide origin's branches"), "{said}");
+        let said = refused("feat", "empty");
+        assert_eq!(said, "another branch has this name");
+        // It has moved to another branch since.
+        let said = refused("taken", "other");
+        assert!(said.contains("isn't checked out here any more"), "{said}");
+    }
+
+    /// Commits a new file, so that a branch has something to lose.
+    fn commit_file(path: &Path, name: &str) -> String {
+        std::fs::write(path.join(name), name).unwrap();
+        git(path, &["add", name]);
+        let id = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+        run(path, &[&id[..], &["commit", "-qm", name]].concat()).unwrap();
+        head_of(path, "HEAD")
+    }
+
+    /// Two branches whose names the disk takes for one, with one of them
+    /// packed: Git would take the other's commit for its own and drop both.
+    /// Where the disk tells them apart, they're like any others.
+    #[test]
+    fn a_branch_the_disk_takes_for_another_isnt_renamed() {
+        for (name, alias) in [("login", "LOGIN"), ("caf\u{e9}", "cafe\u{301}")] {
+            let (_dir, repo) = repo();
+            let path = worktree_path(&repo, "wt");
+            add_worktree(&repo, &path, name, Some("main")).unwrap();
+            let path = listed_path(&repo, &path);
+            let tip = commit_file(&path, "new.txt");
+            let one_name = |a: &str, b: &str| {
+                let files = tempfile::tempdir_in(&repo).unwrap();
+                std::fs::write(files.path().join(a), "").unwrap();
+                files.path().join(b).exists()
+            };
+            if one_name(name, alias) {
+                // Changing only that isn't supported there.
+                rename_branch(&repo, &path, name, alias).unwrap_err();
+            }
+            git(&repo, &["pack-refs", "--all"]);
+            let main = head_of(&repo, "main");
+            let file = repo.join(".git/refs/heads").join(alias);
+            std::fs::write(file, format!("{main}\n")).unwrap();
+            let before = local_branches(&repo).unwrap();
+            assert_eq!((&before[name], &before[alias]), (&tip, &main));
+            let renamed = rename_branch(&repo, &path, name, "other");
+            let after = local_branches(&repo).unwrap();
+            if one_name(name, alias) {
+                let said = format!("{:#}", renamed.unwrap_err());
+                assert!(said.contains("can't tell"), "{said}");
+                assert_eq!(after, before);
+            } else {
+                renamed.unwrap();
+                assert_eq!((&after["other"], &after[alias]), (&tip, &main));
+            }
+        }
+    }
+
+    /// While another Git has a lock that the rename needs, it's refused, and
+    /// everything is as it was. After, it works.
+    #[test]
+    fn a_rename_that_meets_a_lock_leaves_everything_as_it_was() {
+        let (_dir, repo) = repo();
+        let path = worktree_path(&repo, "feat");
+        add_worktree(&repo, &path, "feat", Some("main")).unwrap();
+        let path = listed_path(&repo, &path);
+        commit_file(&path, "new.txt");
+        git(&repo, &["config", "branch.feat.description", "kept"]);
+        let state = || {
+            let config = std::fs::read_to_string(repo.join(".git/config")).unwrap();
+            (names(&repo), config)
+        };
+        let before = state();
+        let git_dir = linked_git_dir(&path).unwrap();
+        for lock in [
+            git_dir.join("HEAD.lock"),
+            repo.join(".git/config.lock"),
+            repo.join(".git/refs/heads/feat.lock"),
+            repo.join(".git/packed-refs.lock"),
+        ] {
+            std::fs::write(&lock, "").unwrap();
+            let error = rename_branch(&repo, &path, "feat", "login").unwrap_err();
+            std::fs::remove_file(&lock).unwrap();
+            let said = format!("{error:#}");
+            assert!(
+                said.starts_with("another Git has this branch locked"),
+                "{said}"
+            );
+            assert_eq!(state(), before, "{lock:?}");
+            assert_eq!(run(&path, &["status", "--porcelain"]).unwrap(), "");
+        }
+        rename_branch(&repo, &path, "feat", "login").unwrap();
+        let kept = run(&repo, &["config", "branch.login.description"]).unwrap();
+        assert_eq!(kept.trim(), "kept");
+    }
+
+    /// Just before Git is asked, something else moves the branch away and
+    /// makes one by the new name. That one isn't this one, to be put back,
+    /// even at the same commit.
+    #[test]
+    fn a_failed_rename_leaves_anothers_branch_alone() {
+        for start in ["main", "moved"] {
+            let (_dir, repo) = repo();
+            let path = worktree_path(&repo, "feat");
+            add_worktree(&repo, &path, "feat", Some("main")).unwrap();
+            let tip = commit_file(&path, "new.txt");
+            git(&repo, &["branch", "-m", "feat", "moved"]);
+            git(&repo, &["branch", "login", start]);
+            let before = local_branches(&repo).unwrap();
+            let error = move_branch(&repo, "feat", "login", &tip).unwrap_err();
+            assert_eq!(local_branches(&repo).unwrap(), before, "from {start}");
+            // It says where the work is.
+            assert!(format!("{error:#}").contains(&tip), "{error:#}");
+        }
+    }
+
+    /// Git still lists a worktree whose folder is another repository's by now.
+    #[test]
+    fn a_rename_is_refused_in_another_repositorys_folder() {
+        let (dir, ours) = repo();
+        let theirs = clone_of(&ours, "theirs");
+        let path = dir.path().join("wt");
+        add_worktree(&ours, &path, "feat", Some("main")).unwrap();
+        let path = listed_path(&ours, &path);
+        std::fs::remove_dir_all(&path).unwrap();
+        add_worktree(&theirs, &path, "feat", Some("main")).unwrap();
+        let before = (names(&ours), names(&theirs));
+        let error = rename_branch(&ours, &path, "feat", "login").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("another repository"),
+            "{error:#}"
+        );
+        assert_eq!((names(&ours), names(&theirs)), before);
+    }
+
+    /// A branch made from this one can have an accent apart from its letter,
+    /// as one from another system can.
+    #[test]
+    fn a_rename_tells_a_branch_with_its_accents_apart() {
+        let (_dir, repo) = repo();
+        let feat = worktree_path(&repo, "feat");
+        add_worktree(&repo, &feat, "feat", Some("main")).unwrap();
+        let feat = listed_path(&repo, &feat);
+        let child = "cafe\u{301}";
+        let at = repo.with_file_name("child");
+        let args = [
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            child,
+            at.to_str().unwrap(),
+            "feat",
+        ];
+        let spelled = ["-c", "core.precomposeunicode=false"];
+        run(&repo, &[&spelled[..], &args].concat()).unwrap();
+        let entry = worktree_entry(&repo, &at).unwrap().unwrap();
+        assert_eq!(entry.branch.as_deref(), Some(child));
+        for (old, new) in [("feat", "login"), ("login", "ui")] {
+            let renamed = rename_branch(&repo, &feat, old, new).unwrap();
+            assert_eq!(renamed.lost, [""; 0]);
+            let base = base_for(&repo, &at);
+            assert_eq!(base.base, Some(format!("refs/heads/{new}")));
+            assert_eq!(base.note, None);
+        }
+    }
+
+    /// Into a folder of its own name and back; but not into one the disk has
+    /// by another spelling, where Git would list it as `Feat/login`.
+    #[test]
+    fn a_branch_is_renamed_into_a_folder() {
+        let (_dir, repo) = repo();
+        let path = worktree_path(&repo, "feat");
+        add_worktree(&repo, &path, "feat", Some("main")).unwrap();
+        let path = listed_path(&repo, &path);
+        for (old, new) in [("feat", "feat/x"), ("feat/x", "feat"), ("feat", "login")] {
+            rename_branch(&repo, &path, old, new).unwrap();
+            let branches = local_branches(&repo).unwrap();
+            assert!(
+                branches.contains_key(new) && branches.len() == 2,
+                "{branches:?}"
+            );
+        }
+        git(&repo, &["branch", "Feat/other", "main"]);
+        let before = names(&repo);
+        let ignores_case = repo.join(".git/head").exists();
+        let renamed = rename_branch(&repo, &path, "login", "feat/login");
+        assert_eq!(renamed.is_err(), ignores_case);
+        assert_eq!(names(&repo) == before, ignores_case);
     }
 
     #[test]

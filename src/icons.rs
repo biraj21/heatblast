@@ -59,6 +59,7 @@ icons! {
     PanelLeft => "panel-left",
     PanelRight => "panel-right",
     PanelTop => "panel-top",
+    Pencil => "pencil",
     Plus => "plus",
     RefreshCw => "refresh-cw",
     Search => "search",
@@ -118,6 +119,19 @@ impl Icon {
 mod embedded;
 use embedded::EMBEDDED;
 
+/// Heatblast's own icons: the flame from its logo, filled and in outline.
+const FLAME: (&str, &[u8]) = ("flame/lit.svg", include_bytes!("../assets/flame/lit.svg"));
+const FLAME_QUIET: (&str, &[u8]) = (
+    "flame/quiet.svg",
+    include_bytes!("../assets/flame/quiet.svg"),
+);
+
+/// The logo's flame, filled if it's lit or else in outline.
+pub fn flame(lit: bool, size: Pixels, color: Hsla) -> Svg {
+    let (path, _) = if lit { FLAME } else { FLAME_QUIET };
+    svg().path(path).size(size).flex_none().text_color(color)
+}
+
 /// gpui-component calls its close icon `close.svg`; Lucide calls it `x`.
 const ALIASES: &[(&str, &str)] = &[("icons/close.svg", "icons/x.svg")];
 
@@ -134,6 +148,7 @@ impl AssetSource for Assets {
             .iter()
             .map(|(served, _)| *served)
             .chain(ALIASES.iter().map(|(alias, _)| *alias))
+            .chain([FLAME.0, FLAME_QUIET.0])
             .filter(|served| served.starts_with(path))
             .map(SharedString::from)
             .collect())
@@ -141,6 +156,9 @@ impl AssetSource for Assets {
 }
 
 fn lookup(path: &str) -> Option<&'static [u8]> {
+    if let Some((_, flame)) = [FLAME, FLAME_QUIET].iter().find(|(at, _)| *at == path) {
+        return Some(flame);
+    }
     let path = ALIASES
         .iter()
         .find(|(alias, _)| *alias == path)

@@ -1765,25 +1765,66 @@ pub fn rename_branch(repo: &Path, worktree: &Path, old: &str, new: &str) -> Resu
     let Some(tip) = others.remove(old) else {
         bail!("Git has no commits for {old}, or has it by another spelling");
     };
-    if others.contains_key(new) {
-        bail!("another branch has this name");
-    }
+    // A worktree can be on a branch that has no commits yet, which Git doesn't
+    // list, and would put this one on too.
     let checked_out = worktrees.into_iter().filter_map(|w| w.branch);
     let others: Vec<_> = others.into_keys().chain(checked_out).collect();
+    if others.iter().any(|other| other == new) {
+        bail!("another branch has this name");
+    }
     refuse_lookalikes(repo, old, new, &others)?;
 
     // Read while `old` still exists: a branch Heatblast didn't make has only
     // Git's log to say what it was made from, by a name that's about to go.
     let made_from_it = made_from(repo, old, &others);
-    let rename = |from: &str, to: &str| {
+    move_branch(repo, old, new, &tip)?;
+
+    let base = format!("refs/heads/{new}");
+    let lost = made_from_it
+        .into_iter()
+        .filter(|branch| {
+            // As it's spelled: Git otherwise joins its accents to their letters.
+            let spelled = ["-c", "core.precomposeunicode=false"];
+            let key = format!("branch.{branch}.{BASE_KEY}");
+            let recorded = run(repo, &[&spelled[..], &["config", &key, &base]].concat());
+            if let Err(error) = &recorded {
+                log::warn!("couldn't record that {branch} was made from {new}: {error:#}");
+            }
+            recorded.is_err()
+        })
+        .collect();
+    Ok(BranchRenamed {
+        on_origin: ref_exists(repo, &format!("refs/remotes/origin/{old}")),
+        lost,
+    })
+}
+
+/// Has Git rename `old`, last seen at `tip`, to `new`, a name that was free.
+/// If something else gets in the way, it's put back.
+fn move_branch(repo: &Path, old: &str, new: &str, tip: &str) -> Result<()> {
+    // Whether Git moved the branch, which it may have even if it then failed.
+    let rename = |from: &str, to: &str| -> (bool, Result<()>) {
         let args = ["branch", "-m", "--end-of-options", from, to];
-        let output = execute(command(repo).args(args), None, TIMEOUT)?;
-        if !output.status.success() {
-            bail!("{}", git_reason(&output, "git branch failed"));
+        let output = match execute(command(repo).args(args), None, TIMEOUT) {
+            Ok(output) => output,
+            Err(error) => return (false, Err(error)),
+        };
+        if output.status.success() {
+            return (true, Ok(()));
         }
-        Ok(())
+        // Its last words when a worktree's HEAD or the settings were locked.
+        // Older ones begin with a capital.
+        let moved = String::from_utf8_lossy(&output.stderr)
+            .to_lowercase()
+            .lines()
+            .any(|line| {
+                line.starts_with("fatal: branch renamed to ")
+                    || line.starts_with("fatal: branch is renamed, but ")
+            });
+        let reason = git_reason(&output, "git branch failed");
+        (moved, Err(anyhow::anyhow!(reason)))
     };
-    let renamed = rename(old, new);
+    let (moved, renamed) = rename(old, new);
     // Git moves the branch, then the worktrees on it, then its settings, and
     // stops at whichever another Git has locked.
     let now = local_branches(repo)?;
@@ -1805,9 +1846,13 @@ pub fn rename_branch(repo: &Path, worktree: &Path, old: &str, new: &str) -> Resu
             },
         );
         if !now.contains_key(old) {
+            // Something else did, so a `new` that's there now is its own.
+            if !moved {
+                bail!("something else changed {old} meanwhile. It was at commit {tip}: {reason}");
+            }
             // It fails too if the settings are what's locked, but they never
             // left. What counts is where the branch is.
-            let undone = rename(new, old);
+            let (_, undone) = rename(new, old);
             if !local_branches(repo)?.contains_key(old) || checked_out(new)? {
                 log::warn!("couldn't undo renaming {old} to {new}: {undone:?}");
                 bail!("Git stopped halfway, so {old} may be called {new} now: {reason}");
@@ -1818,31 +1863,13 @@ pub fn rename_branch(repo: &Path, worktree: &Path, old: &str, new: &str) -> Resu
     let has_tip = [
         "merge-base",
         "--is-ancestor",
-        &tip,
+        tip,
         &format!("refs/heads/{new}"),
     ];
     if !succeeds(repo, &has_tip) {
         bail!("something else changed {new} meanwhile. {old} was at commit {tip}");
     }
-
-    let base = format!("refs/heads/{new}");
-    let lost = made_from_it
-        .into_iter()
-        .filter(|branch| {
-            // As it's spelled: Git otherwise joins its accents to their letters.
-            let spelled = ["-c", "core.precomposeunicode=false"];
-            let key = format!("branch.{branch}.{BASE_KEY}");
-            let recorded = run(repo, &[&spelled[..], &["config", &key, &base]].concat());
-            if let Err(error) = &recorded {
-                log::warn!("couldn't record that {branch} was made from {new}: {error:#}");
-            }
-            recorded.is_err()
-        })
-        .collect();
-    Ok(BranchRenamed {
-        on_origin: ref_exists(repo, &format!("refs/remotes/origin/{old}")),
-        lost,
-    })
+    Ok(())
 }
 
 /// The local branches and their commits, spelled exactly as they are: on a
@@ -4996,6 +5023,13 @@ pub mod tests {
         git(&repo, &["switch", "-qc", "gone"]);
         git(&repo, &["switch", "-q", "main"]);
         git(&repo, &["branch", "-qD", "gone"]);
+        // One without commits yet is only in its worktree's HEAD.
+        let spare = worktree_path(&repo, "spare");
+        git(
+            &repo,
+            &["worktree", "add", "-q", "--detach", spare.to_str().unwrap()],
+        );
+        git(&spare, &["switch", "-q", "--orphan", "empty"]);
         let before = names(&repo);
         let refused = |old: &str, new: &str| {
             let error = rename_branch(&repo, &feat, old, new).unwrap_err();
@@ -5012,6 +5046,8 @@ pub mod tests {
         assert!(said.contains("isn't a valid branch name"), "{said}");
         let said = refused("feat", "origin/feat");
         assert!(said.contains("would hide origin's branches"), "{said}");
+        let said = refused("feat", "empty");
+        assert_eq!(said, "another branch has this name");
         // It has moved to another branch since.
         let said = refused("taken", "other");
         assert!(said.contains("isn't checked out here any more"), "{said}");
@@ -5101,6 +5137,26 @@ pub mod tests {
         rename_branch(&repo, &path, "feat", "login").unwrap();
         let kept = run(&repo, &["config", "branch.login.description"]).unwrap();
         assert_eq!(kept.trim(), "kept");
+    }
+
+    /// Just before Git is asked, something else moves the branch away and
+    /// makes one by the new name. That one isn't this one, to be put back,
+    /// even at the same commit.
+    #[test]
+    fn a_failed_rename_leaves_anothers_branch_alone() {
+        for start in ["main", "moved"] {
+            let (_dir, repo) = repo();
+            let path = worktree_path(&repo, "feat");
+            add_worktree(&repo, &path, "feat", Some("main")).unwrap();
+            let tip = commit_file(&path, "new.txt");
+            git(&repo, &["branch", "-m", "feat", "moved"]);
+            git(&repo, &["branch", "login", start]);
+            let before = local_branches(&repo).unwrap();
+            let error = move_branch(&repo, "feat", "login", &tip).unwrap_err();
+            assert_eq!(local_branches(&repo).unwrap(), before, "from {start}");
+            // It says where the work is.
+            assert!(format!("{error:#}").contains(&tip), "{error:#}");
+        }
     }
 
     /// Git still lists a worktree whose folder is another repository's by now.

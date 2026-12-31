@@ -21,6 +21,7 @@ use gpui::{
     WindowHandle, div, prelude::*, px, size,
 };
 
+use super::status::Heat;
 use super::{TerminalView, spawn};
 use crate::theme;
 
@@ -292,6 +293,67 @@ fn pty_size(h: &mut Harness) -> (usize, usize) {
     let rows = parts.next().unwrap().parse().unwrap();
     let cols = parts.next().unwrap().parse().unwrap();
     (cols, rows)
+}
+
+/// Each agent's flame follows it from start to exit. Every one is asked
+/// something small, so this uses a little of each account.
+#[test]
+#[ignore = "runs claude, codex and opencode, and asks each something"]
+fn programs_agents_flames() {
+    let wait_for = |h: &mut Harness, expected: Option<Heat>, who: &str| {
+        let started = Instant::now();
+        loop {
+            h.settle(30);
+            let flame = h.cx.update(|app| {
+                h.terminal.update(app, |view, cx| {
+                    view.poll_foreground(cx);
+                    view.flame().cloned()
+                })
+            });
+            if flame.as_ref().map(|flame| flame.heat) == expected {
+                assert!(flame.is_none_or(|flame| flame.who == who));
+                return;
+            }
+            if started.elapsed() > Duration::from_secs(90) {
+                h.shoot(&format!("timeout-{who}"));
+                panic!("{who}: {flame:?}, not {expected:?}:\n{}", h.screen());
+            }
+        }
+    };
+    let ask = |h: &mut Harness, text: &str| {
+        h.type_raw(text);
+        h.settle(500);
+        h.press("enter");
+    };
+    for (command, who) in [
+        ("claude --model haiku --permission-mode default", "Claude"),
+        ("codex", "Codex"),
+        ("opencode", "OpenCode"),
+    ] {
+        let mut h = shell("agents", &repo_dir(), size(px(1000.), px(640.)));
+        wait_for(&mut h, None, who);
+        h.type_raw(&format!("clear; {command}\r"));
+        wait_for(&mut h, Some(Heat::Quiet), who);
+        h.settle(4000);
+        ask(&mut h, "Reply with just the word kettle.");
+        wait_for(&mut h, Some(Heat::Working), who);
+        wait_for(&mut h, Some(Heat::Done), who);
+        h.terminal.clone().update(&mut h.cx, |view, _| view.look());
+        wait_for(&mut h, Some(Heat::Quiet), who);
+        if who == "Claude" {
+            h.settle(1000);
+            ask(&mut h, "Run exactly this: touch target/flame-test");
+            wait_for(&mut h, Some(Heat::Working), who);
+            wait_for(&mut h, Some(Heat::NeedsYou), who);
+            h.settle(1000);
+            h.press("escape");
+            wait_for(&mut h, Some(Heat::Quiet), who);
+        }
+        h.settle(1000);
+        ask(&mut h, "/exit");
+        wait_for(&mut h, None, who);
+        println!("{who}'s flame followed it");
+    }
 }
 
 #[test]

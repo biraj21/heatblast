@@ -54,6 +54,7 @@ use crate::icons::Icon;
 use crate::refresh::{self, Job, Load, Turn};
 use crate::scm;
 use crate::shared_files::{self, ShareMode, SharedFile};
+use crate::terminal::status::Heat;
 use crate::terminal::{self, TerminalEvent, TerminalView};
 use crate::text_input::{FocusNext, FocusPrev, TextInput, TextInputEvent};
 use crate::theme;
@@ -252,9 +253,6 @@ struct Session {
     splitting: bool,
     terminals_opened: usize,
     tab_scroll: split::TabScroll,
-    /// When you last looked at this worktree, for the "needs you" dot.
-    seen_at: Instant,
-    bell: bool,
     /// The review since the branch it was made from.
     diff: DiffState,
     /// The uncommitted changes, for the Changes tab and the panel.
@@ -297,8 +295,6 @@ impl Session {
             splitting: false,
             terminals_opened: 0,
             tab_scroll: split::TabScroll::default(),
-            seen_at: Instant::now(),
-            bell: false,
             diff: DiffState::default(),
             local: DiffState::default(),
             scm: scm_panel::ScmState::default(),
@@ -608,14 +604,6 @@ enum Row {
     Hidden(usize),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Dot {
-    None,
-    Idle,
-    Working,
-    NeedsYou,
-}
-
 enum Modal {
     NewWorktree {
         project: PathBuf,
@@ -773,9 +761,8 @@ pub struct Workspace {
     places: Places,
     watcher: FileWatcher,
     watch_failed: bool,
-    /// What the status dots showed when last checked, so the window is
-    /// drawn again only when one changes.
-    activity: u64,
+    /// The brightness of working agents' flames.
+    glow: flames::Glow,
     /// Each worktree's terminals, as saved and to save.
     saves: restore::Saves,
     /// What each terminal runs, and agents' sessions.
@@ -828,9 +815,9 @@ impl Workspace {
             )
             .collect();
 
-        // One timer keeps the status dots current, as terminals go quiet, and
-        // re-reads everything now and then. It draws the window only when a
-        // dot changes, so an idle window isn't drawn every second.
+        // One timer notices programs coming and going in the terminals, and
+        // re-reads everything now and then. It draws the window only when
+        // something changed, so an idle window isn't drawn every second.
         let ticker = cx.spawn(async move |this, cx| {
             let mut last_poll = Instant::now();
             let mut last_save = Instant::now();
@@ -866,10 +853,10 @@ impl Workspace {
                         }
                         this.refresh_all(cx);
                     }
-                    let activity = this.activity(cx);
-                    if activity != this.activity {
-                        this.activity = activity;
-                        cx.notify();
+                    for session in this.sessions.values() {
+                        for view in session.terminals() {
+                            view.update(cx, |view, cx| view.poll_foreground(cx));
+                        }
                     }
                 });
                 if alive.is_err() {
@@ -978,7 +965,7 @@ impl Workspace {
             places: Places::default(),
             watcher,
             watch_failed: false,
-            activity: 0,
+            glow: Default::default(),
             saves,
             agent_watch: Default::default(),
             #[cfg(test)]
@@ -2375,8 +2362,6 @@ impl Workspace {
             .sessions
             .entry(path.clone())
             .or_insert_with(Session::new);
-        session.seen_at = Instant::now();
-        session.bell = false;
         let focus = session.active_item().and_then(|item| item.focus_handle(cx));
         self.selected = Some(path.clone());
         self.unload_hidden_diffs();
@@ -3228,7 +3213,7 @@ impl Workspace {
     }
 
     /// A view for a shell just started, wired to close its tab when it ends
-    /// and to mark its worktree when it rings.
+    /// and to show what its agent is doing.
     fn terminal_view(
         &mut self,
         spawned: terminal::Spawned,
@@ -3244,12 +3229,7 @@ impl Workspace {
                 };
                 this.remove_item(&item, window, cx)
             }
-            TerminalEvent::Bell => {
-                if let Some(session) = this.session_of(view) {
-                    session.bell = true;
-                }
-                cx.notify();
-            }
+            TerminalEvent::Changed => cx.notify(),
         })
         .detach();
         view
@@ -3670,12 +3650,6 @@ impl Workspace {
             });
         })
         .detach();
-    }
-
-    fn session_of(&mut self, view: &Entity<TerminalView>) -> Option<&mut Session> {
-        self.sessions
-            .values_mut()
-            .find(|s| s.terminals().any(|t| t == view))
     }
 
     /// Changes the tabs of `worktree` by `change`. Every change of which
@@ -4884,49 +4858,6 @@ impl Workspace {
             command: None,
         });
     }
-
-    /// Everything the status dots show, worktrees' and tabs', as one number
-    /// that changes when any of them does.
-    fn activity(&self, cx: &App) -> u64 {
-        use std::hash::{Hash as _, Hasher as _};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let mut paths: Vec<&PathBuf> = self.sessions.keys().collect();
-        paths.sort();
-        for path in paths {
-            path.hash(&mut hasher);
-            self.dot(path, cx).hash(&mut hasher);
-            for terminal in self.sessions[path].terminals() {
-                terminal.read(cx).is_active().hash(&mut hasher);
-            }
-        }
-        hasher.finish()
-    }
-
-    fn dot(&self, path: &Path, cx: &App) -> Dot {
-        let Some(session) = self.sessions.get(path) else {
-            return Dot::None;
-        };
-        if session.terminals().next().is_none() {
-            return Dot::None;
-        }
-        let terminals = session.terminals().map(|t| t.read(cx));
-        let mut working = false;
-        let mut unseen = false;
-        for terminal in terminals {
-            working |= terminal.is_active();
-            unseen |= terminal
-                .last_output()
-                .is_some_and(|at| at > session.seen_at + terminal::ACTIVE_FOR);
-        }
-        let looking = self.selected.as_deref() == Some(path);
-        if working {
-            Dot::Working
-        } else if !looking && (session.bell || unseen) {
-            Dot::NeedsYou
-        } else {
-            Dot::Idle
-        }
-    }
 }
 
 impl Project {
@@ -5122,12 +5053,12 @@ fn sidebar_hint(text: impl Into<SharedString>) -> gpui::Div {
 
 /// How far apart the line between a branch's own commits and its base's keeps
 /// them, half of it on each side.
-const BASE_LINE_GAP: f32 = 8.;
+const BASE_LINE_GAP: f32 = 12.;
 
 /// The line between a branch's own commits and the ones its base has, in the
 /// middle of the gap above the first of those.
 fn base_line(base: SharedString) -> impl IntoElement {
-    const HEIGHT: f32 = 12.;
+    const HEIGHT: f32 = 16.;
     div()
         .absolute()
         .top(px((BASE_LINE_GAP - HEIGHT) / 2.))
@@ -5151,11 +5082,11 @@ fn base_line(base: SharedString) -> impl IntoElement {
             div()
                 .relative()
                 .max_w(gpui::relative(0.7))
-                .px_1()
+                .px_2()
                 .bg(theme::sidebar_bg())
-                .text_size(px(10.))
+                .text_xs()
                 .line_height(px(HEIGHT))
-                .text_color(theme::faint())
+                .text_color(theme::muted())
                 .truncate()
                 .child(base),
         )
@@ -5915,73 +5846,6 @@ fn unsaved_dot() -> gpui::Div {
 /// The icon for a worktree's changes, wherever they're shown.
 const CHANGES_ICON: Icon = Icon::GitBranch;
 
-/// What a worktree's status dot means, for its tooltip. `None` for the
-/// states that show no dot in the sidebar.
-/// The line under a worktree's name: "2 terminals · 5 changes", leaving out
-/// what there's none of. None when there's nothing to say.
-fn worktree_details(terminals: usize, changes: Option<usize>) -> Option<String> {
-    let parts: Vec<String> = [
-        (terminals > 0).then(|| plural(terminals, "terminal")),
-        changes.filter(|&n| n > 0).map(|n| plural(n, "change")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    (!parts.is_empty()).then(|| parts.join(" · "))
-}
-
-/// That line, led by the status dot while a terminal is working or needs a
-/// look.
-fn row_details(id: impl Into<gpui::ElementId>, dot: Dot, details: String) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .text_xs()
-        .text_color(theme::muted())
-        .when_some(dot_meaning(dot), |el, meaning| {
-            el.child(
-                div()
-                    .id(id)
-                    .flex_none()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(dot_color(dot))
-                    .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(meaning).build(window, cx)
-                    }),
-            )
-        })
-        .child(div().min_w_0().truncate().child(details))
-}
-
-fn dot_meaning(dot: Dot) -> Option<&'static str> {
-    match dot {
-        Dot::None | Dot::Idle => None,
-        Dot::Working => Some("Working: a terminal is printing output"),
-        Dot::NeedsYou => Some("Needs a look: a terminal finished or rang while you were away"),
-    }
-}
-
-fn dot_color(dot: Dot) -> gpui::Hsla {
-    match dot {
-        Dot::None => theme::faint(),
-        Dot::Idle => theme::muted(),
-        Dot::Working => theme::green(),
-        Dot::NeedsYou => theme::yellow(),
-    }
-}
-
-fn dot_element(dot: Dot) -> impl IntoElement {
-    let color = dot_color(dot);
-    let base = div().flex_none().size(px(8.)).rounded_full();
-    if dot == Dot::None {
-        base.border_1().border_color(color)
-    } else {
-        base.bg(color)
-    }
-}
-
 /// Deletes a worktree, after asking: what a worktree's menu sends.
 #[derive(Clone, PartialEq, Eq, serde::Deserialize, gpui::Action)]
 #[action(namespace = heatblast, no_json)]
@@ -6051,28 +5915,27 @@ impl Render for Workspace {
         let taken = |sidebar: Sidebar, width: f32| if sidebar.open { width } else { 0. };
         let centre_width =
             viewport_width - taken(layout.left, left_width) - taken(layout.right, right_width);
-        if let Some(session) = self
-            .selected
-            .as_ref()
-            .and_then(|s| self.sessions.get_mut(s))
-        {
-            session.seen_at = Instant::now();
-            session.bell = false;
-        }
         if let Some(path) = self.selected.clone()
             && !self.is_folder(&path)
         {
             self.ensure_commit_box(&path, window, cx);
         }
-        // Terminals off screen then redraw only when their status dot would
-        // change, not for every line an agent prints.
+        // Terminals off screen then don't redraw for every line an agent
+        // prints. What finished in one on screen has been seen, unless the
+        // window is behind another app's.
         let shown = self.shown_terminals();
         for session in self.sessions.values() {
             for view in session.terminals() {
                 let on_screen = shown.contains(view);
-                view.update(cx, |view, _| view.set_on_screen(on_screen));
+                view.update(cx, |view, _| {
+                    view.set_on_screen(on_screen);
+                    if on_screen && window.is_window_active() {
+                        view.look();
+                    }
+                });
             }
         }
+        self.keep_glowing(cx);
 
         div()
             .id("workspace")
@@ -6860,6 +6723,12 @@ impl Workspace {
                         this.open_settings(settings_root.clone(), window, cx)
                     })),
             )
+            // Folded, the hottest flame of those out of sight.
+            .children(
+                self.flame_in_project(project, cx)
+                    .filter(|_| !self.is_open(project))
+                    .map(|(heat, doing)| self.render_flame("project-flame", heat, doing)),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 let open = this.toggle_open(&root, cx);
                 if let Some(line) = stuck.filter(|_| !open) {
@@ -6878,7 +6747,6 @@ impl Workspace {
     ) -> AnyElement {
         let path = worktree.entry.path.clone();
         let is_selected = self.selected.as_ref() == Some(&path);
-        let dot = self.dot(&path, cx);
         let label = worktree.entry.label();
         let missing = !worktree.is_live();
         let gone = worktree.gone;
@@ -6954,17 +6822,20 @@ impl Workspace {
         let menu_open = self.worktree_menu.as_ref() == Some(&path);
         let options = self.row_options(("worktree-options", ix), &path, menu.clone(), cx);
 
-        let terminals = self
-            .sessions
-            .get(&path)
-            .map_or(0, |s| s.terminals().count());
-        let details = if self.deleting.contains(&path) {
-            Some("Deleting…".to_string())
+        let busy = if self.deleting.contains(&path) {
+            Some("Deleting…")
         } else if self.removing.contains(&path) {
-            Some("Checking…".to_string())
+            Some("Checking…")
         } else {
-            worktree_details(terminals, worktree.changes())
+            None
         };
+        let under_name = match busy {
+            Some(busy) => Some(div().text_xs().text_color(theme::muted()).child(busy)),
+            None => self.render_under_name(("worktree-status", ix), &path, worktree.changes(), cx),
+        };
+        let needs_you = self
+            .flame_in(&path, cx)
+            .is_some_and(|(heat, _)| heat == Heat::NeedsYou);
         // After the name: a house for the main worktree, and its star.
         let marks: Vec<_> = [
             is_main.then(|| (Icon::House, theme::faint())),
@@ -6986,6 +6857,7 @@ impl Workspace {
             .py_1()
             .relative()
             .rounded_md()
+            .when(needs_you, |el| el.bg(theme::yellow().opacity(0.1)))
             .when(is_selected, |el| el.bg(theme::selected()))
             .when(!is_selected && !menu_open, |el| {
                 el.hover(|s| s.bg(theme::hover()))
@@ -7045,12 +6917,7 @@ impl Workspace {
                 .child(error);
             return row.child(error).into_any_element();
         }
-        // What's in it, smaller, under the name: its terminals, led by
-        // the status dot while one is working or needs a look, and how
-        // many files changed.
-        let row = row.when_some(details, |el, details| {
-            el.child(row_details(("worktree-status", ix), dot, details))
-        });
+        let row = row.children(under_name);
         // A click in the field is for its text, not to open the worktree.
         if renaming.is_some() {
             return row.into_any_element();
@@ -8714,6 +8581,9 @@ mod rename;
 
 #[path = "workspace_starred.rs"]
 mod starred;
+
+#[path = "workspace_flames.rs"]
+mod flames;
 
 #[path = "workspace_sticky.rs"]
 mod sticky;

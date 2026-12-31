@@ -30,6 +30,7 @@
 //! checked first: session ids against a strict pattern, flag values against
 //! a narrow alphabet, and whole lines for control characters.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -69,6 +70,23 @@ impl Agent {
             "codex" => Some(Agent::Codex),
             "opencode" => Some(Agent::OpenCode),
             _ => None,
+        }
+    }
+
+    /// The agent that calls itself `app` in what it reports (see
+    /// [`crate::terminal::status`]).
+    pub fn from_app(app: &str) -> Option<Self> {
+        match app {
+            "claude-code" => Some(Agent::Claude),
+            _ => Self::from_name(app),
+        }
+    }
+
+    /// What it's called in a sentence: "Claude is working".
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude",
+            _ => self.label(),
         }
     }
 
@@ -372,6 +390,7 @@ impl Running {
     pub fn label(&self) -> String {
         match self {
             Running::Command { line } => {
+                let line = without_folder(line);
                 let mut chars = line.chars();
                 let short: String = chars.by_ref().take(60).collect();
                 if chars.next().is_some() {
@@ -972,11 +991,44 @@ fn codex_takes_value(flag: &str) -> bool {
     )
 }
 
+/// A command line with its program by name alone, to be read, not run.
+/// Apple's `git`, for one, hands over to another by its full path, which
+/// isn't what was typed.
+fn without_folder(line: &str) -> Cow<'_, str> {
+    if let Some(mut words) = shlex::split(line)
+        && let Some(program) = words.first_mut()
+        && program.starts_with('/')
+    {
+        *program = base_name(program).to_string();
+        if let Ok(short) = shlex::try_join(words.iter().map(String::as_str)) {
+            return Cow::Owned(short);
+        }
+    }
+    Cow::Borrowed(line)
+}
+
 fn base_name(word: &str) -> &str {
     word.rsplit('/')
         .next()
         .unwrap_or(word)
         .trim_start_matches('-')
+}
+
+/// `argv` with its program by name, if `typed`, the command it was started by
+/// as the shell tells it, is the same command by that name. A launcher hands over to a
+/// program by its full path: typed as `pnpm run dev`, what runs is
+/// `…/global/v11/<version>/…/pnpm run dev`, which an update removes. What
+/// was typed says so for sure, where the launcher itself can't: it's a
+/// script, and could start anything.
+pub fn as_typed<'a>(argv: &'a [OsString], typed: &str) -> Cow<'a, [OsString]> {
+    let by_name = || {
+        let (program, args) = argv.split_first()?;
+        let mut typed = shlex::split(typed)?.into_iter().map(OsString::from);
+        let name = typed.next()?;
+        let same = Path::new(program).file_name() == Some(&name) && typed.eq(args.iter().cloned());
+        same.then(|| std::iter::once(name).chain(args.iter().cloned()).collect())
+    };
+    by_name().map_or(Cow::Borrowed(argv), Cow::Owned)
 }
 
 /// The arguments as typed. A script started through its `#!` line runs as

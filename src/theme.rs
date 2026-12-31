@@ -140,6 +140,8 @@ pub struct Palette {
     pub green: u32,
     pub yellow: u32,
     pub red: u32,
+    /// An agent's flame: orange, whatever the accent is.
+    pub flame: u32,
     pub added_bg: u32,
     pub removed_bg: u32,
     pub added_word_bg: u32,
@@ -177,6 +179,7 @@ const HEATBLAST_DARK: Palette = Palette {
     green: 0xa8c77e,
     yellow: 0xf0c674,
     red: 0xf07178,
+    flame: 0xff8a3d,
     added_bg: 0xa8c77e1f,
     removed_bg: 0xf071781f,
     added_word_bg: 0xa8c77e4d,
@@ -214,6 +217,7 @@ const ONE_DARK: Palette = Palette {
     green: 0x98c379,
     yellow: 0xe5c07b,
     red: 0xe06c75,
+    flame: 0xd19a66,
     added_bg: 0x98c3791f,
     removed_bg: 0xe06c751f,
     added_word_bg: 0x98c37955,
@@ -253,6 +257,7 @@ const HEATBLAST_LIGHT: Palette = Palette {
     green: 0x4a7020,
     yellow: 0x8a5c00,
     red: 0xb4233f,
+    flame: 0xc2410c,
     added_bg: 0x4a70201c,
     removed_bg: 0xb4233f18,
     added_word_bg: 0x4a702045,
@@ -290,6 +295,7 @@ const CATPPUCCIN_MOCHA: Palette = Palette {
     green: 0xa6e3a1,
     yellow: 0xf9e2af,
     red: 0xf38ba8,
+    flame: 0xfab387,
     added_bg: 0xa6e3a11f,
     removed_bg: 0xf38ba81f,
     added_word_bg: 0xa6e3a14d,
@@ -329,6 +335,7 @@ const CATPPUCCIN_LATTE: Palette = Palette {
     green: 0x2c7a1c,
     yellow: 0x925800,
     red: 0xd20f39,
+    flame: 0xb04400,
     added_bg: 0x40a02b24,
     removed_bg: 0xd20f391a,
     added_word_bg: 0x40a02b52,
@@ -445,6 +452,9 @@ pub fn yellow() -> Hsla {
 pub fn red() -> Hsla {
     hex(palette().red)
 }
+pub fn flame() -> Hsla {
+    hex(palette().flame)
+}
 /// Behind an owner's initials: one of a few quiet colours, always the same
 /// for the same name.
 pub fn initials_bg(name: &str) -> Hsla {
@@ -540,6 +550,7 @@ mod tests {
                     ("green", p.green),
                     ("yellow", p.yellow),
                     ("red", p.red),
+                    ("flame", p.flame),
                 ] {
                     check(&format!("{what} on {on}"), color, bg, 4.2);
                 }

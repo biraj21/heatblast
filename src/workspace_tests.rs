@@ -317,18 +317,6 @@ async fn new_worktree_selects_a_fully_qualified_project_base(cx: &mut TestAppCon
 }
 
 #[test]
-fn a_worktree_row_says_what_it_holds() {
-    assert_eq!(worktree_details(0, None), None);
-    assert_eq!(worktree_details(0, Some(0)), None);
-    assert_eq!(worktree_details(1, Some(0)).as_deref(), Some("1 terminal"));
-    assert_eq!(worktree_details(0, Some(1)).as_deref(), Some("1 change"));
-    assert_eq!(
-        worktree_details(2, Some(5)).as_deref(),
-        Some("2 terminals · 5 changes")
-    );
-}
-
-#[test]
 fn tells_existing_branches_from_new_ones() {
     use git::Checkout;
     let local = |name: &str| git::Branch {
@@ -4426,7 +4414,7 @@ fn screenshots() {
         terminals[1].update(cx, |t, cx| t.close_find(window, cx))
     });
 
-    // A terminal elsewhere that rang while you were here: its dot.
+    // An agent elsewhere that needs you: its flame.
     let fix_auth = paths[2].clone();
     update(&mut cx, &mut |w, window, cx| {
         w.open_terminal(&fix_auth, window, cx);
@@ -4434,10 +4422,12 @@ fn screenshots() {
     });
     wait(&mut cx, 2500);
     update(&mut cx, &mut |w, _, cx| {
-        w.sessions.get_mut(&fix_auth).unwrap().bell = true;
-        cx.notify();
+        let terminal = w.sessions[&fix_auth].terminals().next().unwrap();
+        terminal
+            .read(cx)
+            .type_text(&agent_reporting("state=blocked:app=claude-code"));
     });
-    wait(&mut cx, 100);
+    wait(&mut cx, 1000);
 
     // Hovering a project shows its settings button.
     mouse_to(&mut cx, 120., 68.);
@@ -5790,6 +5780,227 @@ fn sidebar_avatar_screenshots() {
         cx.capture_screenshot(window.into())
             .unwrap()
             .save(out.join(format!("{name}.png")))
+            .unwrap();
+    }
+}
+
+/// What to type for a stand-in for an agent, which reports `first`, then
+/// each line typed to it.
+fn agent_reporting(first: &str) -> String {
+    let report = r#"printf "\033]7501;%s\007""#;
+    format!(
+        "clear; sh -c 'stty -echo; {report} {first}; while read -r l; do {report} \"$l\"; done'\r"
+    )
+}
+
+/// Flames follow what agents report: in the list, on a folded project's
+/// heading and on tabs. What's done goes quiet once it's been looked at.
+#[gpui::test]
+async fn flames_show_what_agents_are_doing(cx: &mut TestAppContext) {
+    let (dir, root) = repo();
+    add_worktree(&root, "feat");
+    let (window, mut cx) = open(cx, dir.path().join("config.json"));
+    let workspace = window.root(&mut cx).unwrap();
+    cx.update(|window, _| window.activate_window());
+    workspace.update(&mut cx, |w, cx| w.insert_project(root.clone(), cx));
+    wait_for(&mut cx, "the worktrees", |cx| {
+        cx.debug_bounds("worktree-feat").is_some()
+    });
+    let wt = workspace.read_with(&cx, |w, _| w.projects[0].worktrees[1].entry.path.clone());
+    let lit = |cx: &mut VisualTestContext, heat: Option<Heat>| {
+        const FLAMES: [(Heat, &str); 5] = [
+            (Heat::Quiet, "flame-Quiet"),
+            (Heat::Working, "flame-Working"),
+            (Heat::Done, "flame-Done"),
+            (Heat::Failed, "flame-Failed"),
+            (Heat::NeedsYou, "flame-NeedsYou"),
+        ];
+        FLAMES
+            .iter()
+            .all(|(is, name)| cx.debug_bounds(name).is_some() == (Some(*is) == heat))
+    };
+    let says = |cx: &mut VisualTestContext, path: &Path| {
+        workspace.read_with(cx, |w, cx| w.flame_in(path, cx).map(|(_, doing)| doing))
+    };
+    workspace.update_in(&mut cx, |w, window, cx| w.open_terminal(&wt, window, cx));
+    wait_for(&mut cx, "the terminal", |cx| {
+        workspace.read_with(cx, |w, _| w.sessions[&wt].terminals().next().is_some())
+    });
+    let terminal = workspace.read_with(&cx, |w, _| {
+        w.sessions[&wt].terminals().next().unwrap().clone()
+    });
+    let report = |cx: &mut VisualTestContext, state: &str| {
+        let line = format!("state={state}:app=claude-code\r");
+        terminal.read_with(cx, |t, _| t.type_text(&line));
+    };
+    let select = |cx: &mut VisualTestContext, path: &Path| {
+        workspace.update_in(cx, |w, window, cx| w.select(path.to_path_buf(), window, cx));
+        cx.run_until_parked();
+    };
+    let glowing = |cx: &VisualTestContext| workspace.read_with(cx, |w, _| w.glow.is_running());
+
+    select(&mut cx, &root);
+    assert!(lit(&mut cx, None));
+    terminal.read_with(&cx, |t, _| {
+        t.type_text(&agent_reporting("state=working:app=claude-code"))
+    });
+    wait_for(&mut cx, "a working flame", |cx| {
+        lit(cx, Some(Heat::Working))
+    });
+    assert_eq!(says(&mut cx, &wt).as_deref(), Some("Claude is working"));
+    assert_eq!(says(&mut cx, &root), None);
+
+    // Folded away, it's on the project's heading.
+    let row = cx.debug_bounds("flame-Working").unwrap();
+    workspace.update(&mut cx, |w, cx| w.set_expanded(&root, false, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("worktree-feat").is_none());
+    assert!(cx.debug_bounds("flame-Working").unwrap().top() < row.top());
+    workspace.update(&mut cx, |w, cx| w.set_expanded(&root, true, cx));
+
+    report(&mut cx, "done");
+    wait_for(&mut cx, "a flame that's done", |cx| {
+        lit(cx, Some(Heat::Done))
+    });
+    assert!(!glowing(&cx));
+    // Seen only once it's shown, in the window being used.
+    cx.deactivate_window();
+    select(&mut cx, &wt);
+    assert!(lit(&mut cx, Some(Heat::Done)));
+    cx.update(|window, _| window.activate_window());
+    wait_for(&mut cx, "a quiet flame", |cx| lit(cx, Some(Heat::Quiet)));
+
+    // One that needs you says so even while it's shown.
+    report(&mut cx, "blocked");
+    wait_for(&mut cx, "a flame that needs you", |cx| {
+        lit(cx, Some(Heat::NeedsYou))
+    });
+    assert_eq!(says(&mut cx, &wt).as_deref(), Some("Claude needs you"));
+    // Finished while it's shown, it's been seen.
+    report(&mut cx, "working");
+    wait_for(&mut cx, "work again", |cx| lit(cx, Some(Heat::Working)));
+    report(&mut cx, "done");
+    wait_for(&mut cx, "quiet again", |cx| lit(cx, Some(Heat::Quiet)));
+
+    // It leaves without a word, and the next look finds it gone.
+    report(&mut cx, "working");
+    wait_for(&mut cx, "work once more", |cx| lit(cx, Some(Heat::Working)));
+    terminal.update(&mut cx, |t, _| t.type_keys("\x03"));
+    wait_for(&mut cx, "no flame", |cx| {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        lit(cx, None)
+    });
+}
+
+/// Every flame in each theme: `cargo test flame_screenshots -- --ignored`.
+#[test]
+#[ignore = "writes screenshots"]
+#[cfg(target_os = "macos")]
+fn flame_screenshots() {
+    use gpui::{AppContext as _, HeadlessAppContext, size};
+
+    let out = std::env::var_os("HEATBLAST_SCREENSHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/screenshots"));
+    fs::create_dir_all(&out).unwrap();
+    let (dir, root) = repo();
+    let (_other_dir, other) = repo();
+    let agents = [
+        ("rate-limit", "state=working:app=claude-code"),
+        ("fix-explain-timeout", "state=blocked:app=claude-code"),
+        ("weekly-digest-email", "state=done:app=codex"),
+        ("retry-webhooks", "state=error:app=opencode"),
+        ("tidy-logs", "state=idle:app=claude-code"),
+    ];
+    for (branch, _) in agents {
+        add_worktree(&root, branch);
+        fs::write(root.with_file_name(branch).join("notes.txt"), "x\n").unwrap();
+    }
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+        Arc::new(crate::icons::Assets),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx.update(crate::init);
+    let config_path = dir.path().join("config.json");
+    let window = cx
+        .open_window(size(px(900.), px(560.)), move |window, cx| {
+            cx.new(|cx| Workspace::new(config_path, window, cx))
+        })
+        .unwrap();
+    let settle = |cx: &mut HeadlessAppContext| {
+        let until = Instant::now() + Duration::from_millis(2000);
+        while Instant::now() < until {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let update =
+        |cx: &mut HeadlessAppContext,
+         f: &mut dyn FnMut(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
+            cx.update(|app| {
+                window
+                    .update(app, |w, window, cx| f(w, window, cx))
+                    .unwrap()
+            });
+        };
+    update(&mut cx, &mut |w, _, cx| {
+        w.insert_project(root.clone(), cx);
+        w.insert_project(other.clone(), cx);
+    });
+    settle(&mut cx);
+    let mut lines = Vec::new();
+    update(&mut cx, &mut |w, window, cx| {
+        let path = |name: &str| {
+            let mut all = w.projects.iter().flat_map(|p| &p.worktrees);
+            let found = all.find(|t| t.entry.label() == name);
+            found.unwrap().entry.path.clone()
+        };
+        lines = agents
+            .iter()
+            .map(|(name, report)| (path(name), agent_reporting(report)))
+            .collect();
+        lines.push((other.clone(), agent_reporting("state=working:app=codex")));
+        let main = w.projects[0].worktrees[0].entry.path.clone();
+        lines.push((main.clone(), "clear; perl -e 'sleep 60' dev\r".to_string()));
+        lines.push((main, "clear\r".to_string()));
+        for (path, _) in &lines {
+            w.open_terminal(path, window, cx);
+        }
+    });
+    settle(&mut cx);
+    update(&mut cx, &mut |w, _, cx| {
+        let mut typed: HashMap<&Path, usize> = HashMap::new();
+        for (path, line) in &lines {
+            let nth = typed.entry(path).or_default();
+            let terminal = w.sessions[path].terminals().nth(*nth).unwrap();
+            terminal.read(cx).type_text(line);
+            *nth += 1;
+        }
+    });
+    settle(&mut cx);
+    let rate_limit = lines[0].0.clone();
+    update(&mut cx, &mut |w, window, cx| {
+        for session in w.sessions.values() {
+            for view in session.terminals() {
+                view.update(cx, |view, cx| view.poll_foreground(cx));
+            }
+        }
+        w.set_expanded(&other, false, cx);
+        w.select(rate_limit.clone(), window, cx);
+        w.open_terminal(&rate_limit, window, cx);
+    });
+    settle(&mut cx);
+    for theme in theme::Theme::ALL {
+        update(&mut cx, &mut |w, _, cx| w.pick_theme(theme, cx));
+        cx.update_window(window.into(), |_, window, _| window.refresh())
+            .unwrap();
+        cx.run_until_parked();
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(out.join(format!("flames-{}.png", theme.name())))
             .unwrap();
     }
 }
@@ -7622,7 +7833,7 @@ async fn starred_worktrees_can_be_listed_alone(cx: &mut TestAppContext) {
     // It's done: it mustn't save over what the first does next.
     again.update(&mut second, |w, _| w.config_broken = true);
 
-    // A terminal rings in the one that isn't listed.
+    // An agent needs you in the one that isn't listed.
     assert!(cx.debug_bounds("hidden-needs-look").is_none());
     workspace.update_in(&mut cx, |w, window, cx| {
         w.open_terminal(&root, window, cx);
@@ -7632,8 +7843,10 @@ async fn starred_worktrees_can_be_listed_alone(cx: &mut TestAppContext) {
     });
     workspace.update_in(&mut cx, |w, window, cx| {
         w.select(wt.clone(), window, cx);
-        w.sessions.get_mut(&root).unwrap().bell = true;
-        cx.notify();
+        let terminal = w.sessions[&root].terminals().next().unwrap();
+        terminal
+            .read(cx)
+            .type_text(&agent_reporting("state=blocked:app=codex"));
     });
     wait_for(&mut cx, "the button's dot", |cx| {
         workspace.update(cx, |_, cx| cx.notify());

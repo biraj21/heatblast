@@ -5,7 +5,9 @@ What's new in each version, for the people who use Heatblast. The app's update w
 ## Next
 
 - A new look: Heatblast Dark and Heatblast Light are now warm, with the logo's orange. If you never picked a theme, you'll see the dark one after updating. The old dark colours are still in the settings, as One Dark.
+- Flames instead of status dots. One burns for as long as an agent is open: glowing while it works, yellow when it needs you, steady when it's done and you haven't looked. The words beside it say the same. Claude Code, Codex and OpenCode report this themselves, so it no longer comes and goes with what a terminal prints.
 - Rename a worktree from its menu, in the list. That renames its branch; its folder stays where it is, and everything open in it keeps running.
+- Fixed a bug where a restored terminal could have pnpm's full path typed at its prompt, such as `/Users/you/Library/pnpm/…/pnpm run dev`, instead of `pnpm run dev`.
 
 ## 0.3.1
 

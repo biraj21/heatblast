@@ -17,8 +17,11 @@
 //!   puts `ZDOTDIR` back and changes `HISTFILE` to the terminal's file. Other
 //!   terminal apps start zsh the same way for their shell integration. It's
 //!   left alone if the user's files turned history off (no `HISTFILE`, one
-//!   that isn't a file, such as `/dev/null`, or `SAVEHIST` 0). Each command is written when it runs, unless the user
-//!   chose another way, so a crash loses nothing.
+//!   that isn't a file, such as `/dev/null`, or `SAVEHIST` 0). Each command
+//!   is written when it runs, unless the user chose another way, so a crash
+//!   loses nothing. The last also has zsh tell Heatblast each command as it
+//!   runs (see [`super::watched`]), of which only the latest is kept, in
+//!   memory.
 //! - **bash** reads `HISTFILE` from its environment, unless the user's own
 //!   startup files set it.
 //! - Other shells keep their usual history, as does any shell whose history
@@ -66,6 +69,13 @@ _heatblast_done() {
     if [[ ! -o share_history && ! -o inc_append_history_time ]]; then
       builtin setopt inc_append_history
     fi
+  fi
+  # Tells Heatblast each command as typed, just before it runs, for one
+  # running at quit to be typed back that way.
+  if [[ -o interactive ]]; then
+    _heatblast_preexec() { builtin printf '\e]133;C;cmdline=%q\a' "$1" >$TTY }
+    builtin typeset -ga preexec_functions
+    preexec_functions+=(_heatblast_preexec)
   fi
   builtin unset _heatblast_has_user _heatblast_user _heatblast_histfile _heatblast_ours
   builtin unfunction _heatblast_done

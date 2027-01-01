@@ -10,7 +10,7 @@ A 🔥 dev environment for modern software engineering: one window for all your 
 
 Editors like VS Code show one worktree at a time. Heatblast shows all of them, runs agents in them in parallel, and lets you review what they changed.
 
-![Heatblast: projects and worktrees on the left, Claude Code running in a terminal tab, and the Changes panel with a commit message on the right](docs/heatblast-ss.jpeg)
+![Heatblast: projects and worktrees on the left, Claude Code running in a terminal tab, and the Changes panel with a commit message on the right](docs/heatblast-ss.png)
 
 ## What it does
 

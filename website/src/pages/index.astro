@@ -2,7 +2,7 @@
 import { getImage, Image } from "astro:assets";
 import ChevronDown from "@lucide/astro/icons/chevron-down";
 import logo from "../../../assets/logo/heatblast-logo.png";
-import screenshot from "../../../docs/heatblast-ss.jpeg";
+import screenshot from "../../../docs/heatblast-ss.png";
 
 const name = "Heatblast";
 // What search results and shared links show. The page itself has the tagline.
@@ -81,8 +81,9 @@ const facts = {
       <h1>{name}</h1>
       <p class="tagline">{tagline}</p>
       <p>
-        One window for all your projects, Git worktrees and parallel coding
-        agents.
+        Editors like VS Code show one worktree at a time. Heatblast shows all of
+        them, runs agents in them in parallel, and lets you review what they
+        changed.
       </p>
       <nav>
         <button class="button download" popovertarget="downloads">
@@ -140,9 +141,9 @@ const facts = {
           <strong>Heatblast is bare bones on purpose.</strong>
         </p>
         <p>
-          One window with all your projects and all their worktrees. Terminals,
-          diffs, files and a basic code editor. That's enough to get any amount
-          of work done.
+          All your projects and their worktrees are in one window, and each
+          worktree has its own terminals, files, diffs and a basic code editor.
+          You don't need much more than that to get a lot done.
         </p>
         <p>
           I build it so I can use it every day, not to pile on a thousand

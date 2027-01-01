@@ -20,4 +20,4 @@ Cloudflare Workers builds and deploys it on every push to `main`, as
 - Build command: `pnpm build`
 - Deploy command: `npx wrangler deploy`
 - Build watch paths: `website/*`, `assets/logo/*`,
-  `docs/heatblast-ss.jpeg`
+  `docs/heatblast-ss.png`

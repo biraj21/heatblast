@@ -347,6 +347,8 @@ where `zcc` is a script running `zig cc -target x86_64-linux-gnu "$@"` without c
 - **Rust is the one the runner comes with**, so nothing is installed. When GitHub updates it, the cache starts again, and its Clippy may have new warnings, which fail the build.
 - **`cargo test`, not nextest.** nextest runs each test in a process of its own, so each would make again the repository they now copy.
 
+Pull requests from forks get the same checks, but only once someone with write access presses "Approve workflows to run" on the pull request. That's a setting, not in the workflow: Settings → Actions → General → "Require approval for all external contributors". Look at what the pull request changes first, above all `.github`, `build.rs` and Cargo's files, as approving runs its code. It gets none of the secrets, and its cache is its own, so it can't reach what a release is built from. Pull requests from this repository's own branches aren't checked until they're merged.
+
 It builds with `runtime_shaders`, as GitHub's Macs don't always have the Metal Toolchain. So a broken shader or a release build isn't checked there.
 
 `.github/workflows/release.yml` makes the releases: see [release.md](release.md). It's on GitHub rather than Xcode Cloud, which builds Xcode projects, and Heatblast is built by Cargo.

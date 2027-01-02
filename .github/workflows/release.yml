@@ -56,7 +56,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          last=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
+          last=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --event push \
             --status success --limit 1 --json headSha --jq '.[0].headSha // ""') || last=
           passed=false
           if [[ -n $last ]] && git fetch --quiet --depth 1 origin "$last" &&

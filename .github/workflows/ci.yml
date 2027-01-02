@@ -1,6 +1,6 @@
-# Checks pushes to main that change the app: formatting, Clippy and the tests,
-# on a Mac, as that's where Heatblast runs. How it's kept fast: docs/notes.md,
-# "CI".
+# Checks pushes to main that change the app, and pull requests from forks once
+# they're approved: formatting, Clippy and the tests, on a Mac, as that's where
+# Heatblast runs. How it's kept fast, and the approval: docs/notes.md, "CI".
 name: CI
 
 on:
@@ -8,7 +8,7 @@ on:
     branches: [main]
     # What the app is built from, and what checks it. release.yml has the same
     # list, to tell whether CI passed for what it's releasing.
-    paths:
+    paths: &paths
       - "src/**"
       - "assets/**" # Icons and fonts, built into the app.
       - "vendor/**" # Dependencies with changes of our own.
@@ -16,6 +16,10 @@ on:
       - ".cargo/**"
       - clippy.toml
       - .github/workflows/ci.yml
+  # Never pull_request_target, which skips the approval and has the secrets.
+  pull_request:
+    branches: [main]
+    paths: *paths
 
 permissions:
   contents: read
@@ -35,6 +39,8 @@ env:
 # dependencies, and the tests need them compiled.
 jobs:
   lint:
+    # Not for pull requests from this repository's own branches.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -51,6 +57,7 @@ jobs:
       - run: cargo clippy --locked --all-targets --features runtime_shaders -- -D warnings
 
   test:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
     runs-on: macos-26
     timeout-minutes: 30
     steps:

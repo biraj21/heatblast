@@ -38,8 +38,8 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
-use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Point as GridPoint, Side};
+use alacritty_terminal::grid::{Dimensions, GridCell, Scroll};
+use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
@@ -1170,7 +1170,9 @@ impl TerminalView {
     /// again once it holds still, as each step of a window being resized
     /// lays it out again.
     fn find_after_reflow(&mut self, cx: &mut Context<Self>) {
-        if let Some(bar) = self.find.as_mut() {
+        if let Some(bar) = self.find.as_mut()
+            && !bar.input.read(cx).text().is_empty()
+        {
             bar.reflowed = true;
             self.find_soon(cx);
         }
@@ -1427,6 +1429,15 @@ impl TerminalView {
 
     /// Says whether the terminal is the tab on screen.
     pub fn set_on_screen(&mut self, on_screen: bool) {
+        // Alacritty allocates scrollback in batches of 1,000 rows. Return
+        // the unused rows once when hiding a tab, without waiting on a
+        // busy PTY. The visible grid and all history stay intact.
+        if self.on_screen
+            && !on_screen
+            && let Some(mut term) = self.term.try_lock_unfair()
+        {
+            term.grid_mut().truncate();
+        }
         self.on_screen = on_screen;
     }
 
@@ -2783,7 +2794,8 @@ fn prepare_frame(
     let cursor_at = term::point_to_viewport(content.display_offset, cursor.point);
     // While text is being composed it takes the cursor's place.
     let composing = marked.is_some();
-    let block_cursor = focused && !composing && cursor.shape == CursorShape::Block;
+    let block_cursor =
+        (focused && !composing && cursor.shape == CursorShape::Block).then_some(cursor.point);
 
     let cell_bounds = |row: usize, col: usize, cols: usize| {
         Bounds::new(
@@ -2823,21 +2835,35 @@ fn prepare_frame(
     // The last pair checked, as neighbouring cells mostly share theirs.
     let mut last_readable = None;
 
-    for indexed in content.display_iter {
-        let Some(at) = term::point_to_viewport(content.display_offset, indexed.point) else {
-            continue;
+    // Most rows end in unused cells. Skip them before resolving colours or
+    // growing a text run. A blank can still carry a highlight or the cursor.
+    let visible = (0..rows).flat_map(|row| {
+        let line = Line(row as i32 - content.display_offset as i32);
+        let cells = &term.grid()[line][..];
+        let len = if selection.is_some_and(|s| s.start.line <= line && line <= s.end.line)
+            || !found.is_empty()
+            || block_cursor.is_some_and(|p| p.line == line)
+        {
+            cells.len()
+        } else {
+            cells
+                .iter()
+                .rposition(|cell| !cell.is_empty())
+                .map_or(0, |i| i + 1)
         };
-        if at.line >= rows || at.column.0 >= cols {
-            continue;
-        }
-        let cell = indexed.cell;
+        cells[..len]
+            .iter()
+            .enumerate()
+            .map(move |(col, cell)| (row, GridPoint::new(line, Column(col)), cell))
+    });
+    for (row, point, cell) in visible {
         if cell
             .flags
             .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
         {
             continue;
         }
-        let (row, col) = (at.line, at.column.0);
+        let col = point.column.0;
         let width = if cell.flags.contains(Flags::WIDE_CHAR) {
             2
         } else {
@@ -2854,7 +2880,7 @@ fn prepare_frame(
         }
         let mut themes = colors::is_themes(cell.fg, palette) || colors::is_themes(cell.bg, palette);
         let mut plain = bg == default_bg;
-        if let Some(current) = match_at(found, &mut next_match, indexed.point) {
+        if let Some(current) = match_at(found, &mut next_match, point) {
             bg = colors::rgb(if current {
                 theme::palette().terminal_find_current
             } else {
@@ -2864,10 +2890,10 @@ fn prepare_frame(
         }
         // Either half of a wide character selects it, as it does in the text
         // that's copied.
-        let next = GridPoint::new(indexed.point.line, indexed.point.column + 1);
-        if selection.is_some_and(|range| {
-            range.contains(indexed.point) || (width == 2 && range.contains(next))
-        }) {
+        let next = GridPoint::new(point.line, point.column + 1);
+        if selection
+            .is_some_and(|range| range.contains(point) || (width == 2 && range.contains(next)))
+        {
             bg = colors::rgb(theme::palette().terminal_selection);
             (themes, plain) = (true, false);
         }
@@ -2899,7 +2925,7 @@ fn prepare_frame(
         }
         let mut bg = (!plain).then(|| colors::to_hsla(bg));
         let mut fg = colors::to_hsla(fg);
-        if block_cursor && cursor_at == Some(at) {
+        if block_cursor == Some(point) {
             bg = Some(cursor_color);
             fg = background;
         }
@@ -2930,7 +2956,9 @@ fn prepare_frame(
             cell.c
         };
         let decorated = style.underline || style.strikethrough;
-        let zerowidth = cell.zerowidth();
+        // A hyperlink or underline colour also gives a cell extra storage,
+        // even when there are no combining marks to shape separately.
+        let zerowidth = cell.zerowidth().unwrap_or_default();
 
         if let Some(shape) = glyphs::shape(c) {
             batches.extend(open.take());
@@ -2942,7 +2970,7 @@ fn prepare_frame(
         // character the terminal font has at the grid's width. Anything else
         // is drawn alone at its own cell, because a fallback font may not
         // match the grid's width and would push later characters out of line.
-        if width == 1 && zerowidth.is_none() && fits.check(c, style.bold, style.italic) {
+        if width == 1 && zerowidth.is_empty() && fits.check(c, style.bold, style.italic) {
             if let Some(batch) = open.as_mut()
                 && batch.row == row
                 && batch.col + batch.cols == col
@@ -2966,7 +2994,7 @@ fn prepare_frame(
         } else {
             batches.extend(open.take());
             let mut text = c.to_string();
-            text.extend(zerowidth.into_iter().flatten());
+            text.extend(zerowidth);
             batches.push(Batch {
                 row,
                 col,
@@ -2991,7 +3019,7 @@ fn prepare_frame(
 
     let cursor = match cursor.shape {
         CursorShape::Hidden => None,
-        _ if block_cursor || composing => None,
+        _ if block_cursor.is_some() || composing => None,
         shape => cursor_at
             .filter(|at| at.line < rows && at.column.0 < cols)
             .map(|at| {
@@ -3040,7 +3068,7 @@ fn prepare_frame(
                     color: Some(batch.style.color),
                 }),
             };
-            let shaped = text_system.shape_line(text.to_string().into(), font_size, &[run], None);
+            let shaped = text_system.shape_line(text.into(), font_size, &[run], None);
             Some((cell_bounds(batch.row, batch.col, 1).origin, shaped))
         })
         .collect();
@@ -3382,8 +3410,26 @@ mod tests {
         // key handler. Neither path may send a key the other already sent.
         cx.simulate_keystrokes("e c h o space a b c enter");
         wait_for_screen(&view, &mut cx, "echo abc", |s| lines_equal(s, "abc") == 1);
+        // Ctrl-C can reach the shell before it hands the PTY to sleep.
+        // Wait for both handoffs so each key goes to the intended program.
+        let wait_for_job = |cx: &mut VisualTestContext, running: bool| {
+            if !cfg!(unix) {
+                return;
+            }
+            let started = Instant::now();
+            while view.read_with(cx, |v, _| v.has_running_process()) != running {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "expected job running: {running}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+                cx.run_until_parked();
+            }
+        };
         cx.simulate_keystrokes("s l e e p space 3 0 enter");
+        wait_for_job(&mut cx, true);
         cx.simulate_keystrokes("ctrl-c");
+        wait_for_job(&mut cx, false);
         cx.simulate_keystrokes("e c h o space d o n e enter");
         let screen = wait_for_screen(&view, &mut cx, "Ctrl-C", |s| lines_equal(s, "done") == 1);
         assert!(!screen.contains("aabbcc"), "{screen}");
@@ -4217,19 +4263,14 @@ mod tests {
         assert_eq!(copied.as_deref(), Some("agents.rs\t\ticons\ttheme.rs"));
     }
 
-    /// A selection from the second half of a wide character copies it, so
-    /// it's shown as selected too.
-    #[gpui::test]
-    async fn a_wide_character_is_highlighted_when_its_copied(cx: &mut TestAppContext) {
-        let (view, mut cx) = open_shell(cx, "/bin/cat", &[]).await;
-        cx.run_until_parked();
-        feed(&view, &cx, "日本 ok\r\n");
-        select(&view, &cx, (1, Side::Left), (3, Side::Right));
-
-        let (term, sender, layout) = view.read_with(&cx, |view, _| {
+    fn test_frame(
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+        found: &[(find::Match, bool)],
+    ) -> (Frame, Layout) {
+        let (term, sender, layout) = view.read_with(cx, |view, _| {
             (view.term.clone(), view.sender.clone(), view.layout.clone())
         });
-        assert_eq!(term.lock().selection_to_string().as_deref(), Some("日本"));
         let at = layout.get();
         let bounds = Bounds::new(
             at.origin - point(px(PADDING), px(PADDING / 2.)),
@@ -4240,18 +4281,77 @@ mod tests {
         );
         let (frame, resized) = cx.update(|window, _| {
             prepare_frame(
-                bounds,
-                &term,
-                &sender,
-                &layout,
-                false,
-                None,
-                &[],
-                None,
-                window,
+                bounds, &term, &sender, &layout, true, None, found, None, window,
             )
         });
         assert!(!resized);
+        (frame, at)
+    }
+
+    fn text_runs(frame: &Frame) -> Vec<&str> {
+        frame
+            .lines
+            .iter()
+            .map(|(_, line)| line.text.as_str())
+            .collect()
+    }
+
+    #[gpui::test]
+    async fn linked_text_shares_a_run_but_combining_marks_stay_with_their_cell(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, mut cx) = open_shell(cx, "/bin/cat", &[]).await;
+        cx.run_until_parked();
+        feed(
+            &view,
+            &cx,
+            "\x1b]8;;https://example.com\x1b\\cafe\u{301}.rs\x1b]8;;\x1b\\",
+        );
+        let (frame, _) = test_frame(&view, &mut cx, &[]);
+        assert_eq!(text_runs(&frame), ["caf", "e\u{301}", ".rs"]);
+    }
+
+    #[gpui::test]
+    async fn trailing_blanks_keep_their_decoration_and_highlights(cx: &mut TestAppContext) {
+        let (view, mut cx) = open_shell(cx, "/bin/cat", &[]).await;
+        cx.run_until_parked();
+        feed(
+            &view,
+            &cx,
+            "x  y\r\n\x1b[44m   \x1b[0m\r\n\x1b[4m   \x1b[0m\r\n\x1b[10G",
+        );
+        select(&view, &cx, (6, Side::Left), (8, Side::Right));
+        let (frame, at) = test_frame(&view, &mut cx, &[]);
+        assert_eq!(text_runs(&frame), ["x  y", "   "]);
+        let spans = |frame: &Frame| {
+            frame
+                .backgrounds
+                .iter()
+                .map(|(bounds, _)| {
+                    let col = ((bounds.origin.x - at.origin.x) / at.cell_width).round() as usize;
+                    let row = ((bounds.origin.y - at.origin.y) / at.line_height).round() as usize;
+                    let width = (bounds.size.width / at.cell_width).round() as usize;
+                    (row, col..col + width)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spans(&frame), [(0, 6..9), (1, 0..3), (3, 9..10)]);
+        let point = |col| GridPoint::new(Line(4), Column(col));
+        let (frame, _) = test_frame(&view, &mut cx, &[(point(2)..=point(4), true)]);
+        assert_eq!(spans(&frame).last(), Some(&(4, 2..5)));
+    }
+
+    /// A selection from the second half of a wide character copies it, so
+    /// it's shown as selected too.
+    #[gpui::test]
+    async fn a_wide_character_is_highlighted_when_its_copied(cx: &mut TestAppContext) {
+        let (view, mut cx) = open_shell(cx, "/bin/cat", &[]).await;
+        cx.run_until_parked();
+        feed(&view, &cx, "日本 ok\r\n");
+        select(&view, &cx, (1, Side::Left), (3, Side::Right));
+        let term = view.read_with(&cx, |view, _| view.term.clone());
+        assert_eq!(term.lock().selection_to_string().as_deref(), Some("日本"));
+        let (frame, at) = test_frame(&view, &mut cx, &[]);
         let selected = colors::to_hsla(colors::rgb(theme::palette().terminal_selection));
         let highlighted: f32 = frame
             .backgrounds
@@ -4408,6 +4508,40 @@ mod tests {
         assert_eq!(end.line.0, 4);
         cx.simulate_mouse_up(cell(4.5, 2.5), MouseButton::Left, none);
         assert!(view.read_with(&cx, |view, _| view.selecting.is_none()));
+    }
+
+    #[gpui::test]
+    async fn hiding_a_terminal_keeps_its_history_and_scroll_position(cx: &mut TestAppContext) {
+        let (view, mut cx) = scrolled_terminal(cx, 300).await;
+        let term = view.read_with(&cx, |view, _| view.term.clone());
+        term.lock().scroll_display(Scroll::Delta(17));
+        let history = || {
+            let term = term.lock();
+            (
+                term.history_size(),
+                term.grid().display_offset(),
+                find::matches(&term, "line "),
+            )
+        };
+        let before = history();
+        assert_eq!(before.2.len(), 300);
+        view.update(&mut cx, |view, _| view.set_on_screen(false));
+        assert_eq!(history(), before);
+        feed(&view, &cx, "line 300\r\n");
+        view.update(&mut cx, |view, _| view.set_on_screen(true));
+        let after = history();
+        assert_eq!((after.0, after.1), (before.0 + 1, before.1 + 1));
+        assert_eq!(after.2.len(), 301);
+    }
+
+    #[gpui::test]
+    async fn an_empty_find_does_not_copy_scrollback_on_resize(cx: &mut TestAppContext) {
+        let (view, mut cx) = scrolled_terminal(cx, 300).await;
+        view.update_in(&mut cx, |view, window, cx| {
+            view.open_find(window, cx);
+            view.find_after_reflow(cx);
+            assert!(view.find.as_ref().unwrap().rerun.is_none());
+        });
     }
 
     #[gpui::test]

@@ -311,3 +311,15 @@ fn main() {
             cx.activate(true);
         });
 }
+
+/// Live heap allocations across all malloc zones, excluding allocator reserves.
+/// Only meaningful in a benchmark run on its own.
+#[cfg(all(test, target_os = "macos"))]
+fn heap_mib() -> f64 {
+    let mut stats = std::mem::MaybeUninit::<libc::malloc_statistics_t>::uninit();
+    // SAFETY: null selects all zones and malloc fills the supplied statistics.
+    unsafe {
+        libc::malloc_zone_statistics(std::ptr::null_mut(), stats.as_mut_ptr());
+        stats.assume_init().size_in_use as f64 / (1024. * 1024.)
+    }
+}
